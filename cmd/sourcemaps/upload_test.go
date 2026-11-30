@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/launchdarkly/ldcli/internal/analytics"
 	"github.com/launchdarkly/ldcli/internal/resources"
@@ -199,6 +200,26 @@ func TestGetAllSourceMapFiles(t *testing.T) {
 	_, err = getAllSourceMapFiles(emptyDir)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no .js.map files found")
+}
+
+func TestGetAllSourceMapFilesRouteGroupKeys(t *testing.T) {
+	root := t.TempDir()
+	filePath := filepath.Join(root, "dist", "(dashboard)", "page.js.map")
+	require.NoError(t, os.MkdirAll(filepath.Dir(filePath), 0755))
+	require.NoError(t, os.WriteFile(filePath, []byte("{}"), 0644))
+
+	files, err := getAllSourceMapFiles(root)
+	require.NoError(t, err)
+
+	var keys []string
+	for _, file := range files {
+		assert.Equal(t, filePath, file.Path)
+		keys = append(keys, getS3Key("v1", "assets", file.Name))
+	}
+	assert.ElementsMatch(t, []string{
+		"v1/assets/dist/(dashboard)/page.js.map",
+		"v1/assets/dist/page.js.map",
+	}, keys)
 }
 
 func TestGetSourceMapUploadUrlsErrors(t *testing.T) {
