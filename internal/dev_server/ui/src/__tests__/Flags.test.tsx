@@ -1,6 +1,13 @@
 import Flags from '../Flags';
 import React, { useState } from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { LDFlagValue } from 'launchdarkly-js-client-sdk';
 
@@ -55,6 +62,40 @@ const renderFlags = () =>
   );
 
 describe('Flags', () => {
+  it('keeps the copy tooltip from trapping focus', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    try {
+      renderFlags();
+      const copyButton = screen.getByRole('button', {
+        name: 'Copy synced-flag to your clipboard.',
+      });
+      const flagRow = copyButton.closest('li')!;
+      const removeButton = within(flagRow).getByRole('button', {
+        name: 'Remove override',
+      });
+
+      act(() => copyButton.focus());
+      const tooltip = await screen.findByRole('tooltip');
+      expect(tooltip.textContent).toBe('Copy to clipboard');
+
+      fireEvent.keyDown(copyButton, { key: 'Enter' });
+      await within(tooltip).findByText('Copied!');
+      expect(writeText).toHaveBeenCalledWith('synced-flag');
+      expect(document.activeElement).toBe(copyButton);
+
+      act(() => removeButton.focus());
+      await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull());
+      expect(document.activeElement).toBe(removeButton);
+    } finally {
+      Reflect.deleteProperty(navigator, 'clipboard');
+    }
+  });
+
   it('lists overrides for flags not in the source environment', () => {
     renderFlags();
     expect(screen.getByText('local-flag')).toBeTruthy();
