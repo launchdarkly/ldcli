@@ -154,22 +154,9 @@ class ChangedLinesTest(unittest.TestCase):
         self.assertIn(f"line {bad_line}, banned_modal: should", report)
 
 
-class StopTest(unittest.TestCase):
-    def test_reports_formatting_in_a_reply(self):
-        result = run("stop", "claude", {"hook_event_name": "Stop", "last_assistant_message": "**Yes** — it works.\n\n- one\n- two\n"})
-        self.assertEqual(result.returncode, 0)
-        message = json.loads(result.stdout)["systemMessage"]
-        self.assertIn("bold span", message)
-        self.assertIn("em dash", message)
-
-    def test_prose_reply_gives_no_output(self):
-        result = run("stop", "claude", {"last_assistant_message": "The build passed. You can merge the change."})
-        self.assertEqual((result.returncode, result.stdout), (0, ""))
-
-
 class BadInputTest(unittest.TestCase):
     def test_malformed_or_missing_input_never_fails(self):
-        for event_name in ("session-start", "post-edit", "stop"):
+        for event_name in ("session-start", "post-edit"):
             for payload in ("not json", "[]", ""):
                 result = run(event_name, "claude", payload)
                 self.assertEqual(result.returncode, 0, (event_name, payload))

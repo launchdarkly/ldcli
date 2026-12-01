@@ -43,7 +43,7 @@ Hooks load these rules at the start of a session. They also lint the Markdown fi
 | Tool | Configuration | What the hooks do |
 | --- | --- | --- |
 | Cursor | `.cursor/hooks.json` | Load the rules at session start. Lint each Markdown file after a write. |
-| Claude Code | `.claude/settings.json` | Load the rules at session start. Lint each Markdown file after a write. Report bold text, headers, lists, and em dashes in each reply. |
+| Claude Code | `.claude/settings.json` | Load the rules at session start. Lint each Markdown file after a write. |
 | Codex | `.codex/hooks.json` | Load the rules at session start. |
 
 These limits apply:

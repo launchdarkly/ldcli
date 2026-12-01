@@ -8,7 +8,6 @@ Usage: hook.py EVENT --harness HARNESS
 
   session-start  Send the Simple English rules to the agent.
   post-edit      Lint a Markdown file that the agent wrote.
-  stop           Check the last reply for formatting (Claude Code only).
 
 HARNESS is cursor, claude, or codex. It selects the input and output format.
 
@@ -59,8 +58,6 @@ FALLBACK_RULES = (
     "Use one word for one meaning. Do not change code, identifiers, commands, or quoted errors."
 )
 
-OPENERS = re.compile(r"^\s*(certainly|great question|you're absolutely right|sure[,!]|absolutely[,!])", re.I)
-CLOSERS = re.compile(r"(i hope this helps|let me know if|feel free to)", re.I)
 
 
 def rule_block(text):
@@ -175,26 +172,6 @@ def lint_report(target):
     return "\n".join(lines)
 
 
-def reply_problems(reply):
-    problems = []
-    lint = load_linter()
-    if lint is not None:
-        counts = lint.reader_check(reply)["counts"]
-        for key, label in (("em_dash", "em dash"), ("bold_spans", "bold span"), ("headers", "header"), ("bullets", "list item")):
-            if counts[key]:
-                problems.append(f"{counts[key]} {label}(s)")
-        prose = re.sub(r"```.*?```", " ", reply, flags=re.S)
-        prose = re.sub(r"`[^`]*`", " ", prose)
-        slop = lint.lint(prose, "descriptive")["violations"].get("slop_word", 0)
-        if slop:
-            problems.append(f"{slop} slop word(s)")
-    if OPENERS.search(reply):
-        problems.append("a filler opener")
-    if CLOSERS.search(reply):
-        problems.append("a filler closer")
-    return problems
-
-
 def session_start(harness, event):
     context = session_context()
     if harness == "cursor":
@@ -217,15 +194,7 @@ def post_edit(harness, event):
     return 2
 
 
-def stop(harness, event):
-    problems = reply_problems(event.get("last_assistant_message") or "")
-    if problems:
-        message = "simple-english reply check: " + ", ".join(problems) + ". Answer in prose."
-        print(json.dumps({"systemMessage": message}))
-    return 0
-
-
-EVENTS = {"session-start": session_start, "post-edit": post_edit, "stop": stop}
+EVENTS = {"session-start": session_start, "post-edit": post_edit}
 
 
 def main(argv=None):

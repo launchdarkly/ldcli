@@ -22,17 +22,6 @@
           }
         ]
       }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/.agents/skills/simple-english/scripts/hook.py\" stop --harness claude",
-            "timeout": 10
-          }
-        ]
-      }
     ]
   }
 }
