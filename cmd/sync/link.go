@@ -89,7 +89,7 @@ func newLinkCmd(client resources.Client, kind syncdomain.Kind) *cobra.Command {
 	}
 	addTargetFlags(cmd, help)
 	cmd.Flags().String(fileFlag, "", "Repository source file")
-	cmd.Flags().String(formatFlag, "", "Source format, for example python, typescript, markdown, or json")
+	cmd.Flags().String(formatFlag, "", "Source format, for example python, typescript, markdown, or json. Optional. The default comes from the file extension.")
 	cmd.Flags().String(selectFlag, "", "Source value to select, for example 'agents[id=\"support\"]'")
 	cmd.Flags().StringArray(mapFlag, nil, "Mapped field in field=path form. Repeat for more fields.")
 	cmd.Flags().Bool(upsertFlag, false, fmt.Sprintf("Create the %s in LaunchDarkly when it does not exist", noun))
@@ -98,7 +98,6 @@ func newLinkCmd(client resources.Client, kind syncdomain.Kind) *cobra.Command {
 		cmd.Flags().String(modeFlag, "", "Mode of a config that --upsert creates: agent or completion. The default comes from the source.")
 	}
 	_ = cmd.MarkFlagRequired(fileFlag)
-	_ = cmd.MarkFlagRequired(formatFlag)
 	addApplyFlags(cmd, scope, false)
 	return cmd
 }

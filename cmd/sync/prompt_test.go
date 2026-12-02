@@ -359,3 +359,12 @@ func TestSyncJoinedPlaintextNamesEachLocation(t *testing.T) {
 	require.Len(t, report.Problems, 1)
 	assert.Equal(t, 4, report.Problems[0].Line)
 }
+
+func TestLinkFormatFlagIsOptional(t *testing.T) {
+	for _, kind := range []syncdomain.Kind{syncdomain.KindVariation, syncdomain.KindTool, syncdomain.KindSkill} {
+		flag := newLinkCmd(nil, kind).Flags().Lookup(formatFlag)
+		require.NotNil(t, flag)
+		assert.Empty(t, flag.Annotations, "--format of %s link is not required", kind)
+		assert.Contains(t, flag.Usage, "file extension")
+	}
+}

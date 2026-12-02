@@ -9,9 +9,17 @@ import (
 )
 
 // NormalizeReference validates a descriptor and fills conventional defaults.
+// A reference without a format gets the format of its file extension.
 func NormalizeReference(id syncdomain.ResourceID, reference syncdomain.Reference) (syncdomain.Reference, error) {
 	if reference.File == "" {
 		return syncdomain.Reference{}, invalidReference(id, "file is required", "Pass --file.")
+	}
+	if reference.Format == "" {
+		format, err := inferFormat(id, reference.File)
+		if err != nil {
+			return syncdomain.Reference{}, err
+		}
+		reference.Format = format
 	}
 	registered, err := lookup(reference.Format)
 	if err != nil {

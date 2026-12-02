@@ -3,6 +3,8 @@ package all
 import (
 	"io/fs"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -355,4 +357,81 @@ func FuzzPathParserNeverPanics(f *testing.F) {
 	f.Fuzz(func(t *testing.T, value string) {
 		_ = adapter.ParsePath(value)
 	})
+}
+
+func TestNormalizeReferenceInfersTheFormatFromTheExtension(t *testing.T) {
+	variation := syncdomain.VariationID("project", "config", "default")
+	tool := syncdomain.ResourceID{Kind: syncdomain.KindTool, ProjectKey: "project", LookupKey: "tool"}
+	skill := syncdomain.ResourceID{Kind: syncdomain.KindSkill, ProjectKey: "project", LookupKey: "skill"}
+	tests := []struct {
+		id   syncdomain.ResourceID
+		file string
+		want string
+	}{
+		{variation, "agents/support.py", "python"},
+		{variation, "agents/support.ts", "typescript"},
+		{variation, "agents/support.tsx", "typescript"},
+		{variation, "agents/support.mts", "typescript"},
+		{variation, "agents/support.cts", "typescript"},
+		{variation, "agents/support.js", "javascript"},
+		{variation, "agents/support.jsx", "javascript"},
+		{variation, "agents/support.mjs", "javascript"},
+		{variation, "agents/support.cjs", "javascript"},
+		{variation, "prompts/support.md", "markdown"},
+		{variation, "prompts/support.markdown", "markdown"},
+		{variation, "prompts/SUPPORT.MD", "markdown"},
+		{variation, "prompts/support.json", "json"},
+		{variation, "prompts/support.yaml", "yaml"},
+		{variation, "prompts/support.yml", "yaml"},
+		{variation, "prompts/support.toml", "toml"},
+		{variation, ".agents/skills/refunds/SKILL.md", "markdown"},
+		{tool, "tools/server.ts", "typescript"},
+		{skill, ".agents/skills/refunds/SKILL.md", "agent-skill"},
+		{skill, "docs/refunds.md", "markdown"},
+	}
+	fields := map[syncdomain.Kind]string{
+		syncdomain.KindVariation: "prompt", syncdomain.KindTool: "description", syncdomain.KindSkill: "description",
+	}
+	for _, test := range tests {
+		t.Run(string(test.id.Kind)+" "+test.file, func(t *testing.T) {
+			reference, err := adapter.NormalizeReference(test.id, syncdomain.Reference{
+				File: test.file, Select: "$", Map: map[string]string{fields[test.id.Kind]: "value"},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, test.want, reference.Format)
+		})
+	}
+}
+
+func TestNormalizeReferenceKeepsAnExplicitFormat(t *testing.T) {
+	reference, err := adapter.NormalizeReference(syncdomain.VariationID("project", "config", "default"), syncdomain.Reference{
+		File: "prompts/support.md", Format: "json", Select: "$", Map: map[string]string{"prompt": "value"},
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "json", reference.Format)
+}
+
+func TestNormalizeReferenceRefusesAnUnknownExtension(t *testing.T) {
+	for _, file := range []string{"agents/prompt.txt", "agents/Makefile"} {
+		t.Run(file, func(t *testing.T) {
+			_, err := adapter.NormalizeReference(syncdomain.VariationID("project", "config", "default"), syncdomain.Reference{
+				File: file, Select: "$", Map: map[string]string{"prompt": "value"},
+			})
+
+			problem, ok := syncdomain.ProblemFrom(err)
+			require.True(t, ok, "%v", err)
+			assert.Equal(t, syncdomain.ErrorUnsupportedFormat, problem.Code)
+			assert.Equal(t, `cannot tell the format of "`+file+`" from its extension`, problem.Message)
+			// Other tests of this package register more formats, so the
+			// test checks that the list is sorted and has every shipped format.
+			list, found := strings.CutPrefix(problem.Suggestion, "Pass --format with one of: ")
+			require.True(t, found, problem.Suggestion)
+			names := strings.Split(strings.TrimSuffix(list, "."), ", ")
+			assert.True(t, slices.IsSorted(names), names)
+			assert.Subset(t, names, []string{
+				"agent-skill", "javascript", "json", "markdown", "python", "toml", "typescript", "yaml",
+			})
+		})
+	}
 }
