@@ -36,6 +36,11 @@ var LangTSX = Language{
 
 func resolveCallsTS(rc ResolveContext) []FlagReference {
 	localToExport := importedWrappers(rc.root, rc.src, rc.ExportToFlagKey)
+	for local, export := range declaredWrappers(rc.root, rc.src, rc.ExportToFlagKey) {
+		if _, imported := localToExport[local]; !imported {
+			localToExport[local] = export
+		}
+	}
 	if len(localToExport) == 0 {
 		return nil
 	}

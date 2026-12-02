@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -262,6 +263,20 @@ someArray.filter(enableFoo);
 			"app.ts:4 wrapper-call bar-limit barLimit()",
 			"pkg/flags.ts:2 wrapper-definition enable-foo makeFlag",
 			"pkg/flags.ts:3 wrapper-definition bar-limit makeFlag",
+		},
+		wrappers: []string{
+			"barLimit bar-limit 10",
+			"enableFoo enable-foo false",
+		},
+	},
+	"ts accessor called in its own file": {
+		files: map[string]string{
+			"pkg/flags.ts": tsFlags + "\nif (enableFoo()) {}\n",
+		},
+		want: []string{
+			"pkg/flags.ts:2 wrapper-definition enable-foo makeFlag",
+			"pkg/flags.ts:3 wrapper-definition bar-limit makeFlag",
+			"pkg/flags.ts:" + strconv.Itoa(strings.Count(tsFlags, "\n")+2) + " wrapper-call enable-foo enableFoo()",
 		},
 		wrappers: []string{
 			"barLimit bar-limit 10",

@@ -24,6 +24,22 @@ func importedWrappers(root *sitter.Node, src []byte, exportToFlagKey map[string]
 	return result
 }
 
+// declaredWrappers finds wrappers that this file declares itself, so calls in
+// the same file resolve without an import.
+func declaredWrappers(root *sitter.Node, src []byte, exportToFlagKey map[string]string) map[string]string {
+	result := make(map[string]string)
+	nodesOfType(root, func(node *sitter.Node) {
+		name := node.ChildByFieldName("name")
+		if name == nil || name.Kind() != "identifier" {
+			return
+		}
+		if n := name.Utf8Text(src); exportToFlagKey[n] != "" {
+			result[n] = n
+		}
+	}, "variable_declarator", "function_declaration")
+	return result
+}
+
 func extractNamedImports(clause *sitter.Node, src []byte, result map[string]string) {
 	nodesOfType(clause, func(node *sitter.Node) {
 		name := node.ChildByFieldName("name")
