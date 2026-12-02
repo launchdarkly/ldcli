@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/launchdarkly/ldcli/internal/resources"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -57,7 +58,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
-	if r.Header.Get("Authorization") != "api-token" {
+	if r.Header.Get("Authorization") != "api-token" || r.Header.Get("LD-API-Version") != resources.APIVersion {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}

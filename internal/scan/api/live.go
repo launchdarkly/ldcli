@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/launchdarkly/ldcli/internal/apiutil"
+	"github.com/launchdarkly/ldcli/internal/resources"
 )
 
 const (
@@ -166,6 +167,7 @@ func (c Client) get(ctx context.Context, path string, query url.Values, out any)
 	}
 	req.Header.Set("Authorization", c.Token)
 	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("LD-API-Version", resources.APIVersion)
 	httpClient := c.HTTP
 	if httpClient == nil {
 		httpClient = http.DefaultClient
