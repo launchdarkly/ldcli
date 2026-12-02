@@ -20,7 +20,66 @@ func TestFindModelConfigReturnsTheModelConfigWithTheKey(t *testing.T) {
 	assert.Equal(t, syncapi.ModelConfig{Key: "claude", Version: 2}, modelConfig)
 
 	_, err = FindModelConfig(catalog, "demo", "llama")
-	require.EqualError(t, err, `model config "llama" was not found`)
+	require.EqualError(t, err, `model config "llama" was not found in project "demo". `+
+		"--model-config-key takes a model config key, not a model name. "+
+		"To list all model keys on a project, run ldcli agent-control list-model-configs --project demo.")
+}
+
+// A model name or a model ID is not a key. The problem names the keys of the
+// model configs for that model.
+func TestFindModelConfigNamesTheKeysForAModelName(t *testing.T) {
+	catalog := &fakeCatalog{modelConfigs: []syncapi.ModelConfig{
+		{Key: "OpenAI.gpt-5.4", ID: "gpt-5.4", Name: "GPT-5.4"},
+		{Key: "Perplexity.gpt-5.4", ID: "gpt-5.4", Name: "GPT-5.4"},
+		{Key: "Anthropic.claude-haiku-4-5", ID: "claude-haiku-4-5", Name: "Claude Haiku 4.5"},
+	}}
+
+	_, err := FindModelConfig(catalog, "demo", "Claude Haiku 4.5")
+
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok, "error: %v", err)
+	assert.Equal(t, syncdomain.ErrorModelConfigNotFound, problem.Code)
+	assert.Equal(t, "--model-config-key takes a model config key, not a model name. "+
+		`Keys for "Claude Haiku 4.5": Anthropic.claude-haiku-4-5. `+
+		"To list all model keys on a project, run ldcli agent-control list-model-configs --project demo.", problem.Suggestion)
+
+	_, err = FindModelConfig(catalog, "demo", "gpt-5.4")
+	assert.ErrorContains(t, err, `Keys for "gpt-5.4": OpenAI.gpt-5.4, Perplexity.gpt-5.4. `+
+		"To list all model keys on a project, run ldcli agent-control list-model-configs --project demo.")
+}
+
+// A part of a name matches no model config exactly. The problem names the
+// keys that contain it, then the command that lists every key.
+func TestFindModelConfigNamesTheKeysThatContainAPartOfAName(t *testing.T) {
+	catalog := &fakeCatalog{modelConfigs: []syncapi.ModelConfig{
+		{Key: "OpenAI.gpt-5.4", ID: "gpt-5.4", Name: "GPT-5.4"},
+		{Key: "Anthropic.claude-haiku-4-5", ID: "claude-haiku-4-5", Name: "Claude Haiku 4.5"},
+		{Key: "Bedrock.anthropic.claude-haiku-4-5", ID: "anthropic.claude-haiku-4-5", Name: "Claude Haiku 4.5"},
+	}}
+
+	_, err := FindModelConfig(catalog, "demo", "Haiku")
+
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok, "error: %v", err)
+	assert.Equal(t, "--model-config-key takes a model config key, not a model name. "+
+		`Keys that contain "Haiku": Anthropic.claude-haiku-4-5, Bedrock.anthropic.claude-haiku-4-5. `+
+		"To list all model keys on a project, run ldcli agent-control list-model-configs --project demo.", problem.Suggestion)
+}
+
+// The list of keys that contain the value stops at 5.
+func TestFindModelConfigListsAtMostFiveKeysThatContainTheValue(t *testing.T) {
+	var modelConfigs []syncapi.ModelConfig
+	for _, key := range []string{"A.gpt-1", "B.gpt-2", "C.gpt-3", "D.gpt-4", "E.gpt-5", "F.gpt-6", "G.gpt-7"} {
+		modelConfigs = append(modelConfigs, syncapi.ModelConfig{Key: key})
+	}
+
+	_, err := FindModelConfig(&fakeCatalog{modelConfigs: modelConfigs}, "demo", "gpt")
+
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok, "error: %v", err)
+	assert.Equal(t, "--model-config-key takes a model config key, not a model name. "+
+		`Keys that contain "gpt": A.gpt-1, B.gpt-2, C.gpt-3, D.gpt-4, E.gpt-5, and 2 more. `+
+		"To list all model keys on a project, run ldcli agent-control list-model-configs --project demo.", problem.Suggestion)
 }
 
 func TestSelectConfigSkipsTheProjectQuestionAndNamesAMissingProject(t *testing.T) {

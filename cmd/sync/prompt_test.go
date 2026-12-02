@@ -239,6 +239,15 @@ func TestPromptCommandHelpIncludesExamples(t *testing.T) {
 	}
 }
 
+// A model config key has a provider prefix. The example shows one, because
+// users copy the example.
+func TestLinkExampleUsesAModelConfigKey(t *testing.T) {
+	link, _, err := NewPromptCmd(nil).Find([]string{"link"})
+	require.NoError(t, err)
+
+	assert.Contains(t, link.Example, "--model-config-key OpenAI.gpt-5 ")
+}
+
 func TestPromptCommandsRegisterDiffFlag(t *testing.T) {
 	command := NewPromptCmd(nil)
 	tests := map[string]struct {

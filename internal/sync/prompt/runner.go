@@ -15,6 +15,7 @@ import (
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 	syncapi "github.com/launchdarkly/ldcli/internal/sync/api"
 	syncbootstrap "github.com/launchdarkly/ldcli/internal/sync/bootstrap"
+	synccreate "github.com/launchdarkly/ldcli/internal/sync/create"
 	syncdetach "github.com/launchdarkly/ldcli/internal/sync/detach"
 	syncinteractive "github.com/launchdarkly/ldcli/internal/sync/interactive"
 	synclink "github.com/launchdarkly/ldcli/internal/sync/link"
@@ -114,7 +115,14 @@ func (runner Runner) runSourceLink(options Options, workspace syncWorkspace, act
 	if action.ModelConfigKey != "" {
 		// The create uses the latest version of the model config, as an add
 		// does. The read happens before the plan, so the plan shows it.
-		modelConfig, err := runner.api(options).ModelConfig(action.ID.ProjectKey, action.ModelConfigKey)
+		client := runner.api(options)
+		modelConfig, err := client.ModelConfig(action.ID.ProjectKey, action.ModelConfigKey)
+		if syncapi.IsNotFound(err) {
+			// The list names the keys for a model name, which users often give.
+			if modelConfigs, listErr := client.ModelConfigs(action.ID.ProjectKey); listErr == nil {
+				return synccreate.ModelConfigNotFound(action.ID.ProjectKey, action.ModelConfigKey, modelConfigs)
+			}
+		}
 		if err != nil {
 			return err
 		}
