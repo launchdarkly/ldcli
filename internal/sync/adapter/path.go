@@ -261,8 +261,9 @@ func pathSyntaxError(path string, offset int, reason string) error {
 	)
 }
 
-// identifier reports whether a path can name key without quotes.
-func identifier(key string) bool {
+// isBareKey reports whether a path can name key without quotes, as in
+// agents.support. A key that is not bare needs quotes, as in ["max-tokens"].
+func isBareKey(key string) bool {
 	if key == "" || !identifierStart(key[0]) {
 		return false
 	}

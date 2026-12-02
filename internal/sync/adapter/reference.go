@@ -176,7 +176,7 @@ func fieldsOf(node *Node) string {
 		if key == "id" {
 			continue
 		}
-		if !identifier(key) {
+		if !isBareKey(key) {
 			key = fmt.Sprintf("[%q]", key)
 		}
 		names = append(names, key)
