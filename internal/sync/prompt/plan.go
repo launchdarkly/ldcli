@@ -141,7 +141,7 @@ func blockUnsupportedFields(resource *PlannedResource) {
 		suggestion := "Map only syncable fields, or link the value's real source."
 		if code == syncdomain.ErrorImportUnresolved && state.File != "" {
 			suggestion = "Link the imported value directly: " +
-				sourceLinkCommand(resource.ID, state.File, resource.Source.Format)
+				sourceLinkCommand(resource.ID, state.File)
 		}
 		setProblem(resource, syncdomain.NewProblem(
 			code,
@@ -197,17 +197,17 @@ func isEmptyPrompt(prompt any) bool {
 	return false
 }
 
-func sourceLinkCommand(id ResourceID, file, format string) string {
+func sourceLinkCommand(id ResourceID, file string) string {
 	if id.Kind == syncdomain.KindVariation {
 		configKey, variationKey, _ := id.VariationKeys()
 		return fmt.Sprintf(
-			"ldcli sync prompts link --file %s --format %s --project %s --config-key %s --key %s",
-			file, format, id.ProjectKey, configKey, variationKey,
+			"ldcli sync prompts link --file %s --project %s --config-key %s --key %s",
+			file, id.ProjectKey, configKey, variationKey,
 		)
 	}
 	return fmt.Sprintf(
-		"ldcli sync %ss link --file %s --format %s --project %s --key %s",
-		id.Kind, file, format, id.ProjectKey, id.LookupKey,
+		"ldcli sync %ss link --file %s --project %s --key %s",
+		id.Kind, file, id.ProjectKey, id.LookupKey,
 	)
 }
 

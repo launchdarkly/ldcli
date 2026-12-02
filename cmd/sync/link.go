@@ -17,7 +17,6 @@ var linkExamples = map[syncdomain.Kind]string{
 	syncdomain.KindVariation: `  # Link one Python agent to a prompt variation
   ldcli sync prompts link \
     --file app/agents.py \
-    --format python \
     --select 'agents[id="support"]' \
     --map prompt=instructions \
     --project production --config-key support --key default \
@@ -26,7 +25,6 @@ var linkExamples = map[syncdomain.Kind]string{
   # Create the config and the variation when LaunchDarkly has none
   ldcli sync prompts link \
     --file app/agents.py \
-    --format python \
     --select 'agents[id="support"]' \
     --map prompt=instructions \
     --project production --config-key support --key default \
@@ -35,7 +33,6 @@ var linkExamples = map[syncdomain.Kind]string{
 	syncdomain.KindTool: `  # Link one TypeScript MCP tool
   ldcli sync tools link \
     --file src/server.ts \
-    --format typescript \
     --select 'tools[id="lookup_order"]' \
     --map description=description \
     --project production --key lookup_order \
@@ -43,7 +40,6 @@ var linkExamples = map[syncdomain.Kind]string{
 	syncdomain.KindSkill: `  # Link one Agent Skill file
   ldcli sync skills link \
     --file .agents/skills/refunds/SKILL.md \
-    --format agent-skill \
     --project production --key refunds \
     --yes --no-input`,
 }
@@ -78,7 +74,6 @@ func newLinkCmd(client resources.Client, kind syncdomain.Kind) *cobra.Command {
 			return syncprompt.SourceLinkAction{
 				ID:             id,
 				File:           mustString(cmd, fileFlag),
-				Format:         mustString(cmd, formatFlag),
 				Select:         mustString(cmd, selectFlag),
 				Map:            fieldMap,
 				Upsert:         upsert,
@@ -89,7 +84,6 @@ func newLinkCmd(client resources.Client, kind syncdomain.Kind) *cobra.Command {
 	}
 	addTargetFlags(cmd, help)
 	cmd.Flags().String(fileFlag, "", "Repository source file")
-	cmd.Flags().String(formatFlag, "", "Source format, for example python, typescript, markdown, or json. Optional. The default comes from the file extension.")
 	cmd.Flags().String(selectFlag, "", "Source value to select, for example 'agents[id=\"support\"]'")
 	cmd.Flags().StringArray(mapFlag, nil, "Mapped field in field=path form. Repeat for more fields.")
 	cmd.Flags().Bool(upsertFlag, false, fmt.Sprintf("Create the %s in LaunchDarkly when it does not exist", noun))

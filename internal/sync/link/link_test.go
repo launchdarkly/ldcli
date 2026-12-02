@@ -25,7 +25,6 @@ support = Agent(instructions="Help with orders.")
 		WorkingDirectory: root,
 		ID:               id,
 		File:             "agents.py",
-		Format:           "python",
 		Select:           `agents[id="support"]`,
 		Map:              map[string]string{"prompt": "instructions"},
 	})
@@ -53,7 +52,7 @@ support = Agent(instructions="Help with orders.")
 	store := synclocal.NewStore(root)
 	options := Options{
 		Store: store, RepositoryRoot: root, WorkingDirectory: root, ID: id,
-		File: "agents.py", Format: "python", Select: `agents[id="support"]`,
+		File: "agents.py", Select: `agents[id="support"]`,
 		Map: map[string]string{"prompt": "instructions"},
 	}
 	prepared, err := Prepare(options)
@@ -94,7 +93,7 @@ support = Agent(instructions="Help with orders.")
 	store := synclocal.NewStore(root)
 	prepared, err := Prepare(Options{
 		Store: store, RepositoryRoot: root, WorkingDirectory: root, ID: id,
-		File: "agents.py", Format: "python", Select: `agents[id="support"]`,
+		File: "agents.py", Select: `agents[id="support"]`,
 		Map: map[string]string{"prompt": "instructions"},
 	})
 	require.NoError(t, err)
@@ -132,7 +131,7 @@ support = Agent(instructions="Help with orders.")
 
 	prepared, err := Prepare(Options{
 		Store: store, RepositoryRoot: root, WorkingDirectory: root, ID: id,
-		File: "agents.py", Format: "python", Select: `agents[id="support"]`,
+		File: "agents.py", Select: `agents[id="support"]`,
 		Map: map[string]string{"prompt": "instructions"},
 	})
 
@@ -153,7 +152,7 @@ support = Agent(instructions="Help with orders.")
 	store := synclocal.NewStore(root)
 	options := Options{
 		Store: store, RepositoryRoot: root, WorkingDirectory: root, ID: id,
-		File: "agents.py", Format: "python", Select: `agents[id="support"]`,
+		File: "agents.py", Select: `agents[id="support"]`,
 		Map: map[string]string{"prompt": "instructions"},
 	}
 	prepared, err := Prepare(options)
@@ -183,7 +182,7 @@ support = Agent(instructions="Help with orders.")
 	store := synclocal.NewStore(root)
 	options := Options{
 		Store: store, RepositoryRoot: root, WorkingDirectory: root, ID: id,
-		File: "agents.py", Format: "python", Select: `agents[id="support"]`,
+		File: "agents.py", Select: `agents[id="support"]`,
 		Map: map[string]string{"prompt": "instructions"},
 	}
 	prepared, err := Prepare(options)

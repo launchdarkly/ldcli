@@ -47,7 +47,6 @@ func TestSourceLinkFlagsBuildTargetAndMappings(t *testing.T) {
 	command := newLinkCmd(nil, syncdomain.KindVariation)
 	require.NoError(t, command.ParseFlags([]string{
 		"--file", "agents.py",
-		"--format", "python",
 		"--select", `agents[id="support"]`,
 		"--map", "prompt=instructions",
 		"--project", "production",
@@ -66,7 +65,7 @@ func TestSourceLinkFlagsBuildTargetAndMappings(t *testing.T) {
 func TestSourceLinkFlagsCarryTheUpsertIntent(t *testing.T) {
 	command := newLinkCmd(nil, syncdomain.KindVariation)
 	require.NoError(t, command.ParseFlags([]string{
-		"--file", "agents.py", "--format", "python", "--select", `agents[id="support"]`,
+		"--file", "agents.py", "--select", `agents[id="support"]`,
 		"--project", "production", "--config-key", "support", "--key", "default",
 		"--upsert", "--model-config-key", "gpt-5", "--mode", "completion",
 	}))
@@ -360,11 +359,11 @@ func TestSyncJoinedPlaintextNamesEachLocation(t *testing.T) {
 	assert.Equal(t, 4, report.Problems[0].Line)
 }
 
-func TestLinkFormatFlagIsOptional(t *testing.T) {
+// Link takes the format from the file extension, so it has no --format flag.
+func TestLinkHasNoFormatFlag(t *testing.T) {
 	for _, kind := range []syncdomain.Kind{syncdomain.KindVariation, syncdomain.KindTool, syncdomain.KindSkill} {
-		flag := newLinkCmd(nil, kind).Flags().Lookup(formatFlag)
-		require.NotNil(t, flag)
-		assert.Empty(t, flag.Annotations, "--format of %s link is not required", kind)
-		assert.Contains(t, flag.Usage, "file extension")
+		command := newLinkCmd(nil, kind)
+		assert.Nil(t, command.Flags().Lookup("format"), "%s link has no --format", kind)
+		assert.NotContains(t, command.Example, "--format", "%s link examples", kind)
 	}
 }

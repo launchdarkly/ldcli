@@ -59,7 +59,6 @@ type DetachAction struct {
 type SourceLinkAction struct {
 	ID     syncdomain.ResourceID
 	File   string
-	Format string
 	Select string
 	Map    map[string]string
 	// Upsert creates the resource in LaunchDarkly when it does not exist,
@@ -141,7 +140,7 @@ func (action SourceLinkAction) validate(scope syncdomain.Scope) error {
 		return fmt.Errorf("invalid --model-config-key %q", action.ModelConfigKey)
 	}
 	_, err := syncadapter.NormalizeReference(action.ID, syncdomain.Reference{
-		File: action.File, Format: action.Format, Select: action.Select, Map: action.Map,
+		File: action.File, Select: action.Select, Map: action.Map,
 	})
 	return err
 }

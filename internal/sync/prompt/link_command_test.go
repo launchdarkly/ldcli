@@ -26,7 +26,6 @@ func TestCLILinksAndDetachesRepositorySource(t *testing.T) {
 		t, root, api,
 		"link",
 		"--file", "prompt.md",
-		"--format", "markdown",
 		"--project", "production",
 		"--config-key", "support",
 		"--key", "default",
@@ -97,6 +96,8 @@ func TestCLILinkRefusesAnUnknownExtensionWithoutFormat(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `cannot tell the format of "prompt.txt" from its extension`)
-	assert.Contains(t, err.Error(), "Pass --format with one of: agent-skill, javascript, json, markdown, python, toml, typescript, yaml.")
+	assert.Contains(t, err.Error(), "Use a file with one of these extensions: "+
+		".cjs, .cts, .js, .json, .jsx, .markdown, .md, .mjs, .mts, .py, .toml, .ts, .tsx, .yaml, .yml. "+
+		"A skill can also use a SKILL.md file.")
 	assert.NoFileExists(t, filepath.Join(root, ".launchdarkly", "production", "configs", "support", "default.ref.yaml"))
 }

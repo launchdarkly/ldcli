@@ -19,7 +19,6 @@ type Options struct {
 	WorkingDirectory string
 	ID               syncdomain.ResourceID
 	File             string
-	Format           string
 	Select           string
 	Map              map[string]string
 }
@@ -47,7 +46,6 @@ func Prepare(options Options) (Prepared, error) {
 		options.RepositoryRoot,
 		options.WorkingDirectory,
 		options.File,
-		options.Format,
 		options.Select,
 		options.Map,
 	)

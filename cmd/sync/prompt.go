@@ -29,7 +29,6 @@ const (
 	diffFlag           = "diff"
 	dryRunFlag         = "dry-run"
 	fileFlag           = "file"
-	formatFlag         = "format"
 	jsonSchemaFlag     = "json-schema"
 	keyFlag            = "key"
 	modeFlag           = "mode"

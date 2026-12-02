@@ -150,7 +150,7 @@ func TestUnresolvedImportSuggestsExactLinkCommand(t *testing.T) {
 	require.NotNil(t, resource.Problem)
 	assert.Equal(t, syncdomain.ErrorImportUnresolved, resource.Problem.Code)
 	assert.Equal(t,
-		"Link the imported value directly: ldcli sync prompts link --file app/prompts.py --format python --project acme --config-key support --key default",
+		"Link the imported value directly: ldcli sync prompts link --file app/prompts.py --project acme --config-key support --key default",
 		resource.Problem.Suggestion,
 	)
 }

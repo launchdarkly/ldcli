@@ -2116,7 +2116,7 @@ support = Agent(instructions="Local instructions.")
 	output, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopePrompts,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "agents.py", Format: "python", Select: `agents[id="support"]`,
+			ID: id, File: "agents.py", Select: `agents[id="support"]`,
 			Map: map[string]string{"prompt": "instructions"},
 		},
 		Yes: true,
@@ -2167,7 +2167,7 @@ func TestLinkUpsertCreatesTheConfigAndTheVariation(t *testing.T) {
 	output, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopePrompts,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "agents.py", Format: "python", Select: `agents[id="support"]`,
+			ID: id, File: "agents.py", Select: `agents[id="support"]`,
 			Map: map[string]string{"prompt": "instructions"}, Upsert: true,
 		},
 		Yes: true,
@@ -2201,7 +2201,7 @@ func TestLinkUpsertCreatesTheVariationWithAModelConfig(t *testing.T) {
 	output, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopePrompts,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "prompt.md", Format: "markdown", Upsert: true, ModelConfigKey: "gpt-5",
+			ID: id, File: "prompt.md", Upsert: true, ModelConfigKey: "gpt-5",
 		},
 		Yes: true,
 	})
@@ -2226,7 +2226,7 @@ func TestLinkUpsertModeOverridesTheSourceMode(t *testing.T) {
 	_, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopePrompts,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "prompt.md", Format: "markdown", Upsert: true, Mode: syncdomain.VariationModeCompletion,
+			ID: id, File: "prompt.md", Upsert: true, Mode: syncdomain.VariationModeCompletion,
 		},
 		Yes: true,
 	})
@@ -2247,7 +2247,7 @@ func TestLinkWithoutUpsertNamesTheMissingConfig(t *testing.T) {
 
 	_, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope:  syncdomain.ScopePrompts,
-		Action: syncprompt.SourceLinkAction{ID: id, File: "prompt.md", Format: "markdown"},
+		Action: syncprompt.SourceLinkAction{ID: id, File: "prompt.md"},
 		Yes:    true,
 	})
 
@@ -2270,7 +2270,7 @@ func TestLinkUpsertCreatesAMissingTool(t *testing.T) {
 	output, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopeTools,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "tool.json", Format: "json", Select: "$",
+			ID: id, File: "tool.json", Select: "$",
 			Map: map[string]string{"description": "description", "schema": "schema"}, Upsert: true,
 		},
 		Yes: true,
@@ -2298,7 +2298,7 @@ func TestLinkUpsertCreatesAMissingToolUnderTheDefaultSetting(t *testing.T) {
 	output, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopeTools,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "tool.json", Format: "json", Select: "$",
+			ID: id, File: "tool.json", Select: "$",
 			Map: map[string]string{"description": "description", "schema": "schema"}, Upsert: true,
 		},
 		Yes: true,
@@ -2326,7 +2326,7 @@ func TestLinkUpsertCreatesAMissingSkillUnderTheDefaultSetting(t *testing.T) {
 	output, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopeSkills,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: ".agents/skills/refunds/SKILL.md", Format: "agent-skill", Upsert: true,
+			ID: id, File: ".agents/skills/refunds/SKILL.md", Upsert: true,
 		},
 		Yes: true,
 	})
@@ -2352,7 +2352,7 @@ func TestLinkUpsertDoesNotCreateAToolThatALaunchDarklyRuleOwns(t *testing.T) {
 	_, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopeTools,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "tool.json", Format: "json", Select: "$",
+			ID: id, File: "tool.json", Select: "$",
 			Map: map[string]string{"description": "description", "schema": "schema"}, Upsert: true,
 		},
 		Yes: true,
@@ -2415,7 +2415,7 @@ func TestLinkOverAManagedBaselinePlansAFirstSync(t *testing.T) {
 
 	stdout, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope:  syncdomain.ScopePrompts,
-		Action: syncprompt.SourceLinkAction{ID: id, File: "prompt.md", Format: "markdown"},
+		Action: syncprompt.SourceLinkAction{ID: id, File: "prompt.md"},
 		Yes:    true,
 	})
 
@@ -2438,7 +2438,7 @@ func TestSourceLinkKeepsJSONOutputValid(t *testing.T) {
 
 	stdout, notes, err := runScoped(t, root, api, syncprompt.Options{
 		Scope:  syncdomain.ScopePrompts,
-		Action: syncprompt.SourceLinkAction{ID: id, File: "prompt.md", Format: "markdown"},
+		Action: syncprompt.SourceLinkAction{ID: id, File: "prompt.md"},
 		Yes:    true,
 	})
 
@@ -2466,7 +2466,7 @@ func TestCompletionSourcePullsOneSystemMessage(t *testing.T) {
 	_, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopePrompts,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "prompt.md", Format: "markdown",
+			ID: id, File: "prompt.md",
 		},
 		Yes: true,
 	})
@@ -2506,7 +2506,7 @@ completion = Agent(
 	}
 	id := syncdomain.VariationID("production", "support", "default")
 	action := syncprompt.SourceLinkAction{
-		ID: id, File: "messages.py", Format: "python", Select: `agents[id="completion"]`,
+		ID: id, File: "messages.py", Select: `agents[id="completion"]`,
 		Map: map[string]string{"messages": "messages"},
 	}
 
@@ -2564,7 +2564,7 @@ Use the local policy.
 	output, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopeSkills,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: ".agents/skills/refunds/SKILL.md", Format: "agent-skill",
+			ID: id, File: ".agents/skills/refunds/SKILL.md",
 		},
 		Yes: true,
 	})
@@ -2603,7 +2603,7 @@ server.registerTool("lookup", {
 	output, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopeTools,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "tools.ts", Format: "typescript", Select: `tools[id="lookup"]`,
+			ID: id, File: "tools.ts", Select: `tools[id="lookup"]`,
 			Map: map[string]string{"description": "description", "schema": "inputSchema"},
 		},
 		Yes: true,
@@ -2635,7 +2635,7 @@ func TestSourceLinkWithoutConfirmationWritesNothing(t *testing.T) {
 	_, notes, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopePrompts,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "prompt.md", Format: "markdown",
+			ID: id, File: "prompt.md",
 		},
 	})
 
@@ -2653,7 +2653,6 @@ func TestStructuredSourceLinksPushAndPull(t *testing.T) {
 		scope        syncdomain.Scope
 		id           syncdomain.ResourceID
 		file         string
-		format       string
 		selectPath   string
 		fieldMap     map[string]string
 		source       string
@@ -2665,7 +2664,7 @@ func TestStructuredSourceLinksPushAndPull(t *testing.T) {
 		{
 			name: "JSON tool", scope: syncdomain.ScopeTools,
 			id:   syncdomain.ResourceID{Kind: syncdomain.KindTool, ProjectKey: "production", LookupKey: "lookup"},
-			file: "tools.json", format: "json", selectPath: `tools[1]`,
+			file: "tools.json", selectPath: `tools[1]`,
 			fieldMap: map[string]string{"description": "description", "schema": "inputSchema"},
 			source:   `{"tools":[{"name":"keep","description":"Keep","inputSchema":{"type":"null"}},{"name":"lookup","description":"Local lookup","inputSchema":{"type":"object"}}]}` + "\n",
 			api: &directAPI{
@@ -2690,7 +2689,7 @@ func TestStructuredSourceLinksPushAndPull(t *testing.T) {
 		{
 			name: "YAML variation", scope: syncdomain.ScopePrompts,
 			id:   syncdomain.VariationID("production", "support", "default"),
-			file: "agents.yaml", format: "yaml", selectPath: `agents[1]`,
+			file: "agents.yaml", selectPath: `agents[1]`,
 			fieldMap: map[string]string{"prompt": "prompt", "model": "model"},
 			source:   "agents:\n  - {name: keep, prompt: Keep, model: old}\n  - name: support\n    prompt: Local YAML prompt\n    model: gpt-5\n",
 			api: &directAPI{
@@ -2713,7 +2712,7 @@ func TestStructuredSourceLinksPushAndPull(t *testing.T) {
 		{
 			name: "TOML variation", scope: syncdomain.ScopePrompts,
 			id:   syncdomain.VariationID("production", "support", "default"),
-			file: "agents.toml", format: "toml", selectPath: "agents[1]",
+			file: "agents.toml", selectPath: "agents[1]",
 			fieldMap: map[string]string{"prompt": "prompt", "model": "model"},
 			source:   "agents = [{ name = \"keep\", prompt = \"Keep\", model = \"old\" }, { name = \"support\", prompt = \"Local TOML prompt\", model = \"gpt-5\" }]\n",
 			api: &directAPI{
@@ -2741,7 +2740,7 @@ func TestStructuredSourceLinksPushAndPull(t *testing.T) {
 			_, _, err := runScoped(t, root, test.api, syncprompt.Options{
 				Scope: test.scope,
 				Action: syncprompt.SourceLinkAction{
-					ID: test.id, File: test.file, Format: test.format,
+					ID: test.id, File: test.file,
 					Select: test.selectPath, Map: test.fieldMap,
 				},
 				Yes: true,
@@ -2795,7 +2794,7 @@ func TestIndexedSourceReorderBlocksSyncWithoutWrites(t *testing.T) {
 	_, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopeTools,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "tools.json", Format: "json", Select: "tools[1]",
+			ID: id, File: "tools.json", Select: "tools[1]",
 			Map: map[string]string{"description": "description", "schema": "inputSchema"},
 		},
 		Yes: true,
@@ -2846,7 +2845,7 @@ server.registerTool("lookup", {
 	}
 	id := syncdomain.ResourceID{Kind: syncdomain.KindTool, ProjectKey: "production", LookupKey: "lookup"}
 	action := syncprompt.SourceLinkAction{
-		ID: id, File: "tools.ts", Format: "typescript", Select: `tools[id="lookup"]`,
+		ID: id, File: "tools.ts", Select: `tools[id="lookup"]`,
 		Map: map[string]string{"description": "description", "schema": "inputSchema"},
 	}
 
@@ -2868,11 +2867,11 @@ server.registerTool("lookup", {
 
 func TestMarkdownProviderProfilesPullAndPreserveMetadata(t *testing.T) {
 	tests := []struct {
-		name, format, source, metadata string
+		name, source, metadata string
 	}{
-		{name: "Cursor", format: "markdown", source: "---\nglobs: \"src/**/*.ts\"\nalwaysApply: false\n---\n\nLocal\n", metadata: "alwaysApply: false"},
-		{name: "Copilot", format: "markdown", source: "---\napplyTo: \"src/**/*.ts\"\n---\n\nLocal\n", metadata: "applyTo: \"src/**/*.ts\""},
-		{name: "Claude", format: "markdown", source: "---\nname: support\nmodel: sonnet\n---\n\nLocal\n", metadata: "model: sonnet"},
+		{name: "Cursor", source: "---\nglobs: \"src/**/*.ts\"\nalwaysApply: false\n---\n\nLocal\n", metadata: "alwaysApply: false"},
+		{name: "Copilot", source: "---\napplyTo: \"src/**/*.ts\"\n---\n\nLocal\n", metadata: "applyTo: \"src/**/*.ts\""},
+		{name: "Claude", source: "---\nname: support\nmodel: sonnet\n---\n\nLocal\n", metadata: "model: sonnet"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -2892,7 +2891,7 @@ func TestMarkdownProviderProfilesPullAndPreserveMetadata(t *testing.T) {
 			_, _, err := runScoped(t, root, api, syncprompt.Options{
 				Scope: syncdomain.ScopePrompts,
 				Action: syncprompt.SourceLinkAction{
-					ID: id, File: "instructions.md", Format: test.format,
+					ID: id, File: "instructions.md",
 				},
 				Yes: true,
 			})
@@ -3710,7 +3709,7 @@ support = Agent(name="support", instructions="Help")
 		output, _, err := runScoped(t, root, api, syncprompt.Options{
 			Scope: syncdomain.ScopePrompts,
 			Action: syncprompt.SourceLinkAction{
-				ID: id, File: "agents.py", Format: "python", Select: selectPath,
+				ID: id, File: "agents.py", Select: selectPath,
 				Map: map[string]string{"prompt": "instructions"},
 			},
 			Yes: true,
@@ -3751,7 +3750,7 @@ support = Agent(name="support", instructions="Help")
 		_, _, err := runScoped(t, root, api, syncprompt.Options{
 			Scope: syncdomain.ScopePrompts,
 			Action: syncprompt.SourceLinkAction{
-				ID: id, File: "agents.py", Format: "python", Select: selectPath,
+				ID: id, File: "agents.py", Select: selectPath,
 				Map: map[string]string{"prompt": "instructions"},
 			},
 			Yes: true,
@@ -3933,7 +3932,7 @@ func TestLinkKeepsTheDescriptorWhenAStepAfterTheSyncFails(t *testing.T) {
 	_, _, err = runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopePrompts,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "agents.py", Format: "python", Select: `agents[id="support"]`,
+			ID: id, File: "agents.py", Select: `agents[id="support"]`,
 			Map: map[string]string{"prompt": "instructions"},
 		},
 		Yes: true, NoInput: true, ConflictPolicy: syncprompt.ConflictPolicy{Default: resolution},
@@ -3962,7 +3961,7 @@ func TestFailedLinkRestoresThePreviousDescriptor(t *testing.T) {
 		_, _, err := runScoped(t, root, api, syncprompt.Options{
 			Scope: syncdomain.ScopePrompts,
 			Action: syncprompt.SourceLinkAction{
-				ID: id, File: "agents.py", Format: "python", Select: `agents[id="support"]`,
+				ID: id, File: "agents.py", Select: `agents[id="support"]`,
 				Map: map[string]string{"prompt": "instructions"},
 			},
 			Yes: true,
@@ -3985,7 +3984,7 @@ func TestFailedLinkRestoresThePreviousDescriptor(t *testing.T) {
 	_, _, err = runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopePrompts,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "agents.py", Format: "python", Select: `agents[0]`,
+			ID: id, File: "agents.py", Select: `agents[0]`,
 			Map: map[string]string{"prompt": "instructions"},
 		},
 		Yes: true,

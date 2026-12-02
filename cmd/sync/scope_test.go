@@ -26,19 +26,19 @@ var syncCommandFlags = map[string][]string{
 	"sync prompts attach skill": {"conflict", "diff", "no-input", "project", "resolve", "to", "yes"},
 	"sync prompts detach":       {"archive", "config-key", "key", "no-input", "project", "yes"},
 	"sync prompts link": {
-		"config-key", "conflict", "diff", "file", "format", "key", "map",
+		"config-key", "conflict", "diff", "file", "key", "map",
 		"mode", "model-config-key", "no-input", "project", "resolve", "select", "upsert", "yes",
 	},
 	"sync tools":         {"conflict", "diff", "dry-run", "key", "no-input", "project", "yes"},
 	"sync tools watch":   {"conflict", "diff", "key", "no-input", "project", "yes"},
 	"sync tools add":     {"description", "diff", "dry-run", "json-schema", "key", "no-input", "project", "yes"},
 	"sync tools detach":  {"key", "no-input", "project", "yes"},
-	"sync tools link":    {"conflict", "diff", "file", "format", "key", "map", "no-input", "project", "select", "upsert", "yes"},
+	"sync tools link":    {"conflict", "diff", "file", "key", "map", "no-input", "project", "select", "upsert", "yes"},
 	"sync skills":        {"conflict", "diff", "dry-run", "key", "no-input", "project", "yes"},
 	"sync skills watch":  {"conflict", "diff", "key", "no-input", "project", "yes"},
 	"sync skills add":    {"content", "description", "diff", "dry-run", "key", "name", "no-input", "project", "yes"},
 	"sync skills detach": {"key", "no-input", "project", "yes"},
-	"sync skills link":   {"conflict", "diff", "file", "format", "key", "map", "no-input", "project", "select", "upsert", "yes"},
+	"sync skills link":   {"conflict", "diff", "file", "key", "map", "no-input", "project", "select", "upsert", "yes"},
 }
 
 func TestSyncCommandsHaveExactFlags(t *testing.T) {
