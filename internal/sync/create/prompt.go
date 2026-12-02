@@ -93,7 +93,12 @@ func FindModelConfig(catalog Catalog, projectKey, key string) (syncapi.ModelConf
 func ModelConfigNotFound(projectKey, key string, modelConfigs []syncapi.ModelConfig) *syncdomain.Problem {
 	lower := strings.ToLower(key)
 	var exact, partial []string
+	seen := map[string]bool{}
 	for _, modelConfig := range modelConfigs {
+		if seen[modelConfig.Key] {
+			continue
+		}
+		seen[modelConfig.Key] = true
 		switch {
 		case strings.EqualFold(modelConfig.ID, key) || strings.EqualFold(modelConfig.Name, key) ||
 			strings.HasSuffix(strings.ToLower(modelConfig.Key), "."+lower):

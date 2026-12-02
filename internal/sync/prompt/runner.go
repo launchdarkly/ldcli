@@ -117,7 +117,9 @@ func (runner Runner) runSourceLink(options Options, workspace syncWorkspace, act
 		// does. The read happens before the plan, so the plan shows it.
 		client := runner.api(options)
 		modelConfig, err := client.ModelConfig(action.ID.ProjectKey, action.ModelConfigKey)
-		if syncapi.IsNotFound(err) {
+		// LaunchDarkly refuses a key with a space, such as a model name from
+		// the UI, with invalid_request. Treat it as a key that is not found.
+		if syncapi.IsNotFound(err) || syncapi.ResponseCode(err) == "invalid_request" {
 			// The list names the keys for a model name, which users often give.
 			if modelConfigs, listErr := client.ModelConfigs(action.ID.ProjectKey); listErr == nil {
 				return synccreate.ModelConfigNotFound(action.ID.ProjectKey, action.ModelConfigKey, modelConfigs)

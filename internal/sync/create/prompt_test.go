@@ -82,6 +82,19 @@ func TestFindModelConfigListsAtMostFiveKeysThatContainTheValue(t *testing.T) {
 		"To list all model keys on a project, run ldcli agent-control list-model-configs --project demo.", problem.Suggestion)
 }
 
+// The list of model configs can hold one model config twice. The problem
+// names each key once.
+func TestFindModelConfigNamesEachKeyOnce(t *testing.T) {
+	haiku := syncapi.ModelConfig{Key: "Anthropic.claude-haiku-4-5", ID: "claude-haiku-4-5", Name: "Claude Haiku 4.5"}
+	catalog := &fakeCatalog{modelConfigs: []syncapi.ModelConfig{haiku, haiku}}
+
+	_, err := FindModelConfig(catalog, "demo", "haiku")
+	assert.ErrorContains(t, err, `Keys that contain "haiku": Anthropic.claude-haiku-4-5. `)
+
+	_, err = FindModelConfig(catalog, "demo", "claude-haiku-4-5")
+	assert.ErrorContains(t, err, `Keys for "claude-haiku-4-5": Anthropic.claude-haiku-4-5. `)
+}
+
 func TestSelectConfigSkipsTheProjectQuestionAndNamesAMissingProject(t *testing.T) {
 	catalog := &fakeCatalog{}
 	questions := Questions{Allowed: true, Input: &bytes.Buffer{}, Output: &bytes.Buffer{}}
