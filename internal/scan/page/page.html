@@ -235,8 +235,9 @@ function renderBody() {
       el("td", { className: "num", textContent: String((f.callSites || []).length) }),
       manyRepos ? el("td", { textContent: repos(f).join(", ") }) : null,
     ]);
-    tr.onclick = () => { open.has(f.flagKey) ? open.delete(f.flagKey) : open.add(f.flagKey); renderBody(); };
-    return open.has(f.flagKey) ? [tr, detail(f)] : [tr];
+    const rowId = (f.projectKey || "") + "\u0000" + f.flagKey;
+    tr.onclick = () => { open.has(rowId) ? open.delete(rowId) : open.add(rowId); renderBody(); };
+    return open.has(rowId) ? [tr, detail(f)] : [tr];
   }));
 }
 
