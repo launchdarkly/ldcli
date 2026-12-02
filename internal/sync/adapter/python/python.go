@@ -31,6 +31,9 @@ func (pythonAdapter) Inspect(bundle adapter.SourceBundle) (*adapter.Node, error)
 
 func (pythonAdapter) Defaults(syncdomain.Kind) (string, map[string]string) { return "", nil }
 
+// SelectsStrings marks Python as a format whose select can pick a plain string.
+func (pythonAdapter) SelectsStrings() {}
+
 func (pythonAdapter) Dependencies(document adapter.Document) ([]string, error) {
 	tree, err := code.ParseTree(document, sitter.NewLanguage(python.Language()))
 	if err != nil {

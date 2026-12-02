@@ -242,3 +242,24 @@ const team = [new Agent({ name: "triage", instructions: "NEW" }), new Agent({ na
 	assert.Equal(t, "A", *projection.(syncdomain.VariationProjection).Instructions, "a named agent keeps its id wherever it moves")
 	assert.Empty(t, selections, "a name is a stable identity")
 }
+
+func TestTypeScriptAndJavaScriptStringConstantNeedsNoMap(t *testing.T) {
+	source := fixtureFile(t, "typescript/langchain.ts")
+	id := syncdomain.VariationID("project", "config", "default")
+	for format, file := range map[string]string{"typescript": "langchain.ts", "javascript": "langchain.js"} {
+		t.Run(format, func(t *testing.T) {
+			bundle := adaptertest.Bundle(file, source)
+			resolved, err := adapter.ResolveReference(bundle, id, syncdomain.Reference{
+				File: file, Format: format, Select: `constants[id="build.prompt"]`,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, map[string]string{"prompt": "$"}, resolved.Map)
+
+			projection, err := adapter.ParseSource(bundle, id, resolved)
+			require.NoError(t, err)
+			variation := projection.(syncdomain.VariationProjection)
+			require.NotNil(t, variation.Instructions)
+			assert.Equal(t, "Function-local prompt.", *variation.Instructions)
+		})
+	}
+}

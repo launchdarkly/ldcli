@@ -334,7 +334,7 @@ func TestReferenceValidationUsesStableProblem(t *testing.T) {
 	tests := []syncdomain.Reference{
 		{Format: "python", Select: `agents[id="support"]`, Map: map[string]string{"prompt": "instructions"}},
 		{File: "agents.py", Format: "python", Map: map[string]string{"prompt": "instructions"}},
-		{File: "agents.py", Format: "python", Select: `agents[id="support"]`},
+		{File: "agents.json", Format: "json", Select: `agents[id="support"]`},
 		{File: "agents.py", Format: "python", Select: `agents[id="support"]`, Map: map[string]string{"description": "instructions"}},
 	}
 	for _, reference := range tests {

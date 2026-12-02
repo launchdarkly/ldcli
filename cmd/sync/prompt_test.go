@@ -150,6 +150,20 @@ func TestLinkValidatesTheTargetFlags(t *testing.T) {
 	assert.Contains(t, err.Error(), "--key")
 }
 
+func TestLinkMapFlagNamesTheStringDefault(t *testing.T) {
+	command := NewSyncCmd(nil, nil)
+	for _, name := range []string{"prompts", "tools", "skills"} {
+		link, _, err := command.Find([]string{name, "link"})
+		require.NoError(t, err)
+		assert.Equal(
+			t,
+			"Mapped field in field=path form. Repeat for more fields. "+
+				"If a Python, TypeScript, or JavaScript select picks a string, the map is optional.",
+			link.Flags().Lookup("map").Usage,
+		)
+	}
+}
+
 func TestSyncCommandIncludesExamples(t *testing.T) {
 	command := NewSyncCmd(nil, nil)
 
