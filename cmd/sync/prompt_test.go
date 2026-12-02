@@ -43,6 +43,36 @@ func TestPromptCommandUsesActionSubcommands(t *testing.T) {
 	assert.Nil(t, toolLink.Flags().Lookup(modeFlag))
 }
 
+// The link help of a variation explains --select and --map: what each one
+// does, which formats need them, and an example for a code constant.
+func TestVariationLinkHelpExplainsSelectAndMap(t *testing.T) {
+	command := newLinkCmd(nil, syncdomain.KindVariation)
+
+	assert.Contains(t, command.Long, "--select picks one value in the file")
+	assert.Contains(t, command.Long, "--map names the part of the selected value that becomes each field")
+	assert.Contains(t, command.Long, "\n  Python, TypeScript, JavaScript: pass --select. "+
+		"Pass --map too, unless the value is a string. For a string, --map is prompt=$.\n")
+	assert.Contains(t, command.Long, "\n  JSON, YAML, TOML: --select is $ by default. Pass --map.\n")
+	assert.Contains(t, command.Long, "\n  Markdown: --select is $ and --map is prompt=body by default.\n")
+	assert.Contains(t, command.Long, "If a Python, TypeScript, or JavaScript file has no --select, the error lists the paths in the file.")
+	assert.NotContains(t, command.Long, "--format")
+	assert.Contains(t, command.Example, `--select 'constants[id="BASE_PROMPT"]'`)
+	assert.NotContains(t, command.Example, `--map 'prompt=$'`, "a string constant needs no --map")
+	assert.Contains(t, command.Flags().Lookup(selectFlag).Usage, "not a field=path mapping")
+}
+
+// The link help of a skill names the SKILL.md file, the only file that gets
+// the agent-skill format.
+func TestSkillLinkHelpNamesTheSkillFile(t *testing.T) {
+	command := newLinkCmd(nil, syncdomain.KindSkill)
+
+	assert.Contains(t, command.Long, "\n  SKILL.md: --select is $, and --map takes the description and the body of the file.\n")
+	assert.Contains(t, command.Long, "\n  Python, TypeScript, JavaScript: pass --select. "+
+		"Pass --map too, unless the value is a string. For a string, --map is markdown=$.\n")
+	assert.Contains(t, command.Long, "\n  Other files: --select is $ by default. Pass --map.")
+	assert.NotContains(t, command.Long, "agent-skill files")
+}
+
 func TestSourceLinkFlagsBuildTargetAndMappings(t *testing.T) {
 	command := newLinkCmd(nil, syncdomain.KindVariation)
 	require.NoError(t, command.ParseFlags([]string{
@@ -152,15 +182,20 @@ func TestLinkValidatesTheTargetFlags(t *testing.T) {
 
 func TestLinkMapFlagNamesTheStringDefault(t *testing.T) {
 	command := NewSyncCmd(nil, nil)
-	for _, name := range []string{"prompts", "tools", "skills"} {
+	usage := map[string]string{
+		"prompts": "Field and its path in the selected value, in field=path form, for example prompt=instructions. " +
+			"Repeat for more fields. Optional for a Markdown file, " +
+			"or for a Python, TypeScript, or JavaScript select that picks a string.",
+		"tools": "Field and its path in the selected value, in field=path form, for example description=instructions. " +
+			"Repeat for more fields. Optional for a Python, TypeScript, or JavaScript select that picks a string.",
+		"skills": "Field and its path in the selected value, in field=path form, for example description=instructions. " +
+			"Repeat for more fields. Optional for a SKILL.md file, " +
+			"or for a Python, TypeScript, or JavaScript select that picks a string.",
+	}
+	for name, want := range usage {
 		link, _, err := command.Find([]string{name, "link"})
 		require.NoError(t, err)
-		assert.Equal(
-			t,
-			"Mapped field in field=path form. Repeat for more fields. "+
-				"If a Python, TypeScript, or JavaScript select picks a string, the map is optional.",
-			link.Flags().Lookup("map").Usage,
-		)
+		assert.Equal(t, want, link.Flags().Lookup("map").Usage, "%s link", name)
 	}
 }
 

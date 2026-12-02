@@ -29,13 +29,21 @@ func NormalizeReference(id syncdomain.ResourceID, reference syncdomain.Reference
 	defaultSelect, defaultMap := registered.Defaults(id.Kind)
 	if reference.Select == "" {
 		if defaultSelect == "" {
-			return syncdomain.Reference{}, invalidReference(
-				id, fmt.Sprintf("select is required for format %q", reference.Format), "Pass --select.",
-			)
+			return syncdomain.Reference{}, selectRequired(id, reference.Format, "Pass --select.")
 		}
 		reference.Select = defaultSelect
 	}
+	_, selectsStrings := registered.(stringSelector)
 	if err := ParsePath(reference.Select); err != nil {
+		if name, _, found := strings.Cut(reference.Select, "="); found && ParsePath(name) == nil {
+			if problem, ok := syncdomain.ProblemFrom(err); ok {
+				problem.Suggestion = "--select takes a path, not a field=path mapping. " +
+					"Pass the path of one value in --select. Put field=path mappings in --map."
+				if selectsStrings {
+					problem.Suggestion += " If the value is a string, --map is optional."
+				}
+			}
+		}
 		return syncdomain.Reference{}, annotateProblem(
 			fmt.Errorf("select %q: %w", reference.Select, err), id, reference.File,
 		)
@@ -43,10 +51,10 @@ func NormalizeReference(id syncdomain.ResourceID, reference syncdomain.Reference
 	if len(reference.Map) == 0 {
 		// A code format can leave out the map when the selected value is a
 		// string. ResolveReference reads the source and fills the map.
-		_, selectsStrings := registered.(stringSelector)
 		if len(defaultMap) == 0 && !selectsStrings {
 			return syncdomain.Reference{}, invalidReference(
-				id, "map is required", "Pass at least one --map field=path value.",
+				id, fmt.Sprintf("map is required for format %q", reference.Format),
+				fmt.Sprintf("Pass --map, for example --map %s=<path>.", textField(id.Kind)),
 			)
 		}
 		reference.Map = defaultMap
@@ -185,6 +193,53 @@ func fieldsOf(node *Node) string {
 		return ""
 	}
 	return " Fields of the selected value: " + strings.Join(names, ", ") + "."
+}
+
+// selectRequired is the problem of a reference without a select in a format
+// that has no default select.
+func selectRequired(id syncdomain.ResourceID, format, suggestion string) error {
+	return syncdomain.NewProblem(
+		syncdomain.ErrorSelectRequired, fmt.Sprintf("select is required for format %q", format), suggestion,
+	).WithResource(id)
+}
+
+// SelectRequired reads the source of a reference that has no select, and
+// returns the problem with the paths at the top of the file. It returns nil
+// when the reference has a select, or its format has a default select.
+func SelectRequired(bundle SourceBundle, id syncdomain.ResourceID, reference syncdomain.Reference) error {
+	if reference.Select != "" {
+		return nil
+	}
+	format := reference.Format
+	if format == "" {
+		inferred, err := inferFormat(id, reference.File)
+		if err != nil {
+			return err
+		}
+		format = inferred
+	}
+	registered, err := lookup(format)
+	if err != nil {
+		return err
+	}
+	if defaultSelect, _ := registered.Defaults(id.Kind); defaultSelect != "" {
+		return nil
+	}
+	suggestion := "Pass --select with the path of one value."
+	if root, err := Parse(bundle, format); err == nil {
+		if paths := pathList(root); paths != "" {
+			suggestion += " Paths in the file: " + paths + "."
+		}
+	}
+	if _, ok := registered.(stringSelector); ok {
+		suggestion += " If the value is a string, --map is optional."
+	}
+	return annotateProblem(selectRequired(id, format, suggestion), id, bundle.Primary.Path)
+}
+
+// InferFormat returns the format that a file gets from its extension.
+func InferFormat(id syncdomain.ResourceID, file string) (string, error) {
+	return inferFormat(id, file)
 }
 
 func invalidReference(id syncdomain.ResourceID, message, suggestion string) error {

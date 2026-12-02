@@ -263,6 +263,40 @@ func TestPromptPushDoesNotBlameTheRoleWhenTheLockRejectsTheWrite(t *testing.T) {
 	assert.Contains(t, err.Error(), "is managed in code")
 }
 
+// A deleted file of a variation that code owns gives the repository no value
+// to push. Sync still refuses, and the problem names the variation and the
+// commands that restore the file or stop the sync.
+func TestDeletedFileOfACodeOwnedVariationNamesTheRecoveryCommands(t *testing.T) {
+	root := initRepository(t)
+	baseline := variation("Baseline")
+	writeManifest(t, root, baseline)
+	api := &directAPI{variation: pointer(baseline)}
+	api.directions = map[string]syncdomain.SyncDirection{supportDefaultSetting: syncdomain.SyncDirectionCodeCanonical}
+	api.patterns = map[string]string{supportDefaultSetting: "support/default"}
+
+	_, _, err := runPrompt(t, root, api, "--yes", "--output=plaintext")
+
+	require.EqualError(t, err, "variation production/support/default: "+
+		"the file is missing, and this repository owns the variation (code: local_file_missing)\n"+
+		"Suggestion: To restore the file from LaunchDarkly, run ldcli sync prompts add production/support/default. "+
+		"To stop the sync of the variation, run ldcli sync prompts detach production/support/default.")
+	assert.Zero(t, countRequests(api.requests, http.MethodPatch, "/variations/default"), "sync writes nothing")
+
+	// Both commands in the suggestion work on this repository.
+	detachRoot := initRepository(t)
+	writeManifest(t, detachRoot, baseline)
+	_, _, err = runPrompt(t, detachRoot, api, "detach", "production/support/default", "--yes", "--no-input")
+	require.NoError(t, err)
+	_, _, err = runPrompt(t, detachRoot, api, "--yes")
+	require.NoError(t, err, "a detached variation does not sync")
+
+	_, _, err = runPrompt(t, root, api, "add", "production/support/default", "--yes", "--no-input")
+	require.NoError(t, err)
+	_, _, err = runPrompt(t, root, api, "--yes")
+	require.NoError(t, err, "a restored file syncs")
+	assert.Zero(t, countRequests(api.requests, http.MethodPatch, "/variations/default"), "the restore writes nothing")
+}
+
 // A create that an explicit LaunchDarkly rule blocks is an error, not a pull,
 // so it gets no "pulled, not pushed" note.
 func TestCreateBlockedByALaunchDarklyRuleHasNoManagedNote(t *testing.T) {

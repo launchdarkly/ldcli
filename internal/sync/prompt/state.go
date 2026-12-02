@@ -395,6 +395,8 @@ func enforceDirection(resource *PlannedResource, direction syncdomain.SyncDirect
 				// LaunchDarkly deleted the linked resource, and the repository
 				// still has its value, so the recovery is detach.
 				setProblem(resource, linkedResourceDeleted(resource))
+			case resource.Source == nil && !resource.hasLocal() && resource.ID.Kind == syncdomain.KindVariation:
+				setProblem(resource, localFileMissing(resource.ID))
 			default:
 				resource.Action = ActionError
 				resource.Error = "code-canonical resource has no repository value to publish"
@@ -419,6 +421,20 @@ func enforceDirection(resource *PlannedResource, direction syncdomain.SyncDirect
 			resource.Error = "server-canonical resource does not exist in LaunchDarkly"
 		}
 	}
+}
+
+// localFileMissing returns the problem of a variation that this repository
+// owns and whose file is missing. Sync does not push a deletion, so the
+// problem names the commands that restore the file or stop the sync.
+func localFileMissing(id ResourceID) *syncdomain.Problem {
+	configKey, variationKey, _ := id.VariationKeys()
+	label := id.ProjectKey + "/" + configKey + "/" + variationKey
+	return syncdomain.NewProblem(
+		syncdomain.ErrorLocalFileMissing,
+		"the file is missing, and this repository owns the variation",
+		"To restore the file from LaunchDarkly, run ldcli sync prompts add "+label+". "+
+			"To stop the sync of the variation, run ldcli sync prompts detach "+label+".",
+	).WithResource(id)
 }
 
 // blockLinkedDelete turns the deletion of a linked resource into a problem

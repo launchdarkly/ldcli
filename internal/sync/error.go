@@ -36,6 +36,9 @@ const (
 	ErrorResourceDeleted             ErrorCode = "resource_deleted_in_launchdarkly"
 	ErrorPlaceholderAmbiguous        ErrorCode = "placeholder_translation_ambiguous"
 	ErrorImportUnresolved            ErrorCode = "import_unresolved"
+	ErrorNoVariations                ErrorCode = "no_variations"
+	ErrorSelectRequired              ErrorCode = "select_required"
+	ErrorLocalFileMissing            ErrorCode = "local_file_missing"
 	// ErrorMultipleProblems reports several problems at once. The message
 	// has every problem, and the problems field has the structured ones.
 	ErrorMultipleProblems ErrorCode = "multiple_problems"
