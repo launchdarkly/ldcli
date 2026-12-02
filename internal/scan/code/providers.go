@@ -99,12 +99,13 @@ func rootMaps(defs []definition, roots int) (exports, keyConsts []langMaps, wrap
 		}
 		listed[id] = true
 		wrappers = append(wrappers, WrapperMapping{
-			ExportName:   d.ref.WrapperName,
-			FlagKey:      d.ref.FlagKey,
-			DefaultValue: d.ref.DefaultValue,
-			KeyConst:     d.ref.KeyConst,
-			FilePath:     d.ref.FilePath,
-			Line:         d.ref.Line,
+			ExportName:    d.ref.WrapperName,
+			FlagKey:       d.ref.FlagKey,
+			DefaultValue:  d.ref.DefaultValue,
+			VariationType: d.ref.VariationType,
+			KeyConst:      d.ref.KeyConst,
+			FilePath:      d.ref.FilePath,
+			Line:          d.ref.Line,
 		})
 	}
 	return exports, keyConsts, wrappers
