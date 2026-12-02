@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flag scan</title>
+<style>
+:root {
+  --bg: #ffffff;
+  --panel: #f6f7f9;
+  --text: #1b1f24;
+  --muted: #5f6b7a;
+  --border: #dde1e6;
+  --accent: #3d5afe;
+  --green: #1f8a4c;
+  --green-bg: #e3f4ea;
+  --purple: #7a3fc4;
+  --purple-bg: #efe6fb;
+  --red: #c0392b;
+  --red-bg: #fbe5e2;
+  --gray-bg: #eceef1;
+  --code: #f0f2f5;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14171b;
+    --panel: #1c2026;
+    --text: #e6e9ed;
+    --muted: #97a2b0;
+    --border: #2d333b;
+    --accent: #8c9eff;
+    --green: #5fd38d;
+    --green-bg: #173826;
+    --purple: #c39bff;
+    --purple-bg: #33204d;
+    --red: #ff8a7a;
+    --red-bg: #4a1f1a;
+    --gray-bg: #262b32;
+    --code: #20252c;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+main { max-width: 1400px; margin: 0 auto; padding: 24px 16px 48px; }
+h1 { font-size: 20px; margin: 0 0 4px; }
+.meta { color: var(--muted); margin-bottom: 16px; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+.chip {
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 4px 12px;
+  cursor: pointer;
+  font: inherit;
+}
+.chip[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th {
+  background: var(--panel);
+  font-weight: 600;
+  white-space: nowrap;
+  position: sticky;
+  top: 0;
+}
+tr.row { cursor: pointer; }
+tr.row:hover td { background: var(--panel); }
+.key { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; white-space: nowrap; }
+.name { color: var(--muted); font-size: 12px; }
+.status {
+  display: inline-block;
+  min-width: 52px;
+  text-align: center;
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.status.removable-fully-on { color: var(--purple); background: var(--purple-bg); }
+.status.removable-never-on { color: var(--purple); background: transparent; box-shadow: inset 0 0 0 1px var(--purple); }
+.status.active { color: var(--green); background: var(--green-bg); }
+.status.stuck { color: var(--red); background: var(--red-bg); }
+.status.missing { white-space: nowrap; color: var(--red); background: transparent; box-shadow: inset 0 0 0 1px var(--red); }
+.status.none, .status.new, .status.permanent { color: var(--muted); background: var(--gray-bg); }
+.env { white-space: nowrap; }
+.default { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: nowrap; border-radius: 3px; padding: 0 4px; }
+.default.differs-from-off { color: var(--red); background: var(--red-bg); font-weight: 600; }
+.onoff { font-size: 11px; font-weight: 600; border-radius: 3px; padding: 0 4px; margin-right: 4px; }
+.onoff.on { color: var(--green); background: var(--green-bg); }
+.onoff.off { color: var(--muted); background: var(--gray-bg); }
+.serves + .serves { margin-left: 4px; }
+.serves {  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.stage { white-space: nowrap; font-size: 12px; color: var(--muted); }
+.stage.ready-for-code-removal, .stage.ready-to-archive { color: var(--purple); font-weight: 600; }
+.num { text-align: right; }
+.muted { color: var(--muted); }
+tr.detail td { background: var(--panel); }
+.detail-grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+.detail-grid h3 { font-size: 13px; margin: 0 0 6px; }
+.detail-grid ul { margin: 0; padding-left: 18px; }
+.detail-grid li { margin-bottom: 4px; }
+code { background: var(--code); border-radius: 3px; padding: 0 3px; font-size: 12px; }
+.empty { padding: 24px; text-align: center; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Flag scan</h1>
+  <div class="meta" id="meta"></div>
+  <div class="controls" id="chips"></div>
+  <div class="wrap"><table id="table"><thead></thead><tbody></tbody></table></div>
+</main>
+<script type="application/json" id="data">__SCAN_DATA__</script>
+<script>
+const data = JSON.parse(document.getElementById("data").textContent);
+const flags = data.flags || [];
+const statuses = { missing: "Not in LaunchDarkly", stuck: "Stuck", active: "Active", "removable-fully-on": "Removable, fully on", "removable-never-on": "Removable, never on", new: "New", permanent: "Permanent", "": "No data" };
+const order = Object.keys(statuses);
+const stages = { live: "Live", "ready-for-code-removal": "Ready for code removal", "ready-to-archive": "Ready to archive", deprecated: "Deprecated" };
+const status = (f) => f.live?.status === "removable" ? "removable-" + (f.live.removal || "fully-on") : f.live?.status || "";
+const repos = (f) => [...new Set([...(f.callSites || []), ...(f.definitions || [])].map((s) => s.repo).filter(Boolean))].sort();
+const envKeys = [...new Set(flags.flatMap((f) => Object.keys(f.live?.environments || {})))]
+  .sort((a, b) => (b === "production") - (a === "production") || a.localeCompare(b));
+const manyRepos = new Set(flags.flatMap(repos)).size > 1;
+const open = new Set();
+let shown = "all";
+let onlyMismatch = false;
+
+function el(tag, attrs = {}, children = []) {
+  const node = Object.assign(document.createElement(tag), attrs);
+  node.append(...children.filter((c) => c != null));
+  return node;
+}
+
+const title = data.projectKey ? "Flag scan: " + data.projectKey : "Flag scan";
+document.title = document.getElementById("title").textContent = title;
+const stats = data.stats || {};
+document.getElementById("meta").textContent = [
+  data.dir || (data.repos || []).map((r) => r.name).join(", "),
+  `${stats.flags || flags.length} flags`, `${stats.callSites || 0} call sites`, `${stats.filesScanned || 0} files`,
+  envKeys.length ? "environments: " + envKeys.join(", ") : "no live data (run the scan with --live)",
+].filter(Boolean).join(" · ");
+
+const defaultNotes = {
+  "differs-from-off": "A code default is not the off variation. If the SDK falls back to the code default, users get a value that LaunchDarkly does not serve when the flag is off.",
+};
+const headers = ["Status", "Lifecycle", "Flag", ...envKeys, "Default", "Last change", "Maintainer", "Call sites", ...(manyRepos ? ["Repositories"] : [])];
+document.querySelector("#table thead").append(el("tr", {}, headers.map((h) => el("th", { textContent: h }))));
+
+function renderChips() {
+  const box = document.getElementById("chips");
+  box.replaceChildren(...["all", ...order].map((s) => {
+    const count = s === "all" ? flags.length : flags.filter((f) => status(f) === s).length;
+    if (!count) return null;
+    const chip = el("button", { type: "button", className: "chip", textContent: `${s === "all" ? "All" : statuses[s]} ${count}` });
+    chip.setAttribute("aria-pressed", String(shown === s));
+    chip.onclick = () => { shown = s; renderChips(); renderBody(); };
+    return chip;
+  }).filter(Boolean));
+  const mismatches = flags.filter((f) => f.defaultCheck).length;
+  if (mismatches) {
+    const chip = el("button", { type: "button", className: "chip", textContent: `Default mismatch ${mismatches}`, title: defaultNotes["differs-from-off"] });
+    chip.setAttribute("aria-pressed", String(onlyMismatch));
+    chip.onclick = () => { onlyMismatch = !onlyMismatch; renderChips(); renderBody(); };
+    box.append(chip);
+  }
+}
+
+function envCell(f, env) {
+  const s = f.live?.environments?.[env];
+  if (!s) return el("td", { className: "env muted", textContent: "–" });
+  const fall = s.fallthrough || [];
+  const mismatch = f.defaultMismatchEnvs?.includes(env);
+  const short = (v) => v.length > 16 ? v.slice(0, 15) + "…" : v;
+  const roles = (v) => [
+    fall.includes(v) && "the fallthrough value (served when no rule matches)",
+    v === s.off && "the off variation (served when the flag is off)",
+  ].filter(Boolean);
+  const tip = (v) => v + "\n" + (roles(v).length ? "This is " + roles(v).join(" and ") + "." : "Served by a rule, target or rollout.");
+  const others = (s.serves || []).filter((v) => !(mismatch && v === s.off));
+  const hidden = others.slice(2);
+  const mismatchTip = "Off variation: " + s.off + "\nThe code default is " + (f.defaults || []).join(", ") + ". If the flag is off, or the SDK cannot reach LaunchDarkly, the code gets the default and not " + s.off + ".";
+  return el("td", { className: "env", title: s.modified ? "modified " + s.modified : "" }, [
+    el("span", { className: "onoff " + (s.on ? "on" : "off"), textContent: s.on ? "on" : "off" }),
+    ...others.slice(0, 2).map((v) => el("span", { className: "serves", title: tip(v), textContent: short(v) })),
+    hidden.length ? el("span", { className: "serves muted", textContent: "+" + hidden.length, title: hidden.map(tip).join("\n\n") }) : null,
+    mismatch ? el("span", { className: "serves default differs-from-off", title: mismatchTip, textContent: short(s.off) }) : null,
+  ]);
+}
+
+function list(name, items, render) {
+  if (!items?.length) return null;
+  return el("div", {}, [el("h3", { textContent: `${name} (${items.length})` }), el("ul", {}, items.map((i) => el("li", {}, render(i))))]);
+}
+
+function detail(f) {
+  const live = f.live || {};
+  const facts = [live.created && "created " + live.created, live.servesEverywhere && `serves ${live.servesEverywhere} everywhere`].filter(Boolean);
+  const about = [
+    live.found === false ? el("div", { className: "muted", textContent: "Not found in LaunchDarkly. It is not created, or it is archived." }) : null,
+    live.description ? el("div", { textContent: live.description }) : null,
+    facts.length ? el("div", { className: "muted", textContent: facts.join(" · ") }) : null,
+    defaultNotes[f.defaultCheck] ? el("div", { className: "default " + f.defaultCheck, textContent: defaultNotes[f.defaultCheck] }) : null,
+  ].filter(Boolean);
+  const grid = el("div", { className: "detail-grid" }, [
+    about.length ? el("div", {}, [el("h3", { textContent: "Flag" }), ...about]) : null,
+    list("Call sites", f.callSites, (s) => [
+      el("code", { textContent: `${s.repo ? s.repo + ": " : ""}${s.file}:${s.line}` }),
+    ]),
+  ]);
+  return el("tr", { className: "detail" }, [el("td", { colSpan: headers.length }, [grid])]);
+}
+
+function renderBody() {
+  const rows = flags.filter((f) => (shown === "all" || status(f) === shown) && (!onlyMismatch || f.defaultCheck)).sort((a, b) =>
+    order.indexOf(status(a)) - order.indexOf(status(b)) || (a.live?.since || "").localeCompare(b.live?.since || "") || a.flagKey.localeCompare(b.flagKey));
+  document.querySelector("#table tbody").replaceChildren(...rows.flatMap((f) => {
+    const live = f.live || {};
+    const s = status(f);
+    const tr = el("tr", { className: "row" }, [
+      el("td", {}, [el("span", { className: "status " + (s || "none"), textContent: statuses[s] })]),
+      el("td", { className: "stage " + (live.lifecycle || ""), textContent: stages[live.lifecycle] || "" }),
+      el("td", {}, [el("div", { className: "key", textContent: f.flagKey }), live.name ? el("div", { className: "name", textContent: live.name }) : null]),
+      ...envKeys.map((e) => envCell(f, e)),
+      el("td", {}, (f.defaults || []).length ? [el("span", { className: "default " + (f.defaultCheck || ""), title: defaultNotes[f.defaultCheck] || "", textContent: f.defaults.join(", ").slice(0, 24) })] : []),
+      el("td", { className: "env", textContent: live.since || "" }),
+      el("td", { textContent: live.maintainer || "" }),
+      el("td", { className: "num", textContent: String((f.callSites || []).length) }),
+      manyRepos ? el("td", { textContent: repos(f).join(", ") }) : null,
+    ]);
+    tr.onclick = () => { open.has(f.flagKey) ? open.delete(f.flagKey) : open.add(f.flagKey); renderBody(); };
+    return open.has(f.flagKey) ? [tr, detail(f)] : [tr];
+  }));
+}
+
+renderChips();
+renderBody();
+</script>
+</body>
+</html>
