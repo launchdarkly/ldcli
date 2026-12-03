@@ -382,42 +382,6 @@ func selectChoice[T any](
 	return choices[selected].Value, false, nil
 }
 
-// MultiSelect asks the user to choose one or more values.
-func MultiSelect[T any](input io.Reader, output io.Writer, title, description string, choices []Choice[T]) ([]T, bool, error) {
-	if len(choices) == 0 {
-		return nil, false, nil
-	}
-
-	var selected []int
-	options := make([]huh.Option[int], len(choices))
-	for index, choice := range choices {
-		options[index] = huh.NewOption(choiceLabel(choice), index)
-	}
-
-	field := huh.NewMultiSelect[int]().
-		Title(title).
-		Description(description).
-		Options(options...).
-		Height(selectionHeight).
-		Value(&selected).
-		Validate(func(values []int) error {
-			if len(values) == 0 {
-				return errors.New("select at least one resource")
-			}
-			return nil
-		})
-	canceled, err := RunForm(input, output, field)
-	if err != nil || canceled {
-		return nil, canceled, err
-	}
-
-	values := make([]T, 0, len(selected))
-	for _, index := range selected {
-		values = append(values, choices[index].Value)
-	}
-	return values, false, nil
-}
-
 // RunForm runs fields with the shared sync theme and terminal streams.
 func RunForm(input io.Reader, output io.Writer, fields ...huh.Field) (bool, error) {
 	return runForm(context.Background(), input, output, true, fields...)
@@ -464,7 +428,6 @@ func formTheme() *huh.Theme {
 	theme.Focused.SelectSelector = theme.Focused.SelectSelector.Foreground(formAccent)
 	theme.Focused.MultiSelectSelector = theme.Focused.MultiSelectSelector.Foreground(formAccent)
 	theme.Focused.SelectedOption = theme.Focused.SelectedOption.Foreground(formAccent)
-	theme.Focused.SelectedPrefix = theme.Focused.SelectedPrefix.Foreground(formAccent)
 	theme.Focused.FocusedButton = theme.Focused.FocusedButton.
 		Background(formAccent).
 		Foreground(buttonText)

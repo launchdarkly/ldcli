@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/stretchr/testify/assert"
@@ -169,4 +170,205 @@ func TestSearchModelLoadsTheNextBackendPage(t *testing.T) {
 	assert.Equal(t, []string{"first", "second", "third"}, model.items)
 	assert.False(t, model.hasMore)
 	assert.Equal(t, 2, model.list.Index())
+}
+
+func variationChoices() []Choice[string] {
+	return []Choice[string]{
+		{Title: "Support agent", Description: "support-agent", Value: "support-agent"},
+		{Title: "Billing agent", Description: "billing-agent", Value: "billing-agent"},
+		{Title: "Refunds", Description: "refunds", Value: "refunds"},
+	}
+}
+
+// press sends keys to model. It also runs the commands that the keys return,
+// so that a filter applies as it does in a running program. It returns the
+// command of the last key.
+func press(model tea.Model, keys ...tea.KeyMsg) tea.Cmd {
+	var command tea.Cmd
+	for _, key := range keys {
+		_, command = model.Update(key)
+		for _, message := range run(command) {
+			if _, quit := message.(tea.QuitMsg); !quit {
+				_, _ = model.Update(message)
+			}
+		}
+	}
+	return command
+}
+
+// run returns the messages of command. It skips a command that waits, such
+// as a cursor blink.
+func run(command tea.Cmd) []tea.Msg {
+	if command == nil {
+		return nil
+	}
+	result := make(chan tea.Msg, 1)
+	go func() { result <- command() }()
+	select {
+	case message := <-result:
+		if batch, ok := message.(tea.BatchMsg); ok {
+			var messages []tea.Msg
+			for _, inner := range batch {
+				messages = append(messages, run(inner)...)
+			}
+			return messages
+		}
+		if message == nil {
+			return nil
+		}
+		return []tea.Msg{message}
+	case <-time.After(50 * time.Millisecond):
+		return nil
+	}
+}
+
+var (
+	enterKey = tea.KeyMsg{Type: tea.KeyEnter}
+	downKey  = tea.KeyMsg{Type: tea.KeyDown}
+	upKey    = tea.KeyMsg{Type: tea.KeyUp}
+)
+
+// Enter checks the highlighted variation, and Enter on the Submit row returns
+// the checked variations.
+func TestMultiSelectEnterChecksRowsAndSubmitReturnsThem(t *testing.T) {
+	selected, canceled, err := MultiSelect(
+		strings.NewReader("\x1b[B\r\x1b[B\x1b[B\r"),
+		&bytes.Buffer{},
+		"Select prompt variations",
+		"Choose one or more variations to write.",
+		variationChoices(),
+	)
+
+	require.NoError(t, err)
+	assert.False(t, canceled)
+	assert.Equal(t, []string{"billing-agent"}, selected)
+}
+
+func TestMultiSelectEnterOnACheckedRowUnchecksIt(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	press(model, enterKey, downKey, enterKey, upKey, enterKey)
+
+	assert.Equal(t, []string{"billing-agent"}, model.values())
+}
+
+// The Submit row has no checkbox and counts the checked variations.
+func TestMultiSelectSubmitRowCountsCheckedRows(t *testing.T) {
+	model := newMultiSelectModel("Select prompt variations", "Choose one or more variations to write.", variationChoices())
+
+	press(model, enterKey)
+
+	view := model.View()
+	assert.Contains(t, view, "Select prompt variations")
+	assert.Contains(t, view, "Choose one or more variations to write.")
+	assert.Contains(t, view, "[•] Support agent")
+	assert.Contains(t, view, "[ ] Billing agent")
+	assert.Contains(t, view, "Submit (1 selected)")
+	assert.NotContains(t, view, "] Submit")
+	assert.NotContains(t, view, "> Submit")
+}
+
+// A checked row and an unchecked row put the key in the same column.
+func TestMultiSelectAlignsTheKeyBelowTheTitle(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	press(model, enterKey)
+
+	view := model.View()
+	assert.Contains(t, view, "\n      support-agent ")
+	assert.Contains(t, view, "\n      billing-agent ")
+}
+
+func TestMultiSelectSubmitWithNothingCheckedStaysOpen(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	command := press(model, downKey, downKey, downKey, enterKey)
+
+	assert.Nil(t, command, "the picker stays open")
+	assert.False(t, model.submitted)
+	assert.Contains(t, model.View(), "select at least one resource")
+
+	press(model, upKey, enterKey)
+	assert.NotContains(t, model.View(), "select at least one resource")
+}
+
+func TestMultiSelectSpaceAndXAlsoCheckRows(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	press(model,
+		tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}},
+		downKey,
+		tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}},
+	)
+
+	assert.Equal(t, []string{"support-agent", "billing-agent"}, model.values())
+}
+
+func TestMultiSelectTabDoesNotSubmit(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	command := press(model, enterKey, tea.KeyMsg{Type: tea.KeyTab})
+
+	assert.Nil(t, command)
+	assert.False(t, model.submitted)
+}
+
+func TestMultiSelectEscapeCancels(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	command := press(model, enterKey, tea.KeyMsg{Type: tea.KeyEsc})
+
+	require.NotNil(t, command, "the program quits")
+	assert.True(t, model.canceled)
+	assert.False(t, model.submitted)
+}
+
+func TestMultiSelectCtrlASelectsAll(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	press(model, tea.KeyMsg{Type: tea.KeyCtrlA})
+	assert.Equal(t, []string{"support-agent", "billing-agent", "refunds"}, model.values())
+
+	press(model, tea.KeyMsg{Type: tea.KeyCtrlA})
+	assert.Empty(t, model.values())
+}
+
+// A filter narrows the variations but keeps the Submit row.
+func TestMultiSelectFilterKeepsTheSubmitRow(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	press(model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	for _, character := range "refund" {
+		press(model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{character}})
+	}
+	press(model, enterKey, enterKey, downKey)
+
+	view := model.View()
+	assert.NotContains(t, view, "Billing agent")
+	assert.Contains(t, view, "Submit (1 selected)")
+	assert.Equal(t, []string{"refunds"}, model.values())
+
+	command := press(model, enterKey)
+	require.NotNil(t, command, "Submit returns the checked rows")
+	assert.True(t, model.submitted)
+}
+
+func TestMultiSelectHelpLineNamesTheKeys(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	view := model.View()
+	assert.Contains(t, view, "enter select")
+	assert.Contains(t, view, "/ filter")
+	assert.Contains(t, view, "esc cancel")
+}
+
+// While a filter is active, escape clears the filter, so the help line does
+// not offer cancel.
+func TestMultiSelectHelpLineDropsCancelWhileFiltered(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	press(model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}}, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}}, enterKey)
+
+	assert.Contains(t, model.View(), "esc clear filter")
+	assert.NotContains(t, model.View(), "esc cancel")
 }
