@@ -285,7 +285,7 @@ func TestPromptCommandsRegisterTargetFlags(t *testing.T) {
 		"watch":       {path: []string{"watch"}, help: filterFlagHelp},
 		"add":         {path: []string{"add"}, help: questionFlagHelp},
 		"detach":      {path: []string{"detach"}, help: questionFlagHelp},
-		"attach tool": {path: []string{"attach", "tool"}, help: targetFlagHelp{project: questionFlagHelp.project}},
+		"attach tool": {path: []string{"attach", "tool"}, help: targetFlagHelp{project: questionFlagHelp.project, projectDefault: true}},
 		"link":        {path: []string{"link"}, help: questionFlagHelp},
 	}
 
@@ -304,8 +304,10 @@ func TestPromptCommandsRegisterTargetFlags(t *testing.T) {
 				}
 				return ""
 			}
+			project := target.Flags().Lookup(cliflags.ProjectFlag)
 			assert.Equal(t, test.help, targetFlagHelp{
 				project: usage(cliflags.ProjectFlag), configKey: usage(configKeyFlag), key: usage(keyFlag),
+				projectDefault: project != nil && project.Annotations[projectDefaultAnnotation] != nil,
 			})
 			assert.NotContains(t, target.Example, "production/support/default --", "examples use target flags")
 		})
@@ -314,7 +316,8 @@ func TestPromptCommandsRegisterTargetFlags(t *testing.T) {
 
 // Sync flags come only from the command line. The shared ldcli validation
 // copies environment variables and configuration values into every flag, so
-// validatedArgs must undo that for the sync flags.
+// validatedArgs must undo that for the sync flags. The project is the
+// exception: it keeps the project configuration, as other commands do.
 func TestValidatedArgsKeepsSyncFlagsFromTheCommandLineOnly(t *testing.T) {
 	t.Cleanup(viper.Reset)
 	viper.Reset()
@@ -342,6 +345,99 @@ func TestValidatedArgsKeepsSyncFlagsFromTheCommandLineOnly(t *testing.T) {
 		assert.Equal(t, want != flag.DefValue, flag.Changed, name)
 	}
 	assert.Equal(t, "https://example.test", viper.GetString(cliflags.BaseURIFlag), "global flags keep environment values")
+}
+
+// The project configuration gives way to an argument that names a project
+// itself. An explicit --project stays, and the command then rejects the clash.
+func TestValidatedArgsDropsTheConfiguredProjectForASelectorOrTarget(t *testing.T) {
+	tests := map[string]struct {
+		path  []string
+		flags []string
+		args  []string
+		want  string
+	}{
+		"add with a selector":               {path: []string{"add"}, args: []string{"demo/support/default"}, want: ""},
+		"add with a selector and --project": {path: []string{"add"}, flags: []string{"--project", "from-flag"}, args: []string{"demo/support/default"}, want: "from-flag"},
+		"add without a selector":            {path: []string{"add"}, want: "from-environment"},
+		"detach with a selector":            {path: []string{"detach"}, args: []string{"demo/support/default"}, want: ""},
+		"attach with --to":                  {path: []string{"attach", "tool"}, flags: []string{"--to", "demo/support/default"}, args: []string{"search"}, want: ""},
+		"attach without --to":               {path: []string{"attach", "tool"}, args: []string{"search"}, want: "from-environment"},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(viper.Reset)
+			viper.Reset()
+			viper.SetEnvPrefix("LD")
+			viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+			viper.AutomaticEnv()
+			t.Setenv("LD_BASE_URI", "https://example.test")
+			t.Setenv("LD_OUTPUT", "json")
+			t.Setenv("LD_PROJECT", "from-environment")
+
+			command, _, err := NewPromptCmd(nil).Find(test.path)
+			require.NoError(t, err)
+			require.NoError(t, command.ParseFlags(test.flags))
+			require.NoError(t, command.Args(command, test.args))
+
+			assert.Equal(t, test.want, targetFilter(command).Project)
+		})
+	}
+}
+
+// The project configuration fills --project only on a command that uses the
+// project as a target. On a sync, --project is a filter, and an empty value
+// means the whole workspace.
+func TestValidatedArgsKeepsTheConfiguredProjectOnlyOnTargetCommands(t *testing.T) {
+	tests := map[string]struct {
+		path  []string
+		flags []string
+		want  string
+	}{
+		"prompts":      {path: nil, want: ""},
+		"watch":        {path: []string{"watch"}, want: ""},
+		"add":          {path: []string{"add"}, want: "from-environment"},
+		"link":         {path: []string{"link"}, flags: []string{"--file", "prompt.md"}, want: "from-environment"},
+		"detach":       {path: []string{"detach"}, want: "from-environment"},
+		"attach tool":  {path: []string{"attach", "tool"}, want: "from-environment"},
+		"attach skill": {path: []string{"attach", "skill"}, want: "from-environment"},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(viper.Reset)
+			viper.Reset()
+			viper.SetEnvPrefix("LD")
+			viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+			viper.AutomaticEnv()
+			t.Setenv("LD_BASE_URI", "https://example.test")
+			t.Setenv("LD_OUTPUT", "json")
+			t.Setenv("LD_PROJECT", "from-environment")
+
+			command, _, err := NewPromptCmd(nil).Find(test.path)
+			require.NoError(t, err)
+			require.NoError(t, command.ParseFlags(test.flags))
+			require.NoError(t, command.Args(command, nil))
+
+			assert.Equal(t, test.want, targetFilter(command).Project)
+		})
+	}
+}
+
+// --project on the command line wins over the project configuration.
+func TestValidatedArgsPrefersTheProjectFlagToTheConfiguration(t *testing.T) {
+	t.Cleanup(viper.Reset)
+	viper.Reset()
+	viper.SetEnvPrefix("LD")
+	viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+	viper.AutomaticEnv()
+	t.Setenv("LD_BASE_URI", "https://example.test")
+	t.Setenv("LD_OUTPUT", "json")
+	t.Setenv("LD_PROJECT", "from-environment")
+
+	command := NewPromptCmd(nil)
+	require.NoError(t, command.ParseFlags([]string{"--project", "from-flag"}))
+	require.NoError(t, command.Args(command, nil))
+
+	assert.Equal(t, "from-flag", targetFilter(command).Project)
 }
 
 func TestAttachSubcommandsAcceptOptionalKeyAndTarget(t *testing.T) {

@@ -1909,8 +1909,94 @@ func TestPromptAddsVariationsNamedByTargetFlags(t *testing.T) {
 	assertManifestFingerprint(t, root, variation("Remote"))
 }
 
-// Sync flags come only from the command line. A user's environment must not
-// apply, filter, or resolve a sync.
+// The project is the one target flag with a default: the project
+// configuration, which LD_PROJECT or ldcli config --set project gives, as
+// the other ldcli commands use it.
+func TestPromptTakesTheProjectFromTheConfiguration(t *testing.T) {
+	root := initRepository(t)
+	api := &directAPI{variation: pointer(variation("Remote"))}
+	t.Setenv("LD_PROJECT", "production")
+
+	stdout, _, err := runPrompt(t, root, api, "add", "--config-key", "support", "--key", "default", "--no-input")
+
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "Bootstrapped 1 variation file")
+	assertManifestFingerprint(t, root, variation("Remote"))
+}
+
+// A default project fills in --project on the commands that need a target,
+// such as add and link. On a plain sync, --project is a filter, so the default
+// must not narrow it: the plain sync still covers the whole workspace.
+func TestPromptDefaultProjectDoesNotFilterAPlainSync(t *testing.T) {
+	// The workspace syncs production/support/default and has a local edit to push.
+	root := initRepository(t)
+	writeVariation(t, root, variation("Edited"), true)
+	writeManifest(t, root, variation("Baseline"))
+	api := &directAPI{variation: pointer(variation("Baseline"))}
+
+	// The user sets a default project that this workspace has never synced.
+	t.Setenv("LD_PROJECT", "demo")
+
+	// A plain sync: no --project, no selector, no --to.
+	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
+	require.NoError(t, err, "the default project must not turn a plain sync into a sync of demo only")
+	assert.Equal(t, []string{"variation support/default update_server"}, planRows(t, stdout),
+		"the plan still covers the production variation")
+
+	_, _, err = runPrompt(t, root, api, "--yes")
+	require.NoError(t, err)
+	assert.Equal(t, "Edited", api.variation.Name, "the local edit reaches LaunchDarkly")
+}
+
+// A project-key/config-key/variation-key argument names its project, so the
+// project configuration gives way to it, whether the two projects match or
+// not. The same holds for --to of attach.
+func TestPromptSelectorsWinOverTheConfiguredProject(t *testing.T) {
+	for _, configured := range []string{"production", "other"} {
+		t.Run("add with LD_PROJECT="+configured, func(t *testing.T) {
+			root := initRepository(t)
+			api := &directAPI{variation: pointer(variation("Remote"))}
+			t.Setenv("LD_PROJECT", configured)
+
+			stdout, _, err := runPrompt(t, root, api, "add", "production/support/default", "--no-input")
+
+			require.NoError(t, err)
+			assert.Contains(t, stdout, "Bootstrapped 1 variation file")
+		})
+		t.Run("detach with LD_PROJECT="+configured, func(t *testing.T) {
+			root := initRepository(t)
+			baseline := variation("Baseline")
+			writeVariation(t, root, baseline, true)
+			writeManifest(t, root, baseline)
+			api := &directAPI{variation: pointer(baseline)}
+			t.Setenv("LD_PROJECT", configured)
+
+			_, _, err := runPrompt(t, root, api, "detach", "production/support/default", "--yes", "--no-input")
+
+			require.NoError(t, err)
+			assert.NoFileExists(t, filepath.Join(root, syncdomain.RootDir, "production", "configs", "support", "default.prompt.md"))
+		})
+		t.Run("attach with LD_PROJECT="+configured, func(t *testing.T) {
+			root := initRepository(t)
+			baseline := variation("Baseline")
+			writeVariation(t, root, baseline, true)
+			writeManifest(t, root, baseline)
+			api := &directAPI{
+				variation: pointer(baseline),
+				tools:     map[string]versionedTool{"search": {Tool: searchTool("Search"), Version: 1}},
+			}
+			t.Setenv("LD_PROJECT", configured)
+
+			_, _, err := runPrompt(t, root, api, "attach", "tool", "search", "--to=production/support/default", "--yes", "--no-input")
+
+			require.NoError(t, err)
+			assert.Equal(t, []syncdomain.AttachmentRef{{Key: "search", Version: 1}}, api.variation.Tools)
+		})
+	}
+}
+
+// The other sync flags come only from the command line. A user's environment
+// must not apply, filter, or resolve a sync.
 func TestPromptIgnoresSyncFlagsFromTheEnvironment(t *testing.T) {
 	root := initRepository(t)
 	writeVariation(t, root, variation("Local"), true)
@@ -1918,7 +2004,6 @@ func TestPromptIgnoresSyncFlagsFromTheEnvironment(t *testing.T) {
 	api := &directAPI{variation: pointer(variation("Baseline"))}
 	t.Setenv("LD_YES", "true")
 	t.Setenv("LD_CONFLICT", "bogus")
-	t.Setenv("LD_PROJECT", "demo")
 	t.Setenv("LD_KEY", "default")
 	t.Setenv("LD_NO_INPUT", "true")
 
