@@ -52,9 +52,67 @@ func TestSelectUsesAlternateScreen(t *testing.T) {
 	assert.Contains(t, output.String(), "\x1b[?1049l")
 }
 
+// The first page loads inside the program, so the terminal shows a loading
+// line instead of an empty screen while LaunchDarkly answers.
+func TestSearchModelLoadsTheFirstPageInsideTheProgram(t *testing.T) {
+	var offsets []int
+	model := newSearchModel(SearchOptions[string]{
+		SelectTitle: "Choose a tool",
+		ItemName:    "tools",
+		Fetch: func(_ string, _, offset int) ([]string, int, error) {
+			offsets = append(offsets, offset)
+			return []string{"search"}, 1, nil
+		},
+		Choice: func(value string) Choice[string] {
+			return Choice[string]{Title: value, Value: value}
+		},
+	}, 25)
+
+	command := model.Init()
+	require.NotNil(t, command, "the first page is a command of the program")
+	assert.Empty(t, offsets, "nothing loads before the program starts")
+	assert.Contains(t, model.View(), "Loading tools…")
+
+	_, command = model.Update(command())
+	assert.Nil(t, command)
+	assert.Equal(t, []int{0}, offsets)
+	assert.Equal(t, []string{"search"}, model.items)
+	assert.Contains(t, model.View(), "search")
+	assert.NotContains(t, model.View(), "Loading tools…")
+}
+
+// Escape cancels a load, so a slow or failing request does not trap the user.
+func TestSearchModelEscapeCancelsTheFirstLoad(t *testing.T) {
+	model := newSearchModel(SearchOptions[string]{
+		SelectTitle: "Choose a tool",
+		ItemName:    "tools",
+		Fetch: func(string, int, int) ([]string, int, error) {
+			return []string{"search"}, 1, nil
+		},
+		Choice: func(value string) Choice[string] {
+			return Choice[string]{Title: value, Value: value}
+		},
+	}, 25)
+	require.NotNil(t, model.Init())
+	assert.Contains(t, model.View(), "esc cancel")
+
+	_, command := model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	require.NotNil(t, command, "the program quits")
+	assert.True(t, model.canceled)
+	assert.False(t, model.selected)
+}
+
+// loadedSearchModel returns a model whose first page has arrived.
+func loadedSearchModel[T any](options SearchOptions[T], items []T, totalCount, pageSize int) *searchModel[T] {
+	model := newSearchModel(options, pageSize)
+	_, _ = model.Update(searchPage[T]{items: items, totalCount: totalCount})
+	return model
+}
+
 func TestSearchModelUsesBackendForSlashSearch(t *testing.T) {
 	var queries []string
-	model := newSearchModel(SearchOptions[string]{
+	model := loadedSearchModel(SearchOptions[string]{
 		SearchTitle:       "Search projects",
 		SearchPlaceholder: "Name or key",
 		SelectTitle:       "Choose a project",
@@ -90,7 +148,7 @@ func TestSearchModelUsesBackendForSlashSearch(t *testing.T) {
 
 func TestSearchModelLoadsTheNextBackendPage(t *testing.T) {
 	var offsets []int
-	model := newSearchModel(SearchOptions[string]{
+	model := loadedSearchModel(SearchOptions[string]{
 		SelectTitle: "Choose",
 		ItemName:    "items",
 		Fetch: func(_ string, _, offset int) ([]string, int, error) {
