@@ -282,17 +282,19 @@ func (op *OperationCmd) initFlags() error {
 	return nil
 }
 
-func buildURLWithParams(baseURI, path string, urlParams []string) string {
+var pathPlaceholder = regexp.MustCompile(`{(\w+)}`)
+
+// buildURLWithParams fills each {placeholder} in path with the path param of the same name.
+// Names are compared case-insensitively, so a "trigger-id" param fills {triggerID}.
+func buildURLWithParams(baseURI, path string, pathParams map[string]string) string {
 	baseURI = strings.TrimSuffix(baseURI, "/")
-	s := make([]interface{}, len(urlParams))
-	for i, v := range urlParams {
-		s[i] = v
-	}
 
-	re := regexp.MustCompile(`{\w+}`)
-	format := re.ReplaceAllString(path, "%s")
+	resolved := pathPlaceholder.ReplaceAllStringFunc(path, func(placeholder string) string {
+		name := pathPlaceholder.FindStringSubmatch(placeholder)[1]
+		return pathParams[strings.ToLower(name)]
+	})
 
-	return baseURI + fmt.Sprintf(format, s...)
+	return baseURI + resolved
 }
 
 func (op *OperationCmd) makeRequest(cmd *cobra.Command, args []string) error {
@@ -309,21 +311,23 @@ func (op *OperationCmd) makeRequest(cmd *cobra.Command, args []string) error {
 	}
 
 	query := url.Values{}
-	var urlParms []string
+	pathParams := map[string]string{}
+	var lastPathParam string
 	for _, p := range op.Params {
 		flagName := getFlagName(p.Name)
 		val := viper.GetString(flagName)
 		if val != "" {
 			switch p.In {
 			case "path":
-				urlParms = append(urlParms, val)
+				pathParams[strings.ToLower(strcase.ToLowerCamel(p.Name))] = val
+				lastPathParam = val
 			case "query":
 				query.Add(strcase.ToLowerCamel(p.Name), val)
 			}
 		}
 	}
 
-	path := buildURLWithParams(viper.GetString(cliflags.BaseURIFlag), op.Path, urlParms)
+	path := buildURLWithParams(viper.GetString(cliflags.BaseURIFlag), op.Path, pathParams)
 
 	contentType := "application/json"
 	if viper.GetBool("semantic-patch") {
@@ -350,7 +354,7 @@ func (op *OperationCmd) makeRequest(cmd *cobra.Command, args []string) error {
 		}
 		// assuming the key to be deleted/replaced is last in the list of params,
 		// e.g. contexts delete-instances or code-refs replace-branch
-		res = []byte(fmt.Sprintf(`{"key": %q}`, urlParms[len(urlParms)-1]))
+		res = []byte(fmt.Sprintf(`{"key": %q}`, lastPathParam))
 	}
 
 	output, err := output.CmdOutput(cmd.Use, cliflags.GetOutputKind(cmd), res, output.CmdOutputOpts{
