@@ -68,8 +68,11 @@ type directAPI struct {
 	// onRequest runs before each request, so that it can change LaunchDarkly
 	// between two reads, as another working copy does.
 	onRequest func(method, path string)
-	// manifestWriteErr fails each write of the remote manifest.
+	// manifestWriteErr fails each write of the remote manifest that has
+	// changes. The empty patch of the access check passes.
 	manifestWriteErr error
+	// manifestPreflightErr fails the empty patch of the access check.
+	manifestPreflightErr error
 	// toolWriteErr fails each update of a tool.
 	toolWriteErr error
 	// variationWriteErr fails each update of a variation.
@@ -139,7 +142,13 @@ func (api *directAPI) MakeRequest(
 		return nil, api.variationWriteErr
 	}
 	if strings.HasSuffix(path, "/configs/sync/manifests") {
-		if api.manifestWriteErr != nil && method != http.MethodGet {
+		// An empty patch is the access check that runs before the first
+		// write. A patch with changes is the write of the baseline.
+		if method == http.MethodPatch && isEmptyManifestPatch(body) {
+			if api.manifestPreflightErr != nil {
+				return nil, api.manifestPreflightErr
+			}
+		} else if api.manifestWriteErr != nil && method != http.MethodGet {
 			return nil, api.manifestWriteErr
 		}
 		return handleManifestRequest(api.manifest, method, query, body)
@@ -2101,7 +2110,7 @@ func TestPromptSyncsStandaloneToolsAndSkills(t *testing.T) {
       "version": 2`)
 	assert.Equal(t, 1, countRequests(api.requests, "PATCH", "/ai-tools/search"))
 	assert.Equal(t, 1, countRequests(api.requests, "POST", "/ai-tools"))
-	assert.Equal(t, 1, countRequests(api.requests, "PATCH", "/configs/sync/manifests"))
+	assert.Equal(t, 2, countRequests(api.requests, "PATCH", "/configs/sync/manifests"), "the access check and one write")
 	assert.Less(t, slices.Index(api.requests, "PATCH https://example.test/api/v2/projects/production/ai-tools/search"),
 		slices.Index(api.requests, "PATCH https://example.test/api/v2/projects/production/ai-configs/support/variations/default"))
 	assert.Equal(t, 1, api.tools["refund"].Version)
@@ -3827,6 +3836,16 @@ func runPrompt(t *testing.T, root string, client resources.Client, arguments ...
 		args,
 	)
 	return string(stdout), string(stderr), err
+}
+
+// isEmptyManifestPatch reports whether a manifest patch has no upserts and
+// no deletions, as the access check before the first write sends it.
+func isEmptyManifestPatch(body []byte) bool {
+	var request struct {
+		Upserts   []json.RawMessage `json:"upserts"`
+		Deletions []json.RawMessage `json:"deletions"`
+	}
+	return json.Unmarshal(body, &request) == nil && len(request.Upserts) == 0 && len(request.Deletions) == 0
 }
 
 func handleManifestRequest(

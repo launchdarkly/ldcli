@@ -121,19 +121,10 @@ func (store Store) patch(
 		case syncapi.IsForbidden(err):
 			// The manifest write comes after the writes that it records, so
 			// the user must learn that those writes happened.
-			problem := syncdomain.NewProblem(
-				syncdomain.ErrorSyncManifestForbidden,
-				fmt.Sprintf(
-					"your role cannot update the sync manifest for project %q. This run applied its changes, but the sync manifest in LaunchDarkly does not record them",
-					projectKey,
-				),
-				fmt.Sprintf(
-					"Ask a LaunchDarkly admin to grant your role the updateSyncManifest action on proj/%s:ai-code-sync/*, then run sync again.",
-					projectKey,
-				),
+			return syncapi.SyncManifest{}, WriteForbidden(
+				projectKey, err,
+				"This run applied its changes, but the sync manifest in LaunchDarkly does not record them",
 			)
-			problem.Cause = err
-			return syncapi.SyncManifest{}, problem
 		case !syncapi.MutationMayHaveSucceeded(err):
 			return syncapi.SyncManifest{}, err
 		default:
@@ -270,4 +261,21 @@ func uniqueSorted(values []string) []string {
 	values = slices.Clone(values)
 	slices.Sort(values)
 	return slices.Compact(values)
+}
+
+// WriteForbidden returns the problem of a manifest write that LaunchDarkly
+// refused with a 403. consequence says what the run did before the refusal,
+// because a refusal after the writes that the manifest records differs from
+// one before any write.
+func WriteForbidden(projectKey string, cause error, consequence string) *syncdomain.Problem {
+	problem := syncdomain.NewProblem(
+		syncdomain.ErrorSyncManifestForbidden,
+		fmt.Sprintf("your role cannot update the sync manifest for project %q. %s", projectKey, consequence),
+		fmt.Sprintf(
+			"Ask a LaunchDarkly admin to grant your role the updateSyncManifest action on proj/%s:ai-code-sync/*, then run sync again.",
+			projectKey,
+		),
+	)
+	problem.Cause = cause
+	return problem
 }
