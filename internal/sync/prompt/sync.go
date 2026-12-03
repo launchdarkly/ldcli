@@ -127,11 +127,14 @@ func (runner Runner) runWorkspaceSyncWithSource(
 }
 
 // checkManifestWriteAccess makes sure that the role can write the sync
-// manifest of each project that the plan writes to, before the first write.
-// The manifest write comes last, so a role without updateSyncManifest would
-// otherwise push its variations and then fail, and LaunchDarkly would hold
-// changes that no manifest records. The check sends one empty manifest
-// patch per project. It assumes that LaunchDarkly checks access before it
+// manifest of each project that the plan changes, before the first write.
+// Every row that changes the lock patches the manifest, because the manifest
+// records the fingerprint of each synced resource. A pull changes the lock
+// too, so the check covers it, although the local write itself needs no
+// role. The manifest write comes last, so a role without updateSyncManifest
+// would otherwise push its variations or pull its files and then fail, and
+// the manifest would record none of the changes. The check sends one empty
+// manifest patch per project. It assumes that LaunchDarkly checks access before it
 // validates the body, so a denied role gets a 403 and an allowed role gets
 // a 400 or a 2xx, and neither case changes the manifest. If that order ever
 // changes, a denied role gets a 400 too, the check passes, and the run
@@ -140,9 +143,9 @@ func (runner Runner) runWorkspaceSyncWithSource(
 func checkManifestWriteAccess(client syncapi.Client, source string, plan Plan) error {
 	var checked []string
 	for _, resource := range plan.Resources {
-		writesManifest := resource.Action.changesServer() ||
+		changesManifest := resource.Action.changesServer() || resource.Action.changesLocal() ||
 			resource.Action == ActionUpdateManifest || resource.Action == ActionRemoveManifest
-		if !writesManifest || slices.Contains(checked, resource.ID.ProjectKey) {
+		if !changesManifest || slices.Contains(checked, resource.ID.ProjectKey) {
 			continue
 		}
 		checked = append(checked, resource.ID.ProjectKey)

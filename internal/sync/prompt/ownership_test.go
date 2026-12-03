@@ -240,6 +240,78 @@ func TestPromptPushStopsBeforeAnyWriteWhenTheManifestCheckIsForbidden(t *testing
 	assert.Contains(t, err.Error(), "sync_manifest_forbidden")
 }
 
+// A pull writes no variation in LaunchDarkly, but the manifest records the
+// pulled fingerprint, so a role without updateSyncManifest must stop before
+// the pull changes the local file.
+func TestPromptPullStopsBeforeAnyWriteWhenTheManifestCheckIsForbidden(t *testing.T) {
+	root := initRepository(t)
+	baseline := variation("Baseline")
+	writeVariation(t, root, baseline, false)
+	writeManifest(t, root, baseline)
+	api := &directAPI{variation: pointer(variation("Server"))}
+	managedInLaunchDarkly(api)
+	forbidden := errors.New(`{"code":"forbidden","message":"Access to the requested resource was denied","statusCode":403}`)
+	api.manifestPreflightErr = forbidden
+	api.manifestWriteErr = forbidden
+	lockPath := filepath.Join(root, syncdomain.RootDir, "sync.lock")
+	lockBefore, err := os.ReadFile(lockPath)
+	require.NoError(t, err)
+
+	_, _, err = runPrompt(t, root, api, "--yes", "--output=plaintext")
+
+	require.Error(t, err)
+	compiled, compileErr := synclocal.Compile(os.DirFS(root))
+	require.NoError(t, compileErr)
+	require.Len(t, compiled, 1)
+	assert.Equal(t, "Baseline", compiled[0].Variation.Name, "the local file keeps its text")
+	lockAfter, readErr := os.ReadFile(lockPath)
+	require.NoError(t, readErr)
+	assert.Equal(t, string(lockBefore), string(lockAfter), "sync.lock records nothing")
+	assert.Equal(t, 1, countRequests(api.requests, http.MethodPatch, "/configs/sync/manifests"), "one check, no write")
+	assert.Contains(t, err.Error(), "Nothing was applied")
+}
+
+// A pull that repins stale tool pins writes the variation in LaunchDarkly, so
+// a role without updateSyncManifest must stop before the pull changes anything.
+func TestPromptPullWithStalePinsStopsBeforeAnyWriteWhenTheManifestCheckIsForbidden(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "prompt.md"), []byte("Help\n"), 0o644))
+	writeLocalFile(t, root, "configs/support/default.ref.yaml",
+		"formatVersion: 1\nfile: prompt.md\nformat: markdown\ntools:\n  - key: search\n")
+	writeLocalFile(t, root, "tools/search.json",
+		`{"formatVersion":1,"key":"search","schema":{"type":"object"}}`+"\n")
+	server := variation("Server")
+	server.Instructions = "Help from LaunchDarkly"
+	server.Tools = []syncdomain.AttachmentRef{{Key: "search", Version: 1}}
+	api := &directAPI{
+		variation: &server,
+		tools: map[string]versionedTool{"search": {
+			Tool: syncdomain.Tool{Key: "search", Schema: map[string]any{"type": "object"}}, Version: 2,
+		}},
+		directions: map[string]syncdomain.SyncDirection{
+			"variation:support/default": syncdomain.SyncDirectionServerCanonical,
+		},
+		patterns: map[string]string{"variation:support/default": "support/default"},
+	}
+	forbidden := errors.New(`{"code":"forbidden","message":"Access to the requested resource was denied","statusCode":403}`)
+	api.manifestPreflightErr = forbidden
+	api.manifestWriteErr = forbidden
+	lockPath := filepath.Join(root, syncdomain.RootDir, "sync.lock")
+	lockBefore, _ := os.ReadFile(lockPath)
+
+	_, _, err := runPrompt(t, root, api, "--yes", "--output=plaintext")
+
+	require.Error(t, err)
+	assert.Equal(t, []syncdomain.AttachmentRef{{Key: "search", Version: 1}}, api.variation.Tools,
+		"the variation in LaunchDarkly keeps its pins")
+	prompt, readErr := os.ReadFile(filepath.Join(root, "prompt.md"))
+	require.NoError(t, readErr)
+	assert.Equal(t, "Help\n", string(prompt), "the local file keeps its text")
+	lockAfter, _ := os.ReadFile(lockPath)
+	assert.Equal(t, string(lockBefore), string(lockAfter), "sync.lock records nothing, with or without the early stop")
+	assert.Contains(t, err.Error(), "Nothing was applied")
+}
+
 // An add that creates a variation writes its file before the apply. A
 // refusal of the manifest check happens before the first write, so the file
 // goes, as it does when LaunchDarkly rejects the create.
