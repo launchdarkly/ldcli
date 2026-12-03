@@ -314,7 +314,8 @@ func TestPromptCommandsRegisterTargetFlags(t *testing.T) {
 
 // Sync flags come only from the command line. The shared ldcli validation
 // copies environment variables and configuration values into every flag, so
-// validatedArgs must undo that for the sync flags.
+// validatedArgs must undo that for the sync flags. The project is the
+// exception: it keeps the project configuration, as other commands do.
 func TestValidatedArgsKeepsSyncFlagsFromTheCommandLineOnly(t *testing.T) {
 	t.Cleanup(viper.Reset)
 	viper.Reset()
@@ -334,7 +335,7 @@ func TestValidatedArgsKeepsSyncFlagsFromTheCommandLineOnly(t *testing.T) {
 	require.NoError(t, command.Args(command, nil))
 
 	for name, want := range map[string]string{
-		cliflags.ProjectFlag: "", yesFlag: "false", conflictFlag: "", keyFlag: "[]", noInputFlag: "false",
+		cliflags.ProjectFlag: "from-config", yesFlag: "false", conflictFlag: "", keyFlag: "[]", noInputFlag: "false",
 		resolveFlag: "[]", dryRunFlag: "true", configKeyFlag: "support",
 	} {
 		flag := command.Flags().Lookup(name)
@@ -342,6 +343,24 @@ func TestValidatedArgsKeepsSyncFlagsFromTheCommandLineOnly(t *testing.T) {
 		assert.Equal(t, want != flag.DefValue, flag.Changed, name)
 	}
 	assert.Equal(t, "https://example.test", viper.GetString(cliflags.BaseURIFlag), "global flags keep environment values")
+}
+
+// --project on the command line wins over the project configuration.
+func TestValidatedArgsPrefersTheProjectFlagToTheConfiguration(t *testing.T) {
+	t.Cleanup(viper.Reset)
+	viper.Reset()
+	viper.SetEnvPrefix("LD")
+	viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+	viper.AutomaticEnv()
+	t.Setenv("LD_BASE_URI", "https://example.test")
+	t.Setenv("LD_OUTPUT", "json")
+	t.Setenv("LD_PROJECT", "from-environment")
+
+	command := NewPromptCmd(nil)
+	require.NoError(t, command.ParseFlags([]string{"--project", "from-flag"}))
+	require.NoError(t, command.Args(command, nil))
+
+	assert.Equal(t, "from-flag", targetFilter(command).Project)
 }
 
 func TestAttachSubcommandsAcceptOptionalKeyAndTarget(t *testing.T) {
