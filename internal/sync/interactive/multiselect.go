@@ -261,10 +261,13 @@ func (model *multiSelectModel[T]) footer() string {
 	if model.err != "" {
 		return model.theme.Focused.ErrorMessage.Render(model.err)
 	}
+	// While the user types a filter, every key goes to the filter. Only
+	// these two keys end it.
+	if model.list.FilterState() == list.Filtering {
+		return model.help.ShortHelpView([]key.Binding{applyFilterHelp, clearFilterHelp})
+	}
 	bindings := []key.Binding{toggleKey, upHelp, downHelp}
 	switch model.list.FilterState() {
-	case list.Filtering:
-		bindings = append(bindings, applyFilterHelp, clearFilterHelp)
 	case list.FilterApplied:
 		bindings = append(bindings, filterHelp, clearFilterHelp)
 	default:

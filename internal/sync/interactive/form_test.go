@@ -504,3 +504,14 @@ func TestMultiSelectQuestionMarkDoesNothing(t *testing.T) {
 	assert.False(t, model.list.Help.ShowAll)
 	assert.Equal(t, before, model.View())
 }
+
+// While the user types a filter, the keys go to the filter. So the help line
+// names only the keys that end the filter.
+func TestMultiSelectHelpLineWhileTypingAFilter(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	press(model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+
+	help := lineWith(t, model.View(), "set filter")
+	assert.Equal(t, "enter set filter • esc clear filter", help)
+}
