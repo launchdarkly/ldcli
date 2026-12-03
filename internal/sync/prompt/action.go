@@ -142,6 +142,10 @@ func (action SourceLinkAction) validate(scope syncdomain.Scope) error {
 	_, err := syncadapter.NormalizeReference(action.ID, syncdomain.Reference{
 		File: action.File, Select: action.Select, Map: action.Map,
 	})
+	if problem, ok := syncdomain.ProblemFrom(err); ok && problem.Code == syncdomain.ErrorSelectRequired {
+		// Link reads the file and names its paths in this problem.
+		return nil
+	}
 	return err
 }
 

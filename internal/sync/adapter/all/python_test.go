@@ -568,3 +568,66 @@ func TestPythonObjectSelectStillNeedsMap(t *testing.T) {
 	)
 	assert.Equal(t, "settings.py", problem.File)
 }
+
+// A mapping in --select is a common mistake. The problem says that the
+// mapping goes in --map.
+func TestSelectWithAMappingSaysThatTheMappingGoesInMap(t *testing.T) {
+	source := []byte("BASE_PROMPT = \"You are helpful.\"\n")
+	id := syncdomain.VariationID("project", "config", "default")
+	reference := syncdomain.Reference{
+		File: "agent.py", Format: "python", Select: "prompt=BASE_PROMPT",
+		Map: map[string]string{"prompt": "$"},
+	}
+
+	_, err := adapter.ParseSource(adaptertest.Bundle(reference.File, source), id, reference)
+
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok, "error: %v", err)
+	assert.Equal(t, syncdomain.ErrorInvalidPathSyntax, problem.Code)
+	assert.Equal(t, "--select takes a path, not a field=path mapping. Pass the path of one value in --select. "+
+		"Put field=path mappings in --map. If the value is a string, --map is optional.", problem.Suggestion)
+}
+
+// A select path that the file does not have names the paths that the file
+// has at that level, so the user can copy one.
+func TestSelectPathNotFoundNamesThePathsOfTheFile(t *testing.T) {
+	source := []byte("BASE_PROMPT = \"You are helpful.\"\nOTHER_PROMPT = \"Be brief.\"\n")
+	id := syncdomain.VariationID("project", "config", "default")
+	reference := syncdomain.Reference{
+		File: "agent.py", Format: "python", Select: "prompt",
+		Map: map[string]string{"prompt": "$"},
+	}
+
+	_, err := adapter.ParseSource(adaptertest.Bundle(reference.File, source), id, reference)
+
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok, "error: %v", err)
+	assert.Equal(t, syncdomain.ErrorPathNotFound, problem.Code)
+	assert.Equal(t, `select "prompt": field "prompt" was not found`, problem.Message)
+	assert.Equal(t, `Update the select or map path. Paths at this level: `+
+		`constants[id="BASE_PROMPT"], constants[id="OTHER_PROMPT"].`, problem.Suggestion)
+}
+
+// A Python file without --select gives no default, so the problem lists the
+// paths at the top of the file.
+func TestSelectRequiredListsThePathsInThePythonFile(t *testing.T) {
+	source := []byte("BASE_PROMPT = \"You are helpful.\"\nOTHER_PROMPT = \"You are brief.\"\n")
+	id := syncdomain.VariationID("project", "config", "default")
+	reference := syncdomain.Reference{File: "agent.py"}
+
+	_, err := adapter.NormalizeReference(id, reference)
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok, "error: %v", err)
+	assert.Equal(t, syncdomain.ErrorSelectRequired, problem.Code)
+
+	err = adapter.SelectRequired(adaptertest.Bundle(reference.File, source), id, reference)
+
+	problem, ok = syncdomain.ProblemFrom(err)
+	require.True(t, ok, "error: %v", err)
+	assert.Equal(t, syncdomain.ErrorSelectRequired, problem.Code)
+	assert.Equal(t, `select is required for format "python"`, problem.Message)
+	assert.Equal(t, "Pass --select with the path of one value. "+
+		`Paths in the file: constants[id="BASE_PROMPT"], constants[id="OTHER_PROMPT"]. `+
+		"If the value is a string, --map is optional.", problem.Suggestion)
+	assert.Equal(t, "agent.py", problem.File)
+}

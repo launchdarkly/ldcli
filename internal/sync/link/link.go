@@ -72,10 +72,14 @@ func Prepare(options Options) (Prepared, error) {
 		}
 		reference.Tools, reference.Skills = current.Tools, current.Skills
 	}
-	reference, err = syncadapter.NormalizeReference(options.ID, reference)
+	normalized, err := syncadapter.NormalizeReference(options.ID, reference)
+	if problem, ok := syncdomain.ProblemFrom(err); ok && problem.Code == syncdomain.ErrorSelectRequired {
+		return Prepared{}, selectRequired(options.RepositoryRoot, options.ID, reference, err)
+	}
 	if err != nil {
 		return Prepared{}, err
 	}
+	reference = normalized
 	definition, err := synclocal.CompileSource(options.RepositoryRoot, options.ID, reference)
 	if err != nil {
 		return Prepared{}, err
@@ -91,6 +95,25 @@ func Prepare(options Options) (Prepared, error) {
 		ID: options.ID, Reference: reference, Definition: definition, Path: path, Content: content,
 		Previous: previous,
 	}, nil
+}
+
+// selectRequired reads the source of a link without a select, so that the
+// problem names the paths in the file. If the file cannot be read, it
+// returns the problem without paths.
+func selectRequired(root string, id syncdomain.ResourceID, reference synclocal.Reference, problem error) error {
+	format, err := syncadapter.InferFormat(id, reference.File)
+	if err != nil {
+		return problem
+	}
+	reference.Format = format
+	bundle, err := synclocal.ReadSourceBundle(root, reference)
+	if err != nil {
+		return problem
+	}
+	if err := syncadapter.SelectRequired(bundle, id, reference); err != nil {
+		return err
+	}
+	return problem
 }
 
 // Write atomically publishes the prepared descriptor. The descriptor must

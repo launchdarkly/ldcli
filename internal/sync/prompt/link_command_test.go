@@ -79,6 +79,29 @@ func TestCLILinkInfersTheFormatFromTheExtension(t *testing.T) {
 	assert.Contains(t, string(descriptor), "format: markdown", "the descriptor records the inferred format")
 }
 
+// A link of a Python file without --select names the paths in the file, and
+// writes no descriptor.
+func TestCLILinkWithoutSelectNamesThePathsInTheFile(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "eval.py"), []byte("BASE_PROMPT = \"Be brief.\"\n"), 0o644))
+	api := &directAPI{}
+
+	_, _, err := runPrompt(
+		t, root, api,
+		"link",
+		"--file", "eval.py",
+		"--project", "production",
+		"--config-key", "support",
+		"--key", "default",
+		"--yes", "--no-input",
+	)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `select is required for format "python"`)
+	assert.Contains(t, err.Error(), `Paths in the file: constants[id="BASE_PROMPT"].`)
+	assert.NoFileExists(t, filepath.Join(root, ".launchdarkly", "production", "configs", "support", "default.ref.yaml"))
+}
+
 func TestCLILinkRefusesAnUnknownExtensionWithoutFormat(t *testing.T) {
 	root := initRepository(t)
 	require.NoError(t, os.WriteFile(filepath.Join(root, "prompt.txt"), []byte("Local CLI prompt.\n"), 0o644))
