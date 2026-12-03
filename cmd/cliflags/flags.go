@@ -86,3 +86,14 @@ func AllFlagsHelp() map[string]string {
 		UpdateCheckOptOut: UpdateCheckOptOutDescription,
 	}
 }
+
+// DropAccessTokenRequirement removes the "required" annotation from
+// --access-token on cmd, for commands that never call the LaunchDarkly API.
+// Call it from a PersistentPreRun: cobra validates required flags after the
+// pre-run hooks, and runs only the nearest PersistentPreRun, so a command under
+// a parent with its own hook (e.g. a resource command) must call this itself.
+func DropAccessTokenRequirement(cmd *cobra.Command) {
+	if f := cmd.Flags().Lookup(AccessTokenFlag); f != nil {
+		delete(f.Annotations, cobra.BashCompOneRequiredFlag)
+	}
+}

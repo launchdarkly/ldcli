@@ -1,4 +1,4 @@
-package internal
+package apiutil
 
 import (
 	"log"
@@ -47,7 +47,7 @@ func FetchPagesConcurrently[T any](pageSize, concurrency int, fetch func(offset 
 	}
 }
 
-//go:generate go run go.uber.org/mock/mockgen -destination mocks.go -package internal . MockableTime
+//go:generate go run go.uber.org/mock/mockgen -destination mocks.go -package apiutil . MockableTime
 type MockableTime interface {
 	Sleep(duration time.Duration)
 	Now() time.Time
