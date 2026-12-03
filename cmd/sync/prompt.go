@@ -388,7 +388,8 @@ type targetFlagHelp struct {
 
 // projectDefaultHelp names the default of --project, which is the one target
 // flag with one. Other ldcli commands take the project from the same setting.
-const projectDefaultHelp = "The default is the project configuration: LD_PROJECT or ldcli config --set project."
+const projectDefaultHelp = "The default is the project configuration: LD_PROJECT or ldcli config --set project. " +
+	"An argument or --to that names a project wins over the default."
 
 var (
 	// filterFlagHelp describes target flags that limit a sync.
@@ -461,13 +462,25 @@ func validatedArgs(validate cobra.PositionalArgs) cobra.PositionalArgs {
 		if err := validators.Validate()(cmd, args); err != nil {
 			return err
 		}
+		yields := configuredProjectYields(cmd, args, fromCommandLine)
 		syncFlags.VisitAll(func(flag *pflag.Flag) {
-			if flag.Changed && !fromCommandLine[flag.Name] && flag.Name != cliflags.ProjectFlag {
+			if flag.Changed && !fromCommandLine[flag.Name] && (flag.Name != cliflags.ProjectFlag || yields) {
 				resetFlag(flag)
 			}
 		})
 		return nil
 	}
+}
+
+// configuredProjectYields reports whether the project configuration gives way
+// to an argument that names a project itself: --to on a command that has it,
+// or a positional project-key/config-key/variation-key selector. An explicit
+// --project still clashes with them, as before.
+func configuredProjectYields(cmd *cobra.Command, args []string, fromCommandLine map[string]bool) bool {
+	if cmd.Flags().Lookup(toFlag) != nil {
+		return fromCommandLine[toFlag]
+	}
+	return len(args) != 0
 }
 
 // resetFlag gives a flag its default value and marks it as not set.

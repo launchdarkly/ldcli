@@ -1924,6 +1924,53 @@ func TestPromptTakesTheProjectFromTheConfiguration(t *testing.T) {
 	assertManifestFingerprint(t, root, variation("Remote"))
 }
 
+// A project-key/config-key/variation-key argument names its project, so the
+// project configuration gives way to it, whether the two projects match or
+// not. The same holds for --to of attach.
+func TestPromptSelectorsWinOverTheConfiguredProject(t *testing.T) {
+	for _, configured := range []string{"production", "other"} {
+		t.Run("add with LD_PROJECT="+configured, func(t *testing.T) {
+			root := initRepository(t)
+			api := &directAPI{variation: pointer(variation("Remote"))}
+			t.Setenv("LD_PROJECT", configured)
+
+			stdout, _, err := runPrompt(t, root, api, "add", "production/support/default", "--no-input")
+
+			require.NoError(t, err)
+			assert.Contains(t, stdout, "Bootstrapped 1 variation file")
+		})
+		t.Run("detach with LD_PROJECT="+configured, func(t *testing.T) {
+			root := initRepository(t)
+			baseline := variation("Baseline")
+			writeVariation(t, root, baseline, true)
+			writeManifest(t, root, baseline)
+			api := &directAPI{variation: pointer(baseline)}
+			t.Setenv("LD_PROJECT", configured)
+
+			_, _, err := runPrompt(t, root, api, "detach", "production/support/default", "--yes", "--no-input")
+
+			require.NoError(t, err)
+			assert.NoFileExists(t, filepath.Join(root, syncdomain.RootDir, "production", "configs", "support", "default.prompt.md"))
+		})
+		t.Run("attach with LD_PROJECT="+configured, func(t *testing.T) {
+			root := initRepository(t)
+			baseline := variation("Baseline")
+			writeVariation(t, root, baseline, true)
+			writeManifest(t, root, baseline)
+			api := &directAPI{
+				variation: pointer(baseline),
+				tools:     map[string]versionedTool{"search": {Tool: searchTool("Search"), Version: 1}},
+			}
+			t.Setenv("LD_PROJECT", configured)
+
+			_, _, err := runPrompt(t, root, api, "attach", "tool", "search", "--to=production/support/default", "--yes", "--no-input")
+
+			require.NoError(t, err)
+			assert.Equal(t, []syncdomain.AttachmentRef{{Key: "search", Version: 1}}, api.variation.Tools)
+		})
+	}
+}
+
 // The other sync flags come only from the command line. A user's environment
 // must not apply, filter, or resolve a sync.
 func TestPromptIgnoresSyncFlagsFromTheEnvironment(t *testing.T) {
