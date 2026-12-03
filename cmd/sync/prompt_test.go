@@ -345,6 +345,43 @@ func TestValidatedArgsKeepsSyncFlagsFromTheCommandLineOnly(t *testing.T) {
 	assert.Equal(t, "https://example.test", viper.GetString(cliflags.BaseURIFlag), "global flags keep environment values")
 }
 
+// The project configuration gives way to an argument that names a project
+// itself. An explicit --project stays, and the command then rejects the clash.
+func TestValidatedArgsDropsTheConfiguredProjectForASelectorOrTarget(t *testing.T) {
+	tests := map[string]struct {
+		path  []string
+		flags []string
+		args  []string
+		want  string
+	}{
+		"add with a selector":               {path: []string{"add"}, args: []string{"demo/support/default"}, want: ""},
+		"add with a selector and --project": {path: []string{"add"}, flags: []string{"--project", "from-flag"}, args: []string{"demo/support/default"}, want: "from-flag"},
+		"add without a selector":            {path: []string{"add"}, want: "from-environment"},
+		"detach with a selector":            {path: []string{"detach"}, args: []string{"demo/support/default"}, want: ""},
+		"attach with --to":                  {path: []string{"attach", "tool"}, flags: []string{"--to", "demo/support/default"}, args: []string{"search"}, want: ""},
+		"attach without --to":               {path: []string{"attach", "tool"}, args: []string{"search"}, want: "from-environment"},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(viper.Reset)
+			viper.Reset()
+			viper.SetEnvPrefix("LD")
+			viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+			viper.AutomaticEnv()
+			t.Setenv("LD_BASE_URI", "https://example.test")
+			t.Setenv("LD_OUTPUT", "json")
+			t.Setenv("LD_PROJECT", "from-environment")
+
+			command, _, err := NewPromptCmd(nil).Find(test.path)
+			require.NoError(t, err)
+			require.NoError(t, command.ParseFlags(test.flags))
+			require.NoError(t, command.Args(command, test.args))
+
+			assert.Equal(t, test.want, targetFilter(command).Project)
+		})
+	}
+}
+
 // --project on the command line wins over the project configuration.
 func TestValidatedArgsPrefersTheProjectFlagToTheConfiguration(t *testing.T) {
 	t.Cleanup(viper.Reset)
