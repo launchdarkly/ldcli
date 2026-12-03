@@ -68,7 +68,7 @@ func parsePython(document adapter.Document, imported map[string]*adapter.Node) (
 			constants[name] = value
 		}
 	}
-	collections := map[string][]*adapter.Node{"agents": {}, "prompts": {}, "tools": {}, "constants": {}}
+	collections := map[string][]*adapter.Node{"agents": {}, "configs": {}, "prompts": {}, "tools": {}, "constants": {}}
 	collections["constants"] = constantResources
 	fallbacks := code.NewFallbackIDs()
 	// A name that holds a resource more than once in its scope gives each
@@ -219,7 +219,7 @@ func parsePython(document adapter.Document, imported map[string]*adapter.Node) (
 		// The function name is a stable identity, so the id is not positional.
 		collections[collection] = append(collections[collection], adapter.Resource(id, fields))
 	})
-	for _, name := range []string{"agents", "prompts", "tools"} {
+	for _, name := range []string{"agents", "configs", "prompts", "tools"} {
 		code.DistinguishDuplicates(collections[name])
 	}
 	return adapter.Collections(collections), nil

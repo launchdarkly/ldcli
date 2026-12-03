@@ -2692,3 +2692,37 @@ support = Agent(instructions=NAME)
 	assert.Equal(t, []any{"hello", "world"}, constants["ITEMS"].Value)
 	assert.Equal(t, "text", root.Fields["agents"].Items[0].Fields["instructions"].Value)
 }
+
+// A config() call of the LaunchDarkly AI SDK names an AI Config by its key,
+// so a file that uses only the SDK has a resource to link. The key is the
+// identity, as a keyword or as the first argument.
+func TestPythonLaunchDarklyConfigCallsAreConfigs(t *testing.T) {
+	root, err := parsePythonBundle(adapter.SourceBundle{Primary: adapter.Document{Path: "agents.py", Data: []byte(`
+from launchdarkly_ai_server import config
+from launchdarkly_ai_python import config as python_config
+from launchdarkly_ai_openai_messages import create_openai_messages_handler
+
+SOME_PROMPT = "some content"
+
+caller = config(key="my-ai-config", handler=create_openai_messages_handler())
+support = config("some-arbitrary-key", prompt=SOME_PROMPT)
+python_config(key="unassigned")
+`)}})
+	require.NoError(t, err)
+
+	configs := map[string]*adapter.Node{}
+	for _, item := range root.Fields["configs"].Items {
+		configs[item.Fields["id"].Value.(string)] = item
+	}
+	require.Len(t, configs, 3)
+	assert.Equal(t, "my-ai-config", configs["my-ai-config"].Fields["key"].Value)
+	assert.NotNil(t, configs["my-ai-config"].Fields["handler"])
+	assert.Equal(t, "some-arbitrary-key", configs["some-arbitrary-key"].Fields["key"].Value)
+	assert.Equal(t, "some content", configs["some-arbitrary-key"].Fields["prompt"].Value)
+	assert.Equal(t, "unassigned", configs["unassigned"].Fields["key"].Value)
+	assert.Empty(t, root.Fields["agents"].Items)
+
+	selected, err := root.Resolve(`configs[key="some-arbitrary-key"]`)
+	require.NoError(t, err)
+	assert.Equal(t, "some content", selected.Fields["prompt"].Value)
+}
