@@ -118,8 +118,6 @@ func (action SourceLinkAction) validate(scope syncdomain.Scope) error {
 		return fmt.Errorf("%s cannot link %s", scope, action.ID.Label())
 	case action.File == "":
 		return errors.New("--file is required")
-	case action.Format == "":
-		return errors.New("--format is required")
 	case syncdomain.ValidateKey(action.ID.ProjectKey) != nil:
 		return fmt.Errorf("invalid project key %q", action.ID.ProjectKey)
 	case syncdomain.ValidateKey(action.ID.LookupKey) != nil && action.ID.Kind != syncdomain.KindVariation:
