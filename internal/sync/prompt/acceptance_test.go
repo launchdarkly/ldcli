@@ -1924,6 +1924,30 @@ func TestPromptTakesTheProjectFromTheConfiguration(t *testing.T) {
 	assertManifestFingerprint(t, root, variation("Remote"))
 }
 
+// A default project fills in --project on the commands that need a target,
+// such as add and link. On a plain sync, --project is a filter, so the default
+// must not narrow it: the plain sync still covers the whole workspace.
+func TestPromptDefaultProjectDoesNotFilterAPlainSync(t *testing.T) {
+	// The workspace syncs production/support/default and has a local edit to push.
+	root := initRepository(t)
+	writeVariation(t, root, variation("Edited"), true)
+	writeManifest(t, root, variation("Baseline"))
+	api := &directAPI{variation: pointer(variation("Baseline"))}
+
+	// The user sets a default project that this workspace has never synced.
+	t.Setenv("LD_PROJECT", "demo")
+
+	// A plain sync: no --project, no selector, no --to.
+	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
+	require.NoError(t, err, "the default project must not turn a plain sync into a sync of demo only")
+	assert.Equal(t, []string{"variation support/default update_server"}, planRows(t, stdout),
+		"the plan still covers the production variation")
+
+	_, _, err = runPrompt(t, root, api, "--yes")
+	require.NoError(t, err)
+	assert.Equal(t, "Edited", api.variation.Name, "the local edit reaches LaunchDarkly")
+}
+
 // A project-key/config-key/variation-key argument names its project, so the
 // project configuration gives way to it, whether the two projects match or
 // not. The same holds for --to of attach.

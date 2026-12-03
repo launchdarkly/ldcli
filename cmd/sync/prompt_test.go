@@ -285,7 +285,7 @@ func TestPromptCommandsRegisterTargetFlags(t *testing.T) {
 		"watch":       {path: []string{"watch"}, help: filterFlagHelp},
 		"add":         {path: []string{"add"}, help: questionFlagHelp},
 		"detach":      {path: []string{"detach"}, help: questionFlagHelp},
-		"attach tool": {path: []string{"attach", "tool"}, help: targetFlagHelp{project: questionFlagHelp.project}},
+		"attach tool": {path: []string{"attach", "tool"}, help: targetFlagHelp{project: questionFlagHelp.project, projectDefault: true}},
 		"link":        {path: []string{"link"}, help: questionFlagHelp},
 	}
 
@@ -304,8 +304,10 @@ func TestPromptCommandsRegisterTargetFlags(t *testing.T) {
 				}
 				return ""
 			}
+			project := target.Flags().Lookup(cliflags.ProjectFlag)
 			assert.Equal(t, test.help, targetFlagHelp{
 				project: usage(cliflags.ProjectFlag), configKey: usage(configKeyFlag), key: usage(keyFlag),
+				projectDefault: project != nil && project.Annotations[projectDefaultAnnotation] != nil,
 			})
 			assert.NotContains(t, target.Example, "production/support/default --", "examples use target flags")
 		})
@@ -335,7 +337,7 @@ func TestValidatedArgsKeepsSyncFlagsFromTheCommandLineOnly(t *testing.T) {
 	require.NoError(t, command.Args(command, nil))
 
 	for name, want := range map[string]string{
-		cliflags.ProjectFlag: "from-config", yesFlag: "false", conflictFlag: "", keyFlag: "[]", noInputFlag: "false",
+		cliflags.ProjectFlag: "", yesFlag: "false", conflictFlag: "", keyFlag: "[]", noInputFlag: "false",
 		resolveFlag: "[]", dryRunFlag: "true", configKeyFlag: "support",
 	} {
 		flag := command.Flags().Lookup(name)
@@ -376,6 +378,44 @@ func TestValidatedArgsDropsTheConfiguredProjectForASelectorOrTarget(t *testing.T
 			require.NoError(t, err)
 			require.NoError(t, command.ParseFlags(test.flags))
 			require.NoError(t, command.Args(command, test.args))
+
+			assert.Equal(t, test.want, targetFilter(command).Project)
+		})
+	}
+}
+
+// The project configuration fills --project only on a command that uses the
+// project as a target. On a sync, --project is a filter, and an empty value
+// means the whole workspace.
+func TestValidatedArgsKeepsTheConfiguredProjectOnlyOnTargetCommands(t *testing.T) {
+	tests := map[string]struct {
+		path  []string
+		flags []string
+		want  string
+	}{
+		"prompts":      {path: nil, want: ""},
+		"watch":        {path: []string{"watch"}, want: ""},
+		"add":          {path: []string{"add"}, want: "from-environment"},
+		"link":         {path: []string{"link"}, flags: []string{"--file", "prompt.md"}, want: "from-environment"},
+		"detach":       {path: []string{"detach"}, want: "from-environment"},
+		"attach tool":  {path: []string{"attach", "tool"}, want: "from-environment"},
+		"attach skill": {path: []string{"attach", "skill"}, want: "from-environment"},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(viper.Reset)
+			viper.Reset()
+			viper.SetEnvPrefix("LD")
+			viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+			viper.AutomaticEnv()
+			t.Setenv("LD_BASE_URI", "https://example.test")
+			t.Setenv("LD_OUTPUT", "json")
+			t.Setenv("LD_PROJECT", "from-environment")
+
+			command, _, err := NewPromptCmd(nil).Find(test.path)
+			require.NoError(t, err)
+			require.NoError(t, command.ParseFlags(test.flags))
+			require.NoError(t, command.Args(command, nil))
 
 			assert.Equal(t, test.want, targetFilter(command).Project)
 		})

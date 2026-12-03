@@ -58,8 +58,10 @@ func TestSyncCommandsHaveExactFlags(t *testing.T) {
 	assert.Len(t, found, len(syncCommandFlags))
 }
 
-// No sync flag but --project takes its value from an LD_* environment
-// variable or from the ldcli configuration, in any sync command.
+// No sync flag takes its value from an LD_* environment variable or from the
+// ldcli configuration, except --project on a command that uses the project as
+// a target: add, link, attach, and detach. On a sync, --project is a filter,
+// and the configuration must not narrow the sync.
 func TestSyncCommandsReadSyncFlagsOnlyFromTheCommandLine(t *testing.T) {
 	t.Cleanup(viper.Reset)
 	viper.Reset()
@@ -79,12 +81,14 @@ func TestSyncCommandsReadSyncFlagsOnlyFromTheCommandLine(t *testing.T) {
 		t.Setenv("LD_"+strings.ToUpper(strings.ReplaceAll(name, "-", "_")), "from-environment")
 	}
 
+	targets := map[string]bool{"add": true, "link": true, "detach": true}
 	for _, command := range runnableSyncCommands(NewSyncCmd(nil, nil)) {
 		require.NoError(t, command.ParseFlags(nil))
 		var args []string
 		require.NoError(t, command.Args(command, args), command.CommandPath())
+		isTarget := targets[command.Name()] || (command.Parent() != nil && command.Parent().Name() == "attach")
 		command.LocalNonPersistentFlags().VisitAll(func(flag *pflag.Flag) {
-			if flag.Name == cliflags.ProjectFlag {
+			if flag.Name == cliflags.ProjectFlag && isTarget {
 				assert.Equal(t, "from-config", flag.Value.String(), "%s --project takes the project configuration", command.CommandPath())
 				return
 			}

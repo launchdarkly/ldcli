@@ -325,7 +325,7 @@ func newAttachKindCmd(client resources.Client, kind syncdomain.AttachmentKind) *
 			return syncprompt.AttachAction{Kind: kind, Key: key, ProjectKey: targetFilter(cmd).Project, Target: target}, nil
 		}),
 	}
-	addTargetFlags(cmd, targetFlagHelp{project: questionFlagHelp.project})
+	addTargetFlags(cmd, targetFlagHelp{project: questionFlagHelp.project, projectDefault: true})
 	cmd.Flags().String(toFlag, "", "Target variation (project-key/config-key/variation-key)")
 	addApplyFlags(cmd, syncdomain.ScopePrompts, false)
 	return cmd
@@ -384,25 +384,36 @@ type targetFlagHelp struct {
 	project   string
 	configKey string
 	key       string
+	// projectDefault is true when --project names a target, so that the
+	// project configuration fills it. On a sync, --project is a filter, and
+	// an empty value means the whole workspace, so the configuration must
+	// not fill it.
+	projectDefault bool
 }
 
-// projectDefaultHelp names the default of --project, which is the one target
-// flag with one. Other ldcli commands take the project from the same setting.
+// projectDefaultHelp names the default of --project on a command that needs
+// a target. Other ldcli commands take the project from the same setting.
 const projectDefaultHelp = "The default is the project configuration: LD_PROJECT or ldcli config --set project. " +
 	"An argument or --to that names a project wins over the default."
+
+// projectDefaultAnnotation marks a --project flag that the project
+// configuration fills. Only a command that uses the project as a target
+// sets it.
+const projectDefaultAnnotation = "ldcli_sync_project_default"
 
 var (
 	// filterFlagHelp describes target flags that limit a sync.
 	filterFlagHelp = targetFlagHelp{
-		project:   "Sync only this project. " + projectDefaultHelp,
+		project:   "Sync only this project",
 		configKey: "Sync only this config. Needs --project.",
 		key:       "Sync only this variation. Repeat for more variations. Needs --config-key.",
 	}
 	// questionFlagHelp describes target flags that answer the questions of a command.
 	questionFlagHelp = targetFlagHelp{
-		project:   "Project key. Skips the project question. " + projectDefaultHelp,
-		configKey: "Config key. Skips the config question. Needs --project.",
-		key:       "Variation key. Repeat for more variations. Needs --config-key.",
+		project:        "Project key. Skips the project question. " + projectDefaultHelp,
+		configKey:      "Config key. Skips the config question. Needs --project.",
+		key:            "Variation key. Repeat for more variations. Needs --config-key.",
+		projectDefault: true,
 	}
 )
 
@@ -416,15 +427,20 @@ func attachmentFlagHelp(kind syncdomain.AttachmentKind, filter bool) targetFlagH
 		}
 	}
 	return targetFlagHelp{
-		project: questionFlagHelp.project,
-		key:     fmt.Sprintf("%s key. Repeat for more %ss. Needs --project.", strings.ToUpper(string(kind[:1]))+string(kind[1:]), kind),
+		project:        questionFlagHelp.project,
+		key:            fmt.Sprintf("%s key. Repeat for more %ss. Needs --project.", strings.ToUpper(string(kind[:1]))+string(kind[1:]), kind),
+		projectDefault: true,
 	}
 }
 
-// addTargetFlags registers --project, --config-key, and --key. The project
-// is the one target flag with a default: the project configuration.
+// addTargetFlags registers --project, --config-key, and --key. On a command
+// that needs a target, the project configuration fills --project, and the
+// flag carries projectDefaultAnnotation so that validatedArgs keeps it.
 func addTargetFlags(cmd *cobra.Command, help targetFlagHelp) {
 	cmd.Flags().String(cliflags.ProjectFlag, "", help.project)
+	if help.projectDefault {
+		_ = cmd.Flags().SetAnnotation(cliflags.ProjectFlag, projectDefaultAnnotation, []string{"true"})
+	}
 	if help.configKey != "" {
 		cmd.Flags().String(configKeyFlag, "", help.configKey)
 	}
@@ -447,10 +463,12 @@ func targetFilter(cmd *cobra.Command) syncdomain.Filter {
 // ldcli configuration value into the flag with the same name. Sync flags come
 // only from the command line, so validatedArgs then resets each sync flag that
 // the command line did not set. Two kinds of flag keep their environment and
-// configuration values: global flags, such as --access-token, and --project,
-// because the other ldcli commands take the project from the configuration
-// too, and a sync flag from the environment can apply, filter, or resolve a
-// sync by accident, but a project only names the target.
+// configuration values: global flags, such as --access-token, and --project
+// on a command that uses it as a target, because the other ldcli commands
+// take the project from the configuration too, and there the project only
+// names the target. On a sync, --project is a filter: an empty value means
+// the whole workspace, so a configured project would narrow the sync by
+// accident, and validatedArgs resets it like the other sync flags.
 func validatedArgs(validate cobra.PositionalArgs) cobra.PositionalArgs {
 	return func(cmd *cobra.Command, args []string) error {
 		if err := validate(cmd, args); err != nil {
@@ -464,9 +482,13 @@ func validatedArgs(validate cobra.PositionalArgs) cobra.PositionalArgs {
 		}
 		yields := configuredProjectYields(cmd, args, fromCommandLine)
 		syncFlags.VisitAll(func(flag *pflag.Flag) {
-			if flag.Changed && !fromCommandLine[flag.Name] && (flag.Name != cliflags.ProjectFlag || yields) {
-				resetFlag(flag)
+			if !flag.Changed || fromCommandLine[flag.Name] {
+				return
 			}
+			if flag.Annotations[projectDefaultAnnotation] != nil && !yields {
+				return
+			}
+			resetFlag(flag)
 		})
 		return nil
 	}
