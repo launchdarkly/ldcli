@@ -2651,3 +2651,46 @@ const top = client.chat.completions.create({ model: "gpt-5", messages: [{ role: 
 	}
 	assert.Equal(t, []string{"top"}, contents, "every local form of the name hides the module client")
 }
+
+// A config() call of the LaunchDarkly AI SDK names an AI Config by its key,
+// so a file that uses only the SDK has a resource to link. The key is the
+// identity, whether it is the first argument or the key field of the options.
+func TestTypeScriptLaunchDarklyConfigCallsAreConfigs(t *testing.T) {
+	root, err := parseTypeScriptBundle(adapter.SourceBundle{
+		Primary: adapter.Document{Path: "src/agents.ts", Data: []byte(`
+import { config } from "@launchdarkly/ai-server";
+import { config as nodeConfig } from "@launchdarkly/ai-node";
+import { createOpenAIMessagesHandler } from "@launchdarkly/ai-openai-messages";
+
+const somePrompt = ` + "`some content`" + `;
+
+export const support = config("some-arbitrary-key", {
+  prompt: somePrompt,
+});
+
+const caller = config({
+  key: "billing",
+  handler: createOpenAIMessagesHandler(),
+});
+
+nodeConfig({ key: "unassigned" });
+`)},
+	}, true)
+	require.NoError(t, err)
+
+	configs := map[string]*adapter.Node{}
+	for _, item := range root.Fields["configs"].Items {
+		configs[item.Fields["id"].Value.(string)] = item
+	}
+	require.Len(t, configs, 3)
+	assert.Equal(t, "some-arbitrary-key", configs["some-arbitrary-key"].Fields["key"].Value)
+	assert.Equal(t, "some content", configs["some-arbitrary-key"].Fields["prompt"].Value)
+	assert.Equal(t, "billing", configs["billing"].Fields["key"].Value)
+	assert.NotNil(t, configs["billing"].Fields["handler"])
+	assert.Equal(t, "unassigned", configs["unassigned"].Fields["key"].Value)
+	assert.Empty(t, root.Fields["agents"].Items)
+
+	selected, err := root.Resolve(`configs[key="some-arbitrary-key"]`)
+	require.NoError(t, err)
+	assert.Equal(t, "some content", selected.Fields["prompt"].Value)
+}

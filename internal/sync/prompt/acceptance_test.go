@@ -4098,6 +4098,36 @@ func TestVariationPushDoesNotCreateAServerCanonicalLinkedTool(t *testing.T) {
 	assert.Equal(t, "Server name", api.variation.Name, "the variation is not pushed")
 }
 
+// A file that uses only the LaunchDarkly AI SDK has a config() call to link.
+// The key of the call selects it, and the mapped field pushes.
+func TestLinkSelectsALaunchDarklyConfigCallByKey(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "agents.ts"), []byte(`import { config } from "@launchdarkly/ai-server";
+
+const somePrompt = `+"`some content`"+`;
+
+export const support = config("some-arbitrary-key", {
+  prompt: somePrompt,
+});
+`), 0o644))
+	server := variation("Server")
+	api := &directAPI{variation: &server}
+	resolution, err := syncprompt.ParseConflictResolution("local")
+	require.NoError(t, err)
+
+	_, _, err = runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{
+			ID: syncdomain.VariationID("production", "support", "default"), File: "agents.ts",
+			Select: `configs[key="some-arbitrary-key"]`, Map: map[string]string{"prompt": "prompt"},
+		},
+		Yes: true, NoInput: true, ConflictPolicy: syncprompt.ConflictPolicy{Default: resolution},
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "some content", api.variation.Instructions, "the prompt of the config call is pushed")
+}
+
 // A link whose apply synced the resource keeps its descriptor, even when a
 // later step fails, because LaunchDarkly has the new content.
 func TestLinkKeepsTheDescriptorWhenAStepAfterTheSyncFails(t *testing.T) {

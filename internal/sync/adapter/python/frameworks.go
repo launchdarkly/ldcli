@@ -38,6 +38,10 @@ var pythonFrameworkAllowlist = []pythonImportRule{
 	{module: "semantic_kernel.functions", symbols: map[string]string{"kernel_function": "kernel-tool-decorator"}},
 	{module: "mcp.server.fastmcp", symbols: map[string]string{"FastMCP": "fastmcp"}},
 	{module: "fastmcp", symbols: map[string]string{"FastMCP": "fastmcp"}},
+	// The LaunchDarkly AI SDK names an AI Config by its key. launchdarkly_ai_python
+	// re-exports launchdarkly_ai_server.
+	{module: "launchdarkly_ai_server", symbols: map[string]string{"config": "ld-config"}},
+	{module: "launchdarkly_ai_python", symbols: map[string]string{"config": "ld-config"}},
 }
 
 // pythonCallRule describes the calls of one framework kind. placeholders is
@@ -69,6 +73,7 @@ var pythonCallRules = map[string]pythonCallRule{
 	"agent-as-tool":     {collection: "tools"},
 	"openai-request":    {collection: "prompts"},
 	"anthropic-request": {collection: "prompts"},
+	"ld-config":         {collection: "configs", positional: []string{"key"}, identity: []string{"key"}},
 }
 
 // pythonAllowedImports returns the symbols of an allowlisted framework
@@ -286,6 +291,13 @@ func pythonFrameworkCall(
 	for _, field := range append([]string{"name", "tool_name"}, rule.identity...) {
 		if name := code.StaticString(fields[field]); name != "" && id == "" {
 			id = name
+		}
+	}
+	// The key of a LaunchDarkly AI Config identifies it, assigned or not, as
+	// an MCP name does, so that `configs[key="..."]` finds it.
+	if kind == "ld-config" {
+		if key := code.StaticString(fields["key"]); key != "" {
+			id = key
 		}
 	}
 	if id == "" {

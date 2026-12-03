@@ -28,6 +28,10 @@ var typeScriptFrameworkAllowlist = []typeScriptImportRule{
 	{module: "@langchain/core/tools", symbols: map[string]string{"tool": "langchain-tool"}},
 	{module: "@mastra/core/agent", symbols: map[string]string{"Agent": "mastra-agent"}},
 	{module: "@mastra/core/tools", symbols: map[string]string{"createTool": "mastra-tool"}},
+	// The LaunchDarkly AI SDK names an AI Config by its key. @launchdarkly/ai-node
+	// re-exports @launchdarkly/ai-server.
+	{module: "@launchdarkly/ai-server", symbols: map[string]string{"config": "ld-config"}},
+	{module: "@launchdarkly/ai-node", symbols: map[string]string{"config": "ld-config"}},
 }
 
 // typeScriptCallRule describes the calls of one framework kind. placeholders
@@ -234,6 +238,8 @@ func typeScriptFrameworkCall(
 			return typeScriptMCPRegisteredTool(arguments, id, source, constants)
 		case "mcp-prompt":
 			return typeScriptMCPPrompt(arguments, id, source, constants)
+		case "ld-config":
+			return typeScriptLaunchDarklyConfig(arguments, id, source, constants)
 		}
 		return "", nil, false
 	}
@@ -270,6 +276,44 @@ func typeScriptFrameworkCall(
 		id = typeScriptQualifiedID(call, callable, source)
 	}
 	return rule.collection, adapter.Resource(id, fields), true
+}
+
+// typeScriptLaunchDarklyConfig reads `config({ key, ... })` or `config(key,
+// options)` of the LaunchDarkly AI SDK. The AI Config key identifies the
+// resource, assigned or not, so that `configs[key="..."]` finds it. A key
+// that is not static falls back to the variable.
+func typeScriptLaunchDarklyConfig(
+	arguments []*sitter.Node,
+	id string,
+	source []byte,
+	constants map[string]*adapter.Node,
+) (string, *adapter.Node, bool) {
+	if len(arguments) == 0 {
+		return "", nil, false
+	}
+	fields := map[string]*adapter.Node{}
+	options := arguments[0]
+	var key *adapter.Node
+	if first := typeScriptValue(arguments[0], source, constants); code.StaticString(first) != "" ||
+		arguments[0].Kind() == "string" || arguments[0].Kind() == "template_string" {
+		key = first
+		options = nil
+		if len(arguments) > 1 {
+			options = arguments[1]
+		}
+	}
+	if options != nil {
+		for name, value := range typeScriptObject(options, source, constants).Fields {
+			fields[name] = value
+		}
+	}
+	if key != nil {
+		fields["key"] = key
+	}
+	if static := code.StaticString(fields["key"]); static != "" {
+		id = static
+	}
+	return "configs", adapter.Resource(id, fields), id != ""
 }
 
 // typeScriptMCPRegisteredTool reads `server.registerTool(name, config,

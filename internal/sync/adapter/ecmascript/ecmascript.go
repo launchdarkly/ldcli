@@ -94,7 +94,7 @@ func parseTypeScript(document adapter.Document, typed bool, imported map[string]
 			constants[name] = value
 		}
 	}
-	collections := map[string][]*adapter.Node{"agents": {}, "prompts": {}, "tools": {}, "constants": {}}
+	collections := map[string][]*adapter.Node{"agents": {}, "configs": {}, "prompts": {}, "tools": {}, "constants": {}}
 	collections["constants"] = constantResources
 	fallbacks := code.NewFallbackIDs()
 	code.Walk(tree.RootNode(), func(node *sitter.Node) {
@@ -173,7 +173,7 @@ func parseTypeScript(document adapter.Document, typed bool, imported map[string]
 	})
 	// Two resources of one collection with one id, such as the tools of two
 	// inline tools objects in one scope, get ordinals.
-	for _, name := range []string{"agents", "prompts", "tools"} {
+	for _, name := range []string{"agents", "configs", "prompts", "tools"} {
 		code.DistinguishDuplicates(collections[name])
 	}
 	return adapter.Collections(collections), nil
