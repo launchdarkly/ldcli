@@ -200,9 +200,10 @@ func TestPushWithoutTheSettingsAPIPushes(t *testing.T) {
 	assert.Equal(t, "Local", api.variation.Name)
 }
 
-// A push of a code-owned variation that the server lock rejects because the
-// role lacks syncAIConfigVariation names that action, not a generic error.
-func TestPromptPushNamesSyncAIConfigVariationWhenTheVariationWriteIsForbidden(t *testing.T) {
+// A push that LaunchDarkly refuses with a 403 names the action that the
+// variation write needs, updateAIConfigVariation, not a generic error and
+// not an action that does not exist.
+func TestPromptPushNamesUpdateAIConfigVariationWhenTheVariationWriteIsForbidden(t *testing.T) {
 	root, api := managedVariationWithLocalChange(t)
 	api.directions = map[string]syncdomain.SyncDirection{supportDefaultSetting: syncdomain.SyncDirectionCodeCanonical}
 	api.patterns = map[string]string{supportDefaultSetting: "support/default"}
@@ -213,8 +214,27 @@ func TestPromptPushNamesSyncAIConfigVariationWhenTheVariationWriteIsForbidden(t 
 	require.Error(t, err)
 	assert.Equal(t, 1, countRequests(api.requests, http.MethodPatch, "/ai-configs/support/variations/default"), "the variation write is tried")
 	requireNoSettingsWrite(t, api.requests)
-	assert.Contains(t, err.Error(), "syncAIConfigVariation")
+	assert.Contains(t, err.Error(), "updateAIConfigVariation")
+	assert.NotContains(t, err.Error(), "syncAIConfigVariation", "no role has an action of that name")
 	assert.Contains(t, err.Error(), "proj/production:env/*:aiconfig/support", "names the AI Config resource as roles use it")
+}
+
+// A push whose variation write succeeds and whose manifest write gets a 403
+// names the missing action, updateSyncManifest on the ai-code-sync resource,
+// and says that LaunchDarkly has the change.
+func TestPromptPushNamesUpdateSyncManifestWhenTheManifestWriteIsForbidden(t *testing.T) {
+	root, api := managedVariationWithLocalChange(t)
+	api.manifestWriteErr = errors.New(`{"code":"forbidden","message":"Access to the requested resource was denied","statusCode":403}`)
+
+	stdout, _, err := runPrompt(t, root, api, "--yes", "--output=json")
+
+	require.Error(t, err)
+	assert.Equal(t, "Local", api.variation.Name, "the variation write happened")
+	assert.Contains(t, stdout, `"status": "succeeded"`, "the row reports the write")
+	assert.Contains(t, err.Error(), `"code":"sync_manifest_forbidden"`)
+	assert.Contains(t, err.Error(), "updateSyncManifest")
+	assert.Contains(t, err.Error(), "proj/production:ai-code-sync/*", "names the sync resource as roles use it")
+	assert.Contains(t, err.Error(), "applied its changes", "the user learns that the change is in LaunchDarkly")
 }
 
 // A link of a LaunchDarkly variation that no rule matches pushes it and
@@ -249,7 +269,7 @@ func TestLinkLeavesAVariationManagedInLaunchDarkly(t *testing.T) {
 
 // A 403 that the server lock sends because code owns the variation is not a
 // missing permission: the error passes on what LaunchDarkly said instead of
-// asking for syncAIConfigVariation.
+// asking for updateAIConfigVariation.
 func TestPromptPushDoesNotBlameTheRoleWhenTheLockRejectsTheWrite(t *testing.T) {
 	root, api := managedVariationWithLocalChange(t)
 	api.directions = map[string]syncdomain.SyncDirection{supportDefaultSetting: syncdomain.SyncDirectionCodeCanonical}
@@ -259,7 +279,7 @@ func TestPromptPushDoesNotBlameTheRoleWhenTheLockRejectsTheWrite(t *testing.T) {
 	_, _, err := runPrompt(t, root, api, "--yes", "--output=plaintext")
 
 	require.Error(t, err)
-	assert.NotContains(t, err.Error(), "syncAIConfigVariation", "the caller holds the permission; the lock is the cause")
+	assert.NotContains(t, err.Error(), "updateAIConfigVariation", "the caller holds the permission; the lock is the cause")
 	assert.Contains(t, err.Error(), "is managed in code")
 }
 

@@ -118,6 +118,22 @@ func (store Store) patch(
 			return syncapi.SyncManifest{}, fmt.Errorf(
 				"sync manifest for project %q changed in LaunchDarkly; run sync again: %w", projectKey, err,
 			)
+		case syncapi.IsForbidden(err):
+			// The manifest write comes after the writes that it records, so
+			// the user must learn that those writes happened.
+			problem := syncdomain.NewProblem(
+				syncdomain.ErrorSyncManifestForbidden,
+				fmt.Sprintf(
+					"your role cannot update the sync manifest for project %q. This run applied its changes, but the sync manifest in LaunchDarkly does not record them",
+					projectKey,
+				),
+				fmt.Sprintf(
+					"Ask a LaunchDarkly admin to grant your role the updateSyncManifest action on proj/%s:ai-code-sync/*, then run sync again.",
+					projectKey,
+				),
+			)
+			problem.Cause = err
+			return syncapi.SyncManifest{}, problem
 		case !syncapi.MutationMayHaveSucceeded(err):
 			return syncapi.SyncManifest{}, err
 		default:
