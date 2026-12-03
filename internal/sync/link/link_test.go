@@ -196,3 +196,20 @@ support = Agent(instructions="Help with orders.")
 
 	require.FileExists(t, filepath.Join(root, filepath.FromSlash(prepared.Path)))
 }
+
+func TestPrepareRecordsTheStringMapInTheDescriptor(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "eval.py"), []byte(`BASE_PROMPT = "Help with orders."
+`), 0o644))
+	id := syncdomain.VariationID("production", "support", "default")
+
+	prepared, err := Prepare(Options{
+		Store: synclocal.NewStore(root), RepositoryRoot: root, WorkingDirectory: root, ID: id,
+		File: "eval.py", Select: `constants[id="BASE_PROMPT"]`,
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"prompt": "$"}, prepared.Reference.Map)
+	require.Contains(t, string(prepared.Content), "map:\n  prompt: $\n")
+	require.Equal(t, "Help with orders.", prepared.Definition.Variation.Variation.Instructions)
+}

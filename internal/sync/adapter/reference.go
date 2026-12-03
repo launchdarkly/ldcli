@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -40,7 +41,10 @@ func NormalizeReference(id syncdomain.ResourceID, reference syncdomain.Reference
 		)
 	}
 	if len(reference.Map) == 0 {
-		if len(defaultMap) == 0 {
+		// A code format can leave out the map when the selected value is a
+		// string. ResolveReference reads the source and fills the map.
+		_, selectsStrings := registered.(stringSelector)
+		if len(defaultMap) == 0 && !selectsStrings {
 			return syncdomain.Reference{}, invalidReference(
 				id, "map is required", "Pass at least one --map field=path value.",
 			)
@@ -109,6 +113,78 @@ func NormalizeReference(id syncdomain.ResourceID, reference syncdomain.Reference
 		)
 	}
 	return reference, nil
+}
+
+// stringSelector is an optional adapter interface for a code format. Its
+// select can pick a plain string, such as a constant. A reference without a
+// map then maps the text field of its kind to the string.
+type stringSelector interface {
+	SelectsStrings()
+}
+
+// ResolveReference normalizes a reference and gives it an explicit map. If a
+// code format reference has no map, the selected value must be a string. The
+// text field of the kind then maps to "$".
+func ResolveReference(
+	bundle SourceBundle,
+	id syncdomain.ResourceID,
+	reference syncdomain.Reference,
+) (syncdomain.Reference, error) {
+	reference, err := NormalizeReference(id, reference)
+	if err != nil || len(reference.Map) != 0 {
+		return reference, err
+	}
+	root, err := Parse(bundle, reference.Format)
+	if err != nil {
+		return syncdomain.Reference{}, annotateProblem(err, id, bundle.Primary.Path)
+	}
+	selected, err := root.Resolve(reference.Select)
+	if err != nil {
+		return syncdomain.Reference{}, annotateProblem(
+			fmt.Errorf("select %q: %w", reference.Select, err), id, bundle.Primary.Path,
+		)
+	}
+	field := textField(id.Kind)
+	if _, ok := selected.Value.(string); !ok {
+		return syncdomain.Reference{}, annotateProblem(invalidReference(
+			id,
+			"map is required because the selected value is not a string",
+			fmt.Sprintf("Pass --map, for example --map %s=<path>.", field)+fieldsOf(selected),
+		), id, bundle.Primary.Path)
+	}
+	reference.Map = map[string]string{string(field): "$"}
+	return NormalizeReference(id, reference)
+}
+
+// textField is the field that a selected string fills for a kind.
+func textField(kind syncdomain.Kind) syncdomain.Field {
+	switch kind {
+	case syncdomain.KindTool:
+		return syncdomain.FieldDescription
+	case syncdomain.KindSkill:
+		return syncdomain.FieldMarkdown
+	default:
+		return syncdomain.FieldPrompt
+	}
+}
+
+// fieldsOf names the fields of a selected value that a map can use. The id
+// field names the selection, so it is not in the list.
+func fieldsOf(node *Node) string {
+	var names []string
+	for _, key := range slices.Sorted(maps.Keys(node.Fields)) {
+		if key == "id" {
+			continue
+		}
+		if !isBareKey(key) {
+			key = fmt.Sprintf("[%q]", key)
+		}
+		names = append(names, key)
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return " Fields of the selected value: " + strings.Join(names, ", ") + "."
 }
 
 func invalidReference(id syncdomain.ResourceID, message, suggestion string) error {

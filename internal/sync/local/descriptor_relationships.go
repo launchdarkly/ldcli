@@ -195,7 +195,7 @@ func (store Store) prepareDescriptorRelationshipReplacement(
 	if err != nil {
 		return stagedFile{}, false, err
 	}
-	mappingChanged, err := descriptorMappingChanged(replacement, current)
+	mappingChanged, err := store.descriptorMappingChanged(replacement, current)
 	if err != nil {
 		return stagedFile{}, false, err
 	}

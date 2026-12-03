@@ -80,6 +80,9 @@ func Prepare(options Options) (Prepared, error) {
 	if err != nil {
 		return Prepared{}, err
 	}
+	// The descriptor records the map that the compile resolved, so that a
+	// later sync does not infer it again.
+	reference = definition.Reference()
 	content, err := synclocal.RenderDescriptor(options.ID, reference)
 	if err != nil {
 		return Prepared{}, err

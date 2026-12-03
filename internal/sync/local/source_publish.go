@@ -160,7 +160,7 @@ func (store Store) checkDescriptorMapping(replacement SourceReplacement) (staged
 	if err != nil {
 		return stagedFile{}, syncdomain.WrapProblem(changed, err)
 	}
-	mappingChanged, err := descriptorMappingChanged(replacement, current)
+	mappingChanged, err := store.descriptorMappingChanged(replacement, current)
 	if err != nil {
 		return stagedFile{}, err
 	}
@@ -174,12 +174,23 @@ func (store Store) checkDescriptorMapping(replacement SourceReplacement) (staged
 
 // descriptorMappingChanged reports whether a descriptor read from disk names
 // another file, format, selection, or map than the reviewed reference.
-func descriptorMappingChanged(replacement SourceReplacement, current Reference) (bool, error) {
+func (store Store) descriptorMappingChanged(replacement SourceReplacement, current Reference) (bool, error) {
 	// A reviewed reference can carry the defaults of its format implicitly,
 	// and the descriptor on disk always reads back normalized.
 	reviewed, err := syncadapter.NormalizeReference(replacement.ID, replacement.Reference)
 	if err != nil {
 		return false, err
+	}
+	if len(current.Map) == 0 {
+		// A descriptor of a code format can leave out the map. The review
+		// resolved it from the source, so the check resolves it the same way.
+		bundle, err := ReadSourceBundle(store.repositoryRoot, current)
+		if err != nil {
+			return false, err
+		}
+		if current, err = syncadapter.ResolveReference(bundle, replacement.ID, current); err != nil {
+			return false, err
+		}
 	}
 	reviewedDigest, err := syncdomain.ReferenceDigest(reviewed)
 	if err != nil {
@@ -318,7 +329,13 @@ func (store Store) verifyOtherBindings(
 		if !touches {
 			continue
 		}
-		previous, err := syncadapter.ParseSource(bundle, binding.id, binding.reference)
+		// A descriptor without a map gets its map from the source before the
+		// edits, as a compile of it does.
+		reference, err := syncadapter.ResolveReference(bundle, binding.id, binding.reference)
+		if err != nil {
+			continue
+		}
+		previous, err := syncadapter.ParseSource(bundle, binding.id, reference)
 		if err != nil {
 			continue
 		}
@@ -326,7 +343,7 @@ func (store Store) verifyOtherBindings(
 		if err != nil {
 			return sharedSourceProblem(binding, shared)
 		}
-		next, err := syncadapter.ParseSource(bundle, binding.id, binding.reference)
+		next, err := syncadapter.ParseSource(bundle, binding.id, reference)
 		if err != nil || !sameProjection(binding.id, previous, next) {
 			return sharedSourceProblem(binding, shared)
 		}

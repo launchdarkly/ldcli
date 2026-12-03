@@ -85,7 +85,11 @@ func newLinkCmd(client resources.Client, kind syncdomain.Kind) *cobra.Command {
 	addTargetFlags(cmd, help)
 	cmd.Flags().String(fileFlag, "", "Repository source file")
 	cmd.Flags().String(selectFlag, "", "Source value to select, for example 'agents[id=\"support\"]'")
-	cmd.Flags().StringArray(mapFlag, nil, "Mapped field in field=path form. Repeat for more fields.")
+	cmd.Flags().StringArray(
+		mapFlag, nil,
+		"Mapped field in field=path form. Repeat for more fields. "+
+			"If a Python, TypeScript, or JavaScript select picks a string, the map is optional.",
+	)
 	cmd.Flags().Bool(upsertFlag, false, fmt.Sprintf("Create the %s in LaunchDarkly when it does not exist", noun))
 	if kind == syncdomain.KindVariation {
 		cmd.Flags().String(modelConfigKeyFlag, "", "Model config of a variation that --upsert creates. The create uses its latest version.")

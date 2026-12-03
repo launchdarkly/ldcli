@@ -2154,6 +2154,57 @@ support = Agent(instructions="Server instructions after link.")
 `, string(actual))
 }
 
+// A link of a string constant needs no map. The descriptor records the map
+// that the link resolved, and a descriptor without a map syncs the same way.
+func TestSourceLinkOfAStringConstantNeedsNoMap(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "eval.py"), []byte(`BASE_PROMPT = "Local instructions."
+`), 0o644))
+	server := variation("Server instructions.")
+	api := &directAPI{
+		variation: &server,
+		directions: map[string]syncdomain.SyncDirection{
+			"variation:support/default": syncdomain.SyncDirectionCodeCanonical,
+		}, patterns: map[string]string{"variation:support/default": "support/default"},
+	}
+	id := syncdomain.VariationID("production", "support", "default")
+
+	_, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "eval.py", Select: `constants[id="BASE_PROMPT"]`,
+		},
+		Yes: true,
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "Local instructions.", api.variation.Instructions)
+	descriptor := filepath.Join(root, ".launchdarkly", "production", "configs", "support", "default.ref.yaml")
+	content, err := os.ReadFile(descriptor)
+	require.NoError(t, err)
+	assert.Contains(t, string(content), "map:\n  prompt: $\n")
+
+	require.NoError(t, os.WriteFile(descriptor, []byte(`formatVersion: 1
+file: eval.py
+format: python
+select: 'constants[id="BASE_PROMPT"]'
+`), 0o644))
+	api.directions["variation:support/default"] = syncdomain.SyncDirectionServerCanonical
+	api.variation.Instructions = "Server instructions after link."
+	output, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SyncAction{Filter: syncdomain.Filter{
+			Project: "production", ConfigKey: "support", Keys: []string{"default"},
+		}},
+		Yes: true,
+	})
+	require.NoError(t, err)
+	assert.Contains(t, output, `"action": "update_local"`)
+	actual, err := os.ReadFile(filepath.Join(root, "eval.py"))
+	require.NoError(t, err)
+	assert.Equal(t, "BASE_PROMPT = \"Server instructions after link.\"\n", string(actual))
+}
+
 // A link with --upsert creates the config and the variation that
 // LaunchDarkly does not have, in one run, from the source alone. The config
 // takes the mode that the source implies and the name of its key.
