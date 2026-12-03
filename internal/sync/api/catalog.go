@@ -165,7 +165,9 @@ func (client Client) ModelConfigVersions(projectKey, modelConfigKey string) ([]M
 			return nil, err
 		}
 		versions = append(versions, page.Items...)
-		if len(page.Items) == 0 || len(versions) >= page.TotalCount {
+		// A short page is the last one, also when the response has no
+		// totalCount. A count, when there is one, can end the read sooner.
+		if len(page.Items) < modelConfigVersionsPageLimit || (page.TotalCount > 0 && len(versions) >= page.TotalCount) {
 			return versions, nil
 		}
 	}
