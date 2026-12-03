@@ -1909,8 +1909,23 @@ func TestPromptAddsVariationsNamedByTargetFlags(t *testing.T) {
 	assertManifestFingerprint(t, root, variation("Remote"))
 }
 
-// Sync flags come only from the command line. A user's environment must not
-// apply, filter, or resolve a sync.
+// The project is the one target flag with a default: the project
+// configuration, which LD_PROJECT or ldcli config --set project gives, as
+// the other ldcli commands use it.
+func TestPromptTakesTheProjectFromTheConfiguration(t *testing.T) {
+	root := initRepository(t)
+	api := &directAPI{variation: pointer(variation("Remote"))}
+	t.Setenv("LD_PROJECT", "production")
+
+	stdout, _, err := runPrompt(t, root, api, "add", "--config-key", "support", "--key", "default", "--no-input")
+
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "Bootstrapped 1 variation file")
+	assertManifestFingerprint(t, root, variation("Remote"))
+}
+
+// The other sync flags come only from the command line. A user's environment
+// must not apply, filter, or resolve a sync.
 func TestPromptIgnoresSyncFlagsFromTheEnvironment(t *testing.T) {
 	root := initRepository(t)
 	writeVariation(t, root, variation("Local"), true)
@@ -1918,7 +1933,6 @@ func TestPromptIgnoresSyncFlagsFromTheEnvironment(t *testing.T) {
 	api := &directAPI{variation: pointer(variation("Baseline"))}
 	t.Setenv("LD_YES", "true")
 	t.Setenv("LD_CONFLICT", "bogus")
-	t.Setenv("LD_PROJECT", "demo")
 	t.Setenv("LD_KEY", "default")
 	t.Setenv("LD_NO_INPUT", "true")
 
