@@ -81,6 +81,28 @@ func TestSearchModelLoadsTheFirstPageInsideTheProgram(t *testing.T) {
 	assert.NotContains(t, model.View(), "Loading tools…")
 }
 
+// Escape cancels a load, so a slow or failing request does not trap the user.
+func TestSearchModelEscapeCancelsTheFirstLoad(t *testing.T) {
+	model := newSearchModel(SearchOptions[string]{
+		SelectTitle: "Choose a tool",
+		ItemName:    "tools",
+		Fetch: func(string, int, int) ([]string, int, error) {
+			return []string{"search"}, 1, nil
+		},
+		Choice: func(value string) Choice[string] {
+			return Choice[string]{Title: value, Value: value}
+		},
+	}, 25)
+	require.NotNil(t, model.Init())
+	assert.Contains(t, model.View(), "esc cancel")
+
+	_, command := model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	require.NotNil(t, command, "the program quits")
+	assert.True(t, model.canceled)
+	assert.False(t, model.selected)
+}
+
 // loadedSearchModel returns a model whose first page has arrived.
 func loadedSearchModel[T any](options SearchOptions[T], items []T, totalCount, pageSize int) *searchModel[T] {
 	model := newSearchModel(options, pageSize)

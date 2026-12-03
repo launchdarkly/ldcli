@@ -174,7 +174,9 @@ func (model *searchModel[T]) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		model.input.Width = max(1, min(message.Width-4, 76))
 	case tea.KeyMsg:
 		if model.loading {
-			if message.String() == "ctrl+c" {
+			// A slow or failing request must not trap the user, so escape
+			// cancels a load as it cancels the list.
+			if message.String() == "ctrl+c" || message.String() == "esc" {
 				model.canceled = true
 				return model, tea.Quit
 			}
@@ -205,7 +207,8 @@ func (model *searchModel[T]) View() string {
 		if model.first {
 			status = "Loading " + model.options.ItemName + "…"
 		}
-		return model.list.Styles.Title.Render(model.options.SelectTitle) + "\n\n" + status + "\n"
+		return model.list.Styles.Title.Render(model.options.SelectTitle) + "\n\n" + status + "\n\n" +
+			lipgloss.NewStyle().Faint(true).Render("esc cancel") + "\n"
 	}
 	if model.searching {
 		return model.list.Styles.Title.Render(model.options.SearchTitle) + "\n\n" +
