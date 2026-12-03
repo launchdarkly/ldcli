@@ -39,11 +39,14 @@ func inferFormat(id syncdomain.ResourceID, file string) (string, error) {
 		format = "agent-skill"
 	}
 	if _, err := lookup(format); err != nil {
+		suggestion := fmt.Sprintf("Use a file with one of these extensions: %s.", strings.Join(inferredExtensions(), ", "))
+		if id.Kind == syncdomain.KindSkill {
+			suggestion += " A skill can also use a SKILL.md file."
+		}
 		return "", syncdomain.NewProblem(
 			syncdomain.ErrorUnsupportedFormat,
 			fmt.Sprintf("cannot tell the format of %q from its extension", file),
-			fmt.Sprintf("Use a file with one of these extensions: %s. A skill can also use a SKILL.md file.",
-				strings.Join(inferredExtensions(), ", ")),
+			suggestion,
 		).WithResource(id)
 	}
 	return format, nil

@@ -97,7 +97,7 @@ func TestCLILinkRefusesAnUnknownExtensionWithoutFormat(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `cannot tell the format of "prompt.txt" from its extension`)
 	assert.Contains(t, err.Error(), "Use a file with one of these extensions: "+
-		".cjs, .cts, .js, .json, .jsx, .markdown, .md, .mjs, .mts, .py, .toml, .ts, .tsx, .yaml, .yml. "+
-		"A skill can also use a SKILL.md file.")
+		".cjs, .cts, .js, .json, .jsx, .markdown, .md, .mjs, .mts, .py, .toml, .ts, .tsx, .yaml, .yml.")
+	assert.NotContains(t, err.Error(), "SKILL.md", "only a skill can use a SKILL.md file")
 	assert.NoFileExists(t, filepath.Join(root, ".launchdarkly", "production", "configs", "support", "default.ref.yaml"))
 }
