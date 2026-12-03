@@ -244,12 +244,17 @@ func (api *directAPI) MakeRequest(
 		return json.Marshal(api.modelConfigs)
 	}
 	if method == "GET" && strings.Contains(path, "/model-configs/") {
+		// LaunchDarkly refuses a key with a space, such as a model name
+		// copied from the UI, with a 400 and not a 404.
+		if strings.Contains(path, " ") || strings.Contains(path, "%20") {
+			return nil, fmt.Errorf(`{"code":"invalid_request","message":"Invalid key","statusCode":400}`)
+		}
 		for _, modelConfig := range api.modelConfigs {
 			if strings.HasSuffix(path, "/"+modelConfig.Key) {
 				return json.Marshal(modelConfig)
 			}
 		}
-		return nil, fmt.Errorf("model config not found")
+		return nil, fmt.Errorf(`{"code":"not_found","message":"model config not found","statusCode":404}`)
 	}
 	if method == http.MethodPost && strings.HasSuffix(path, "/ai-configs") {
 		var request struct {
@@ -2264,6 +2269,61 @@ func TestLinkUpsertCreatesTheVariationWithAModelConfig(t *testing.T) {
 	assert.Equal(t, "gpt-5", api.variation.ModelConfigKey)
 	assert.Equal(t, 3, api.variation.ModelConfigVersion)
 	assert.Equal(t, "Local instructions.", api.variation.Instructions)
+}
+
+// A model name in --model-config-key is a common mistake. The problem says
+// that the flag takes a key, and it names the keys for that model.
+func TestLinkUpsertWithAModelNameNamesTheModelConfigKeys(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "prompt.md"), []byte("Local instructions.\n"), 0o644))
+	api := &directAPI{modelConfigs: []syncapi.ModelConfig{
+		{Key: "OpenAI.gpt-5.4", ID: "gpt-5.4", Name: "GPT-5.4", Version: 1},
+		{Key: "Anthropic.claude-haiku-4-5", ID: "claude-haiku-4-5", Name: "Claude Haiku 4.5", Version: 1},
+		{Key: "Bedrock.openai.gpt-5.4", ID: "openai.gpt-5.4", Name: "GPT-5.4 on Bedrock", Version: 1},
+	}}
+	id := syncdomain.VariationID("production", "support", "default")
+
+	_, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "prompt.md", Upsert: true, ModelConfigKey: "gpt-5.4",
+		},
+		Yes: true,
+	})
+
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok, "error: %v", err)
+	assert.Equal(t, syncdomain.ErrorModelConfigNotFound, problem.Code)
+	assert.Equal(t, `model config "gpt-5.4" was not found in project "production"`, problem.Message)
+	assert.Equal(t, "--model-config-key takes a model config key, not a model name. "+
+		`Keys for "gpt-5.4": OpenAI.gpt-5.4, Bedrock.openai.gpt-5.4. `+
+		"To list all model keys on a project, run ldcli agent-control list-model-configs --project production.", problem.Suggestion)
+	assert.Nil(t, api.variation, "the link creates nothing")
+}
+
+// A model name from the UI, such as "Claude Haiku 4.5", has spaces.
+// LaunchDarkly refuses it with a 400, and the problem still names the key.
+func TestLinkUpsertWithAModelNameWithSpacesNamesTheModelConfigKey(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "prompt.md"), []byte("Local instructions.\n"), 0o644))
+	api := &directAPI{modelConfigs: []syncapi.ModelConfig{
+		{Key: "Anthropic.claude-haiku-4-5", ID: "claude-haiku-4-5", Name: "Claude Haiku 4.5", Version: 1},
+	}}
+	id := syncdomain.VariationID("production", "support", "default")
+
+	_, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "prompt.md", Upsert: true, ModelConfigKey: "Claude Haiku 4.5",
+		},
+		Yes: true,
+	})
+
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok, "error: %v", err)
+	assert.Equal(t, syncdomain.ErrorModelConfigNotFound, problem.Code)
+	assert.Contains(t, problem.Suggestion, `Keys for "Claude Haiku 4.5": Anthropic.claude-haiku-4-5.`)
+	assert.Nil(t, api.variation, "the link creates nothing")
 }
 
 // --mode decides the mode of a config that --upsert creates. A text prompt

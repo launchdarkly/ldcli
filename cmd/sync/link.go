@@ -28,7 +28,7 @@ var linkExamples = map[syncdomain.Kind]string{
     --select 'agents[id="support"]' \
     --map prompt=instructions \
     --project production --config-key support --key default \
-    --upsert --model-config-key gpt-5 \
+    --upsert --model-config-key OpenAI.gpt-5 \
     --yes --no-input
 
   # Link one Python string constant to a prompt variation

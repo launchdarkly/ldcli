@@ -3,6 +3,7 @@ package create
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/charmbracelet/huh"
 
@@ -79,9 +80,60 @@ func FindModelConfig(catalog Catalog, projectKey, key string) (syncapi.ModelConf
 	}
 	index := slices.IndexFunc(modelConfigs, func(candidate syncapi.ModelConfig) bool { return candidate.Key == key })
 	if index < 0 {
-		return syncapi.ModelConfig{}, fmt.Errorf("model config %q was not found", key)
+		return syncapi.ModelConfig{}, ModelConfigNotFound(projectKey, key, modelConfigs)
 	}
 	return modelConfigs[index], nil
+}
+
+// ModelConfigNotFound returns the problem of a model config key that a
+// project does not have. Users often give a model name instead of a key, so
+// the problem names the keys of the model configs for that model. If no model
+// config matches, it names the keys that contain the value. It always ends
+// with the command that lists all model keys on a project.
+func ModelConfigNotFound(projectKey, key string, modelConfigs []syncapi.ModelConfig) *syncdomain.Problem {
+	lower := strings.ToLower(key)
+	var exact, partial []string
+	seen := map[string]bool{}
+	for _, modelConfig := range modelConfigs {
+		if seen[modelConfig.Key] {
+			continue
+		}
+		seen[modelConfig.Key] = true
+		switch {
+		case strings.EqualFold(modelConfig.ID, key) || strings.EqualFold(modelConfig.Name, key) ||
+			strings.HasSuffix(strings.ToLower(modelConfig.Key), "."+lower):
+			exact = append(exact, modelConfig.Key)
+		case strings.Contains(strings.ToLower(modelConfig.Key), lower) ||
+			strings.Contains(strings.ToLower(modelConfig.ID), lower) ||
+			strings.Contains(strings.ToLower(modelConfig.Name), lower):
+			partial = append(partial, modelConfig.Key)
+		}
+	}
+	suggestion := "--model-config-key takes a model config key, not a model name. "
+	switch {
+	case len(exact) != 0:
+		suggestion += fmt.Sprintf("Keys for %q: %s. ", key, strings.Join(exact, ", "))
+	case len(partial) != 0:
+		suggestion += fmt.Sprintf("Keys that contain %q: %s. ", key, keyList(partial))
+	}
+	suggestion += "To list all model keys on a project, run ldcli agent-control list-model-configs --project " + projectKey + "."
+	return syncdomain.NewProblem(
+		syncdomain.ErrorModelConfigNotFound,
+		fmt.Sprintf("model config %q was not found in project %q", key, projectKey),
+		suggestion,
+	)
+}
+
+// maxPartialKeys is the number of keys that contain a value that a problem
+// names.
+const maxPartialKeys = 5
+
+// keyList joins at most maxPartialKeys keys and counts the others.
+func keyList(keys []string) string {
+	if len(keys) <= maxPartialKeys {
+		return strings.Join(keys, ", ")
+	}
+	return fmt.Sprintf("%s, and %d more", strings.Join(keys[:maxPartialKeys], ", "), len(keys)-maxPartialKeys)
 }
 
 // VariationTarget returns the identity of a new variation. The filter gives
