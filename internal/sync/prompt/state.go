@@ -559,7 +559,7 @@ func planVariationRows(
 		}
 		server[id] = resource
 	}
-	local, err := canonicalizeLocalVariationModels(localFiles, client.ModelConfig, client.ModelConfigVersions, server)
+	local, err := canonicalizeLocalVariationModels(localFiles, client.ModelConfig, client.ModelConfigVersions, client.ModelConfigs, server)
 	if err != nil {
 		return Plan{}, nil, err
 	}

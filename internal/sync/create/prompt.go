@@ -91,6 +91,12 @@ func FindModelConfig(catalog Catalog, projectKey, key string) (syncapi.ModelConf
 // config matches, it names the keys that contain the value. It always ends
 // with the command that lists all model keys on a project.
 func ModelConfigNotFound(projectKey, key string, modelConfigs []syncapi.ModelConfig) *syncdomain.Problem {
+	return ModelConfigKeyNotFound(projectKey, key, "--model-config-key", modelConfigs)
+}
+
+// ModelConfigKeyNotFound is ModelConfigNotFound for a key that field gives,
+// such as the modelConfigKey of a prompt file.
+func ModelConfigKeyNotFound(projectKey, key, field string, modelConfigs []syncapi.ModelConfig) *syncdomain.Problem {
 	lower := strings.ToLower(key)
 	var exact, partial []string
 	seen := map[string]bool{}
@@ -109,7 +115,7 @@ func ModelConfigNotFound(projectKey, key string, modelConfigs []syncapi.ModelCon
 			partial = append(partial, modelConfig.Key)
 		}
 	}
-	suggestion := "--model-config-key takes a model config key, not a model name. "
+	suggestion := field + " takes a model config key, not a model name. "
 	switch {
 	case len(exact) != 0:
 		suggestion += fmt.Sprintf("Keys for %q: %s. ", key, strings.Join(exact, ", "))

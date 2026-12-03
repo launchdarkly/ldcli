@@ -121,9 +121,9 @@ func (runner Runner) runSourceLink(options Options, workspace syncWorkspace, act
 		// the UI, with invalid_request. Treat it as a key that is not found.
 		if syncapi.IsNotFound(err) || syncapi.ResponseCode(err) == "invalid_request" {
 			// The list names the keys for a model name, which users often give.
-			if modelConfigs, listErr := client.ModelConfigs(action.ID.ProjectKey); listErr == nil {
-				return synccreate.ModelConfigNotFound(action.ID.ProjectKey, action.ModelConfigKey, modelConfigs)
-			}
+			// A failed list leaves the keys out, but the problem still shows.
+			modelConfigs, _ := client.ModelConfigs(action.ID.ProjectKey)
+			return synccreate.ModelConfigNotFound(action.ID.ProjectKey, action.ModelConfigKey, modelConfigs)
 		}
 		if err != nil {
 			return err

@@ -40,6 +40,8 @@ type directAPI struct {
 	// create of the config, as a project without the config does.
 	configMissing bool
 	modelConfigs  []syncapi.ModelConfig
+	// modelConfigsErr fails the list of model configs.
+	modelConfigsErr error
 	// modelConfigVersions holds every version of a model config by key,
 	// newest first, as LaunchDarkly lists them.
 	modelConfigVersions map[string][]syncapi.ModelConfig
@@ -245,6 +247,9 @@ func (api *directAPI) MakeRequest(
 		return json.Marshal(skill)
 	}
 	if method == "GET" && strings.HasSuffix(path, "/model-configs") {
+		if api.modelConfigsErr != nil {
+			return nil, api.modelConfigsErr
+		}
 		return json.Marshal(api.modelConfigs)
 	}
 	if method == "GET" && strings.Contains(path, "/model-configs/") && strings.HasSuffix(path, "/versions") {
@@ -703,8 +708,9 @@ func TestPromptRejectsMissingModelConfigWithAPinnedVersion(t *testing.T) {
 		require.Error(t, err, "the plan is not clean")
 		message := stdout + err.Error()
 		assert.Contains(t, message, `model config "Anthropic.no-such-model" was not found in project "production"`)
-		assert.Contains(t, message, "Fix modelConfigKey, or create the model config in LaunchDarkly.")
-		assert.Contains(t, message, "invalid_reference")
+		assert.Contains(t, message, "modelConfigKey in the prompt file takes a model config key, not a model name.")
+		assert.Contains(t, message, "To list all model keys on a project, run ldcli agent-control list-model-configs --project production.")
+		assert.Contains(t, message, "model_config_not_found")
 		assert.Contains(t, message, "production/support/default", "the message names the variation")
 	})
 
@@ -2704,6 +2710,29 @@ func TestLinkUpsertWithAModelNameWithSpacesNamesTheModelConfigKey(t *testing.T) 
 	require.True(t, ok, "error: %v", err)
 	assert.Equal(t, syncdomain.ErrorModelConfigNotFound, problem.Code)
 	assert.Contains(t, problem.Suggestion, `Keys for "Claude Haiku 4.5": Anthropic.claude-haiku-4-5.`)
+	assert.Nil(t, api.variation, "the link creates nothing")
+}
+
+// If the list of model configs fails too, link still names the problem and
+// the command that lists the keys. The user never sees the raw API error.
+func TestLinkUpsertWithAMissingModelConfigWhenTheListFails(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "prompt.md"), []byte("Local instructions.\n"), 0o644))
+	api := &directAPI{modelConfigsErr: fmt.Errorf(`{"code":"internal","message":"unavailable","statusCode":503}`)}
+	id := syncdomain.VariationID("production", "support", "default")
+
+	_, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope:  syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{ID: id, File: "prompt.md", Upsert: true, ModelConfigKey: "gpt-5.4"},
+		Yes:    true,
+	})
+
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok, "error: %v", err)
+	assert.Equal(t, syncdomain.ErrorModelConfigNotFound, problem.Code)
+	assert.Equal(t, "--model-config-key takes a model config key, not a model name. "+
+		"To list all model keys on a project, run ldcli agent-control list-model-configs --project production.", problem.Suggestion)
+	assert.NotContains(t, err.Error(), "statusCode", "the raw API error is not shown")
 	assert.Nil(t, api.variation, "the link creates nothing")
 }
 

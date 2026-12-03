@@ -8,12 +8,16 @@ import (
 
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 	syncapi "github.com/launchdarkly/ldcli/internal/sync/api"
+	synccreate "github.com/launchdarkly/ldcli/internal/sync/create"
 )
 
 type modelConfigGetter func(projectKey, modelConfigKey string) (syncapi.ModelConfig, error)
 
 // modelConfigVersionsGetter returns every version of one model config.
 type modelConfigVersionsGetter func(projectKey, modelConfigKey string) ([]syncapi.ModelConfig, error)
+
+// modelConfigsLister returns the model configs of a project.
+type modelConfigsLister func(projectKey string) ([]syncapi.ModelConfig, error)
 
 // canonicalizeLocalVariationModels returns a copy of the local variations in
 // the form that LaunchDarkly stores. A variation that names a model config
@@ -29,6 +33,7 @@ func canonicalizeLocalVariationModels(
 	localFiles []syncdomain.SyncedResource,
 	getModelConfig modelConfigGetter,
 	getModelConfigVersions modelConfigVersionsGetter,
+	listModelConfigs modelConfigsLister,
 	server map[ResourceID]ServerResource,
 ) ([]syncdomain.SyncedResource, error) {
 	type modelConfigID struct{ projectKey, key string }
@@ -61,7 +66,7 @@ func canonicalizeLocalVariationModels(
 		if !ok {
 			var err error
 			if modelConfig, err = getModelConfig(id.projectKey, id.key); err != nil {
-				return nil, modelConfigLookupError(id.projectKey, id.key, resourceID, err)
+				return nil, modelConfigLookupError(id.projectKey, id.key, resourceID, err, listModelConfigs)
 			}
 			modelConfigs[id] = modelConfig
 		}
@@ -113,16 +118,24 @@ func canonicalizeLocalVariationModels(
 }
 
 // modelConfigLookupError refuses a variation whose model config LaunchDarkly
-// does not have. It returns any other error unchanged.
-func modelConfigLookupError(projectKey, modelConfigKey string, resource ResourceID, err error) error {
-	if !syncapi.IsNotFound(err) {
+// does not have, with the problem that link and add give: the keys for the
+// value, then the command that lists them. LaunchDarkly refuses a key with a
+// space, such as a model name from the UI, with invalid_request and not a 404.
+// It returns any other error unchanged.
+func modelConfigLookupError(
+	projectKey, modelConfigKey string, resource ResourceID, err error, listModelConfigs modelConfigsLister,
+) error {
+	if !syncapi.IsNotFound(err) && syncapi.ResponseCode(err) != "invalid_request" {
 		return err
 	}
-	return syncdomain.WrapProblem(syncdomain.NewProblem(
-		syncdomain.ErrorInvalidReference,
-		fmt.Sprintf("model config %q was not found in project %q", modelConfigKey, projectKey),
-		"Fix modelConfigKey, or create the model config in LaunchDarkly.",
-	), err).WithResource(resource)
+	// A failed list leaves the keys out, but the problem still shows.
+	var modelConfigs []syncapi.ModelConfig
+	if listModelConfigs != nil {
+		modelConfigs, _ = listModelConfigs(projectKey)
+	}
+	return synccreate.ModelConfigKeyNotFound(
+		projectKey, modelConfigKey, "modelConfigKey in the prompt file", modelConfigs,
+	).WithResource(resource)
 }
 
 // modelConfigVersionsLookupError refuses a variation if LaunchDarkly finds its
