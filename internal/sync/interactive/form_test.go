@@ -2,6 +2,7 @@ package interactive
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -292,16 +293,86 @@ func TestMultiSelectSubmitWithNothingCheckedStaysOpen(t *testing.T) {
 	assert.NotContains(t, model.View(), "select at least one resource")
 }
 
-func TestMultiSelectSpaceAndXAlsoCheckRows(t *testing.T) {
+func TestMultiSelectXAlsoChecksRows(t *testing.T) {
 	model := newMultiSelectModel("Select", "", variationChoices())
 
-	press(model,
-		tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}},
-		downKey,
-		tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}},
-	)
+	press(model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}}, downKey, enterKey)
 
 	assert.Equal(t, []string{"support-agent", "billing-agent"}, model.values())
+}
+
+var spaceKey = tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}}
+
+// Space submits the checked rows from any row.
+func TestMultiSelectSpaceSubmits(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	command := press(model, downKey, enterKey, upKey, spaceKey)
+
+	require.NotNil(t, command, "the program quits")
+	assert.True(t, model.submitted)
+	assert.Equal(t, []string{"billing-agent"}, model.values())
+}
+
+func TestMultiSelectSpaceWithNothingCheckedStaysOpen(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	command := press(model, spaceKey)
+
+	assert.Nil(t, command, "the picker stays open")
+	assert.False(t, model.submitted)
+	assert.Contains(t, model.View(), "select at least one resource")
+}
+
+// While the user types a filter, space is part of the filter.
+func TestMultiSelectSpaceTypesIntoTheFilter(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	press(model, downKey, enterKey, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}}, spaceKey)
+
+	assert.False(t, model.submitted)
+	assert.Equal(t, " ", model.list.FilterValue())
+}
+
+func manyChoices(count int) []Choice[string] {
+	choices := make([]Choice[string], 0, count)
+	for index := range count {
+		key := fmt.Sprintf("variation-%02d", index)
+		choices = append(choices, Choice[string]{Title: key, Description: key, Value: key})
+	}
+	return choices
+}
+
+// If rows do not fit, an arrow below the rows counts the variations below.
+func TestMultiSelectShowsHowManyVariationsAreBelow(t *testing.T) {
+	model := newMultiSelectModel("Select", "", manyChoices(12))
+	perPage := model.list.Paginator.PerPage
+	require.Less(t, perPage, 12)
+
+	view := model.View()
+	assert.Contains(t, view, fmt.Sprintf("↓ %d more", 12-perPage))
+	assert.NotContains(t, view, "•••", "the arrow replaces the page dots")
+
+	for range 13 {
+		press(model, downKey)
+	}
+	assert.NotContains(t, model.View(), "↓ ")
+	assert.Contains(t, model.View(), "> Submit")
+}
+
+// If only the Submit row is below, the arrow names it.
+func TestMultiSelectArrowNamesAHiddenSubmitRow(t *testing.T) {
+	model := newMultiSelectModel("Select", "", manyChoices(12))
+	perPage := model.list.Paginator.PerPage
+	model = newMultiSelectModel("Select", "", manyChoices(perPage))
+
+	assert.Contains(t, model.View(), "↓ Submit")
+}
+
+func TestMultiSelectFitsWithoutAnArrow(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	assert.NotContains(t, model.View(), "↓ ")
 }
 
 func TestMultiSelectTabDoesNotSubmit(t *testing.T) {
@@ -358,6 +429,7 @@ func TestMultiSelectHelpLineNamesTheKeys(t *testing.T) {
 
 	view := model.View()
 	assert.Contains(t, view, "enter select")
+	assert.Contains(t, view, "space submit")
 	assert.Contains(t, view, "/ filter")
 	assert.Contains(t, view, "esc cancel")
 }

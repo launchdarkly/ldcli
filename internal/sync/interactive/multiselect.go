@@ -17,7 +17,8 @@ const noSelectionMessage = "select at least one resource"
 
 var (
 	errorColor     = lipgloss.AdaptiveColor{Light: "1", Dark: "9"}
-	toggleKey      = key.NewBinding(key.WithKeys("enter", " ", "x"), key.WithHelp("enter", "select"))
+	toggleKey      = key.NewBinding(key.WithKeys("enter", "x"), key.WithHelp("enter", "select"))
+	submitKey      = key.NewBinding(key.WithKeys(" "), key.WithHelp("space", "submit"))
 	selectAllKey   = key.NewBinding(key.WithKeys("ctrl+a"), key.WithHelp("ctrl+a", "select all"))
 	cancelKey      = key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "cancel"))
 	forceCancelKey = key.NewBinding(key.WithKeys("ctrl+c"))
@@ -33,7 +34,7 @@ type multiSelectItem struct {
 func (item multiSelectItem) FilterValue() string { return item.filter }
 
 // multiSelectModel is a checklist. Enter checks or unchecks the highlighted
-// row. The last row submits the checked rows.
+// row. Space, or Enter on the last row, submits the checked rows.
 type multiSelectModel[T any] struct {
 	title       string
 	description string
@@ -86,18 +87,21 @@ func newMultiSelectModel[T any](title, description string, choices []Choice[T]) 
 	}
 	items = append(items, multiSelectItem{submit: true})
 
-	selector := list.New(items, multiSelectDelegate[T]{model: model}, 80, selectionHeight+2)
+	selector := list.New(items, multiSelectDelegate[T]{model: model}, 80, selectionHeight)
 	selector.SetShowTitle(false)
 	selector.SetShowStatusBar(false)
+	// The footer shows the help and an arrow instead of the page dots.
+	selector.SetShowPagination(false)
+	selector.SetShowHelp(false)
 	selector.DisableQuitKeybindings()
 	selector.Filter = keepSubmitRow(len(items) - 1)
 	selector.FilterInput.PromptStyle = lipgloss.NewStyle().Foreground(formAccent)
 	selector.FilterInput.Cursor.Style = lipgloss.NewStyle().Foreground(formAccent)
 	selector.AdditionalShortHelpKeys = func() []key.Binding {
 		if model.list.FilterState() != list.Unfiltered {
-			return []key.Binding{toggleKey, selectAllKey}
+			return []key.Binding{toggleKey, submitKey, selectAllKey}
 		}
-		return []key.Binding{toggleKey, selectAllKey, cancelKey}
+		return []key.Binding{toggleKey, submitKey, selectAllKey, cancelKey}
 	}
 	model.list = selector
 	return model
@@ -120,7 +124,7 @@ func (model *multiSelectModel[T]) Init() tea.Cmd {
 func (model *multiSelectModel[T]) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	switch message := message.(type) {
 	case tea.WindowSizeMsg:
-		model.list.SetSize(message.Width, min(message.Height-model.headerHeight(), selectionHeight+2))
+		model.list.SetSize(message.Width, min(message.Height-model.headerHeight()-footerHeight, selectionHeight))
 		return model, nil
 	case tea.KeyMsg:
 		if key.Matches(message, forceCancelKey) {
@@ -136,7 +140,9 @@ func (model *multiSelectModel[T]) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			model.canceled = true
 			return model, tea.Quit
 		case key.Matches(message, toggleKey):
-			return model.choose(message.String() == "enter")
+			return model.choose()
+		case key.Matches(message, submitKey):
+			return model.submit()
 		case key.Matches(message, selectAllKey):
 			model.toggleAll()
 			return model, nil
@@ -148,21 +154,24 @@ func (model *multiSelectModel[T]) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	return model, command
 }
 
-// choose checks or unchecks the highlighted row. Enter on the Submit row
+// choose checks or unchecks the highlighted row. On the Submit row, it
 // submits.
-func (model *multiSelectModel[T]) choose(enter bool) (tea.Model, tea.Cmd) {
+func (model *multiSelectModel[T]) choose() (tea.Model, tea.Cmd) {
 	item, ok := model.list.SelectedItem().(multiSelectItem)
 	if !ok {
 		return model, nil
 	}
-	if !item.submit {
-		model.checked[item.index] = !model.checked[item.index]
-		model.err = ""
-		return model, nil
+	if item.submit {
+		return model.submit()
 	}
-	if !enter {
-		return model, nil
-	}
+	model.checked[item.index] = !model.checked[item.index]
+	model.err = ""
+	return model, nil
+}
+
+// submit returns the checked rows. If no row is checked, the picker shows an
+// error and stays open.
+func (model *multiSelectModel[T]) submit() (tea.Model, tea.Cmd) {
 	if model.count() == 0 {
 		model.err = noSelectionMessage
 		return model, nil
@@ -218,8 +227,29 @@ func (model *multiSelectModel[T]) headerHeight() int {
 	return lipgloss.Height(model.header()) + 1
 }
 
+// footerHeight is the arrow line and the help line below the rows.
+const footerHeight = 2
+
 func (model *multiSelectModel[T]) View() string {
-	return model.header() + model.list.View()
+	help := model.list.Styles.HelpStyle.Render(model.list.Help.View(model.list))
+	return model.header() + model.list.View() + "\n" + model.moreBelow() + "\n" + help
+}
+
+// moreBelow tells the user how many variations are below the visible rows.
+// If only the Submit row is below, it names that row. If nothing is below, it
+// is empty, so that the layout does not move.
+func (model *multiSelectModel[T]) moreBelow() string {
+	visible := model.list.VisibleItems()
+	_, end := model.list.Paginator.GetSliceBounds(len(visible))
+	below := visible[end:]
+	if len(below) == 0 {
+		return ""
+	}
+	text := "↓ Submit"
+	if count := len(below) - 1; count > 0 {
+		text = fmt.Sprintf("↓ %d more", count)
+	}
+	return lipgloss.NewStyle().Faint(true).PaddingLeft(2).Render(text)
 }
 
 // multiSelectDelegate draws a checkbox row for each choice and a plain row for
