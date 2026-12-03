@@ -492,3 +492,15 @@ func TestMultiSelectHelpLineDropsCancelWhileFiltered(t *testing.T) {
 	assert.Contains(t, model.View(), "esc clear filter")
 	assert.NotContains(t, model.View(), "esc cancel")
 }
+
+// The huh multiple select had no full help, so question mark does nothing.
+func TestMultiSelectQuestionMarkDoesNothing(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+	before := model.View()
+
+	command := press(model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+
+	assert.Nil(t, command)
+	assert.False(t, model.list.Help.ShowAll)
+	assert.Equal(t, before, model.View())
+}

@@ -109,6 +109,10 @@ func newMultiSelectModel[T any](title, description string, choices []Choice[T]) 
 	selector.SetShowPagination(false)
 	selector.SetShowHelp(false)
 	selector.DisableQuitKeybindings()
+	// The help line is always short, so the list has no full help key. A
+	// binding without keys never matches, also after the list enables it.
+	selector.KeyMap.ShowFullHelp = key.NewBinding()
+	selector.KeyMap.CloseFullHelp = key.NewBinding()
 	selector.Filter = keepSubmitRow(len(items) - 1)
 	selector.FilterInput.Prompt = "/"
 	selector.FilterInput.PromptStyle = lipgloss.NewStyle().Foreground(formAccent)
