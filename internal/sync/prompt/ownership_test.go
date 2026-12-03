@@ -219,9 +219,66 @@ func TestPromptPushNamesUpdateAIConfigVariationWhenTheVariationWriteIsForbidden(
 	assert.Contains(t, err.Error(), "proj/production:env/*:aiconfig/support", "names the AI Config resource as roles use it")
 }
 
-// A push whose variation write succeeds and whose manifest write gets a 403
-// names the missing action, updateSyncManifest on the ai-code-sync resource,
-// and says that LaunchDarkly has the change.
+// A role without updateSyncManifest is refused before the first write. The
+// check is an empty manifest patch, which LaunchDarkly refuses with a 403
+// before it validates the body, so nothing changes in LaunchDarkly.
+func TestPromptPushStopsBeforeAnyWriteWhenTheManifestCheckIsForbidden(t *testing.T) {
+	root, api := managedVariationWithLocalChange(t)
+	api.manifestPreflightErr = errors.New(`{"code":"forbidden","message":"Access to the requested resource was denied","statusCode":403}`)
+
+	_, _, err := runPrompt(t, root, api, "--yes", "--output=plaintext")
+
+	require.Error(t, err)
+	assert.Equal(t, "Baseline", api.variation.Name, "the variation write did not happen")
+	assert.Zero(t, countRequests(api.requests, http.MethodPatch, "/ai-configs/support/variations/default"))
+	assert.Equal(t, 1, countRequests(api.requests, http.MethodPatch, "/configs/sync/manifests"), "one check, no write")
+	assert.Contains(t, err.Error(), "production/support/default: your role cannot update the sync manifest")
+	assert.Contains(t, err.Error(), "Nothing was applied")
+	assert.Contains(t, err.Error(), "updateSyncManifest")
+	assert.Contains(t, err.Error(), "proj/production:ai-code-sync/*")
+	assert.Contains(t, err.Error(), "sync_manifest_forbidden")
+}
+
+// A role with updateSyncManifest gets a 400 for the empty patch, because the
+// body has no changes. The push proceeds, and the manifest write after it
+// records the change.
+func TestPromptPushProceedsWhenTheManifestCheckGetsA400(t *testing.T) {
+	root, api := managedVariationWithLocalChange(t)
+	api.manifestPreflightErr = errors.New(`{"code":"invalid_request","message":"upserts or deletions required","statusCode":400}`)
+
+	stdout, _, err := runPrompt(t, root, api, "--yes", "--output", "json")
+
+	require.NoError(t, err)
+	assert.Contains(t, stdout, `"status": "succeeded"`)
+	assert.Equal(t, "Local", api.variation.Name, "the push happened")
+	assert.Equal(t, 2, countRequests(api.requests, http.MethodPatch, "/configs/sync/manifests"), "the check and the write")
+	assertManifestFingerprint(t, root, variation("Local"))
+}
+
+// The check runs only before a write. A dry run and a plan that is in sync
+// send no manifest patch.
+func TestPromptMakesNoManifestCheckWithoutAWrite(t *testing.T) {
+	root, api := managedVariationWithLocalChange(t)
+	api.manifestPreflightErr = errors.New(`{"code":"forbidden","statusCode":403}`)
+
+	_, _, err := runPrompt(t, root, api, "--dry-run")
+	require.NoError(t, err)
+	assert.Zero(t, countRequests(api.requests, http.MethodPatch, "/configs/sync/manifests"), "a dry run makes no check")
+
+	inSync := initRepository(t)
+	writeVariation(t, inSync, variation("Baseline"), true)
+	writeManifest(t, inSync, variation("Baseline"))
+	api = &directAPI{variation: pointer(variation("Baseline"))}
+	api.manifestPreflightErr = errors.New(`{"code":"forbidden","statusCode":403}`)
+
+	_, _, err = runPrompt(t, inSync, api, "--yes")
+	require.NoError(t, err)
+	assert.Zero(t, countRequests(api.requests, http.MethodPatch, "/configs/sync/manifests"), "an in-sync plan makes no check")
+}
+
+// A push whose check passed, whose variation write succeeded, and whose
+// manifest write then gets a 403 names the missing action, updateSyncManifest
+// on the ai-code-sync resource, and says that LaunchDarkly has the change.
 func TestPromptPushNamesUpdateSyncManifestWhenTheManifestWriteIsForbidden(t *testing.T) {
 	root, api := managedVariationWithLocalChange(t)
 	api.manifestWriteErr = errors.New(`{"code":"forbidden","message":"Access to the requested resource was denied","statusCode":403}`)
