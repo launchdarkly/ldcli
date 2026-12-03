@@ -167,10 +167,7 @@ func noVariations(projectKey, configKey string) *syncdomain.Problem {
 		"To create a variation from a file in your code, run ldcli sync prompts link "+target+
 			" --file <file> --upsert. "+
 			"A Markdown file needs no other flags. "+
-			"A Python, TypeScript, or JavaScript file also needs --select <path>, "+
-			"and --map prompt=<path> if the selected value is not a string. "+
-			"A JSON, YAML, or TOML file also needs --map prompt=<path>. "+
-			"For examples, run ldcli sync prompts link --help. "+
+			"For the flags of other files, run ldcli sync prompts link --help. "+
 			"To create one in LaunchDarkly, run ldcli sync prompts add "+target+" with --model-config-key and --content.",
 	)
 }
