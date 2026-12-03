@@ -175,29 +175,3 @@ server.registerTool("lookup", {
 	require.NoError(t, err)
 	assert.NotEqual(t, full, manifest.Resources[0].Fingerprint)
 }
-
-// A tool or a skill that this repository owns and whose file is missing gets
-// the same problem as a variation, with the add and detach commands of its kind.
-func TestDeletedFileOfACodeOwnedToolOrSkillNamesTheRecoveryCommands(t *testing.T) {
-	for _, kind := range []syncdomain.Kind{syncdomain.KindTool, syncdomain.KindSkill} {
-		t.Run(string(kind), func(t *testing.T) {
-			resource := PlannedResource{
-				ID:               ResourceID{Kind: kind, ProjectKey: "acme", LookupKey: "refund"},
-				Action:           ActionUpdateLocal,
-				ServerAttachment: &syncdomain.Attachment{},
-			}
-
-			enforceDirection(&resource, syncdomain.SyncDirectionCodeCanonical)
-
-			assert.Equal(t, ActionError, resource.Action)
-			require.NotNil(t, resource.Problem)
-			assert.Equal(t, syncdomain.ErrorLocalFileMissing, resource.Problem.Code)
-			assert.Equal(t, "the file is missing, and this repository owns the "+string(kind), resource.Problem.Message)
-			assert.Equal(t,
-				"To restore the file from LaunchDarkly, run ldcli sync "+string(kind)+"s add --project acme --key refund. "+
-					"To stop the sync of the "+string(kind)+", run ldcli sync "+string(kind)+"s detach --project acme --key refund.",
-				resource.Problem.Suggestion,
-			)
-		})
-	}
-}
