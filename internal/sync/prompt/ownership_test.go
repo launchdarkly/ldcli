@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
+	syncapi "github.com/launchdarkly/ldcli/internal/sync/api"
 	synclocal "github.com/launchdarkly/ldcli/internal/sync/local"
 	syncprompt "github.com/launchdarkly/ldcli/internal/sync/prompt"
 )
@@ -237,6 +238,23 @@ func TestPromptPushStopsBeforeAnyWriteWhenTheManifestCheckIsForbidden(t *testing
 	assert.Contains(t, err.Error(), "updateSyncManifest")
 	assert.Contains(t, err.Error(), "proj/production:ai-code-sync/*")
 	assert.Contains(t, err.Error(), "sync_manifest_forbidden")
+}
+
+// An add that creates a variation writes its file before the apply. A
+// refusal of the manifest check happens before the first write, so the file
+// goes, as it does when LaunchDarkly rejects the create.
+func TestPromptAddRemovesTheNewFileWhenTheManifestCheckIsForbidden(t *testing.T) {
+	root := initRepository(t)
+	api := &directAPI{modelConfigs: []syncapi.ModelConfig{claude}}
+	api.manifestPreflightErr = errors.New(`{"code":"forbidden","statusCode":403}`)
+
+	_, stderr, err := runPrompt(t, root, api, "add", "--project", "production", "--config-key", "support", "--key", "escalation",
+		"--model-config-key", "claude", "--content", "Escalate.", "--yes", "--no-input")
+
+	require.ErrorContains(t, err, "Nothing was applied")
+	assert.Contains(t, stderr, "Note: Removed .launchdarkly/production/"+escalationFile+".\n")
+	assert.NoFileExists(t, filepath.Join(root, syncdomain.RootDir, "production", escalationFile))
+	assert.Zero(t, countRequests(api.requests, http.MethodPost, "/ai-configs/support/variations"), "no create request")
 }
 
 // A role with updateSyncManifest gets a 400 for the empty patch, because the
