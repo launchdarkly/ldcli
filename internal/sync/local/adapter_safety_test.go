@@ -77,17 +77,17 @@ func TestNewSourceReferenceValidatesRepositoryBoundaries(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "work"), 0o755))
 	writeTestFile(t, root, "work/prompt.md", "Help")
 
-	_, err := NewSourceReference(root, filepath.Join(root, "work"), "", "markdown", "", nil)
+	_, err := NewSourceReference(root, filepath.Join(root, "work"), "", "", nil)
 	require.Error(t, err)
-	_, err = NewSourceReference(root, filepath.Join(root, "work"), "missing.md", "markdown", "", nil)
+	_, err = NewSourceReference(root, filepath.Join(root, "work"), "missing.md", "", nil)
 	require.Error(t, err)
 
 	outside := filepath.Join(t.TempDir(), "outside.md")
 	require.NoError(t, os.WriteFile(outside, []byte("outside"), 0o644))
-	_, err = NewSourceReference(root, root, outside, "markdown", "", nil)
+	_, err = NewSourceReference(root, root, outside, "", nil)
 	require.Error(t, err)
 
-	reference, err := NewSourceReference(root, filepath.Join(root, "work"), "prompt.md", "markdown", "", nil)
+	reference, err := NewSourceReference(root, filepath.Join(root, "work"), "prompt.md", "", nil)
 	require.NoError(t, err)
 	assert.Equal(t, "work/prompt.md", reference.File)
 }
@@ -416,7 +416,7 @@ func TestDescriptorStoreRejectsConflictsAndInvalidTargets(t *testing.T) {
 	_, err = store.WriteDescriptor(id, Reference{File: "prompt.md", Format: "missing"})
 	require.Error(t, err)
 
-	_, err = NewSourceReference(filepath.Join(root, "missing-root"), root, filepath.Join(root, "prompt.md"), "markdown", "", nil)
+	_, err = NewSourceReference(filepath.Join(root, "missing-root"), root, filepath.Join(root, "prompt.md"), "", nil)
 	require.Error(t, err)
 	_, err = resolveSourcePath(filepath.Join(root, "missing-root"), "prompt.md")
 	require.Error(t, err)

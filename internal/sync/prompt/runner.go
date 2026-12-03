@@ -104,7 +104,6 @@ func (runner Runner) runSourceLink(options Options, workspace syncWorkspace, act
 		WorkingDirectory: options.WorkingDirectory,
 		ID:               action.ID,
 		File:             action.File,
-		Format:           action.Format,
 		Select:           action.Select,
 		Map:              action.Map,
 	})

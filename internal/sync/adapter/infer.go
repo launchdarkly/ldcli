@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -38,23 +39,20 @@ func inferFormat(id syncdomain.ResourceID, file string) (string, error) {
 		format = "agent-skill"
 	}
 	if _, err := lookup(format); err != nil {
+		suggestion := fmt.Sprintf("Use a file with one of these extensions: %s.", strings.Join(inferredExtensions(), ", "))
+		if id.Kind == syncdomain.KindSkill {
+			suggestion += " A skill can also use a SKILL.md file."
+		}
 		return "", syncdomain.NewProblem(
 			syncdomain.ErrorUnsupportedFormat,
 			fmt.Sprintf("cannot tell the format of %q from its extension", file),
-			fmt.Sprintf("Pass --format with one of: %s.", strings.Join(registeredFormats(), ", ")),
+			suggestion,
 		).WithResource(id)
 	}
 	return format, nil
 }
 
-// registeredFormats returns the names of the registered formats in order.
-func registeredFormats() []string {
-	formats.mu.RLock()
-	defer formats.mu.RUnlock()
-	names := make([]string, 0, len(formats.adapters))
-	for name := range formats.adapters {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	return names
+// inferredExtensions returns the file extensions that have a format, in order.
+func inferredExtensions() []string {
+	return slices.Sorted(maps.Keys(extensionFormats))
 }

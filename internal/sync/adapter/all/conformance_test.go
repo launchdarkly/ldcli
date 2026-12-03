@@ -3,7 +3,6 @@ package all
 import (
 	"io/fs"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -423,15 +422,30 @@ func TestNormalizeReferenceRefusesAnUnknownExtension(t *testing.T) {
 			require.True(t, ok, "%v", err)
 			assert.Equal(t, syncdomain.ErrorUnsupportedFormat, problem.Code)
 			assert.Equal(t, `cannot tell the format of "`+file+`" from its extension`, problem.Message)
-			// Other tests of this package register more formats, so the
-			// test checks that the list is sorted and has every shipped format.
-			list, found := strings.CutPrefix(problem.Suggestion, "Pass --format with one of: ")
-			require.True(t, found, problem.Suggestion)
-			names := strings.Split(strings.TrimSuffix(list, "."), ", ")
-			assert.True(t, slices.IsSorted(names), names)
-			assert.Subset(t, names, []string{
-				"agent-skill", "javascript", "json", "markdown", "python", "toml", "typescript", "yaml",
-			})
+			assert.Equal(t, "Use a file with one of these extensions: "+
+				".cjs, .cts, .js, .json, .jsx, .markdown, .md, .mjs, .mts, .py, .toml, .ts, .tsx, .yaml, .yml.", problem.Suggestion)
+		})
+	}
+}
+
+// Only a skill can use a SKILL.md file, so only the problem of a skill names it.
+func TestUnknownExtensionNamesTheSkillFileOnlyForASkill(t *testing.T) {
+	tests := map[syncdomain.Kind]bool{
+		syncdomain.KindVariation: false,
+		syncdomain.KindTool:      false,
+		syncdomain.KindSkill:     true,
+	}
+	for kind, names := range tests {
+		t.Run(string(kind), func(t *testing.T) {
+			id := syncdomain.ResourceID{Kind: kind, ProjectKey: "project", LookupKey: "key"}
+			if kind == syncdomain.KindVariation {
+				id = syncdomain.VariationID("project", "config", "default")
+			}
+			_, err := adapter.NormalizeReference(id, syncdomain.Reference{File: "notes.txt"})
+
+			problem, ok := syncdomain.ProblemFrom(err)
+			require.True(t, ok, "%v", err)
+			assert.Equal(t, names, strings.Contains(problem.Suggestion, "A skill can also use a SKILL.md file."), problem.Suggestion)
 		})
 	}
 }

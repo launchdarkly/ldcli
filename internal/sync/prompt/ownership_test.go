@@ -39,7 +39,7 @@ func managedVariationWithLocalChange(t *testing.T) (string, *directAPI) {
 // linkPrompt links prompt.md to support/default and pushes the local copy.
 func linkPrompt(t *testing.T, root string, api *directAPI) (string, error) {
 	t.Helper()
-	_, notes, err := runPrompt(t, root, api, "link", "--file", "prompt.md", "--format", "markdown",
+	_, notes, err := runPrompt(t, root, api, "link", "--file", "prompt.md",
 		"--project", "production", "--config-key", "support", "--key", "default",
 		"--conflict", "local", "--yes", "--no-input")
 	return notes, err

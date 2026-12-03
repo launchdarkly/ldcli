@@ -16,7 +16,7 @@ func TestNewSourceReferenceStoresRepositoryRelativePath(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(workingDirectory, "prompts"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(workingDirectory, "prompts", "support.md"), []byte("Help"), 0o644))
 
-	reference, err := NewSourceReference(root, workingDirectory, "prompts/support.md", "markdown", "$", nil)
+	reference, err := NewSourceReference(root, workingDirectory, "prompts/support.md", "$", nil)
 
 	require.NoError(t, err)
 	require.Equal(t, "app/prompts/support.md", reference.File)
@@ -27,13 +27,13 @@ func TestNewSourceReferenceRejectsUnsafePaths(t *testing.T) {
 	outside := filepath.Join(t.TempDir(), "prompt.md")
 	require.NoError(t, os.WriteFile(outside, []byte("Help"), 0o644))
 
-	_, err := NewSourceReference(root, root, outside, "markdown", "$", nil)
+	_, err := NewSourceReference(root, root, outside, "$", nil)
 	require.ErrorContains(t, err, "inside the Git repository")
 
 	managed := filepath.Join(root, syncdomain.RootDir, "prompt.md")
 	require.NoError(t, os.MkdirAll(filepath.Dir(managed), 0o755))
 	require.NoError(t, os.WriteFile(managed, []byte("Help"), 0o644))
-	_, err = NewSourceReference(root, root, managed, "markdown", "$", nil)
+	_, err = NewSourceReference(root, root, managed, "$", nil)
 	require.ErrorContains(t, err, "must be outside")
 }
 
@@ -47,11 +47,11 @@ func TestNewSourceReferenceRejectsGeneratedSources(t *testing.T) {
 	authored := filepath.Join(root, "prompt.md")
 	require.NoError(t, os.WriteFile(authored, []byte("Help"), 0o644))
 
-	_, err := NewSourceReference(root, root, vendored, "markdown", "$", nil)
+	_, err := NewSourceReference(root, root, vendored, "$", nil)
 	require.ErrorContains(t, err, "generated, vendored, or minified")
-	_, err = NewSourceReference(root, root, generated, "markdown", "$", nil)
+	_, err = NewSourceReference(root, root, generated, "$", nil)
 	require.ErrorContains(t, err, "generated, vendored, or minified")
-	_, err = NewSourceReference(root, root, authored, "markdown", "$", nil)
+	_, err = NewSourceReference(root, root, authored, "$", nil)
 	require.NoError(t, err)
 }
 
@@ -62,7 +62,7 @@ func TestNewSourceReferenceRejectsSymlinkEscape(t *testing.T) {
 	link := filepath.Join(root, "prompt.md")
 	require.NoError(t, os.Symlink(outside, link))
 
-	_, err := NewSourceReference(root, root, link, "markdown", "$", nil)
+	_, err := NewSourceReference(root, root, link, "$", nil)
 
 	require.ErrorContains(t, err, "inside the Git repository")
 }
