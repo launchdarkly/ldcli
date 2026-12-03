@@ -126,6 +126,37 @@ func (runner Runner) runWorkspaceSyncWithSource(
 	return err
 }
 
+// checkManifestWriteAccess makes sure that the role can write the sync
+// manifest of each project that the plan changes, before the first write.
+// Every row that changes the lock patches the manifest, because the manifest
+// records the fingerprint of each synced resource. A pull changes the lock
+// too, so the check covers it, although the local write itself needs no
+// role. The manifest write comes last, so a role without updateSyncManifest
+// would otherwise push its variations or pull its files and then fail, and
+// the manifest would record none of the changes. The check sends one empty
+// manifest patch per project. It assumes that LaunchDarkly checks access before it
+// validates the body, so a denied role gets a 403 and an allowed role gets
+// a 400 or a 2xx, and neither case changes the manifest. If that order ever
+// changes, a denied role gets a 400 too, the check passes, and the run
+// fails at the manifest write as before. Every other error passes too, so
+// the check never blocks a role that has the permission.
+func checkManifestWriteAccess(client syncapi.Client, source string, plan Plan) error {
+	var checked []string
+	for _, resource := range plan.Resources {
+		changesManifest := resource.Action.changesServer() || resource.Action.changesLocal() ||
+			resource.Action == ActionUpdateManifest || resource.Action == ActionRemoveManifest
+		if !changesManifest || slices.Contains(checked, resource.ID.ProjectKey) {
+			continue
+		}
+		checked = append(checked, resource.ID.ProjectKey)
+		_, err := client.PatchSyncManifest(resource.ID.ProjectKey, source, nil, nil)
+		if syncapi.IsForbidden(err) {
+			return syncmanifest.WriteForbidden(resource.ID.ProjectKey, err, "Nothing was applied").WithResource(resource.ID)
+		}
+	}
+	return nil
+}
+
 // outcomeSucceeded reports whether the apply succeeded for a resource.
 func outcomeSucceeded(outcomes []ResourceOutcome, id syncdomain.ResourceID) bool {
 	return slices.ContainsFunc(outcomes, func(outcome ResourceOutcome) bool {
@@ -192,6 +223,9 @@ func (runner Runner) applyPlan(
 	resolutions map[syncdomain.ResourceID]ConflictResolution,
 ) ([]ResourceOutcome, error) {
 	plan := applyConflictResolutions(current.plan, resolutions)
+	if err := checkManifestWriteAccess(client, runner.source, plan); err != nil {
+		return nil, err
+	}
 	outcomes, next, err := executePlan(workspace.root, workspace.local, client, current.baseline.Lock, plan, current.localFiles)
 
 	failures := []error{err}

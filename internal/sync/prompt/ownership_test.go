@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
+	syncapi "github.com/launchdarkly/ldcli/internal/sync/api"
 	synclocal "github.com/launchdarkly/ldcli/internal/sync/local"
 	syncprompt "github.com/launchdarkly/ldcli/internal/sync/prompt"
 )
@@ -200,9 +201,10 @@ func TestPushWithoutTheSettingsAPIPushes(t *testing.T) {
 	assert.Equal(t, "Local", api.variation.Name)
 }
 
-// A push of a code-owned variation that the server lock rejects because the
-// role lacks syncAIConfigVariation names that action, not a generic error.
-func TestPromptPushNamesSyncAIConfigVariationWhenTheVariationWriteIsForbidden(t *testing.T) {
+// A push that LaunchDarkly refuses with a 403 names the action that the
+// variation write needs, updateAIConfigVariation, not a generic error and
+// not an action that does not exist.
+func TestPromptPushNamesUpdateAIConfigVariationWhenTheVariationWriteIsForbidden(t *testing.T) {
 	root, api := managedVariationWithLocalChange(t)
 	api.directions = map[string]syncdomain.SyncDirection{supportDefaultSetting: syncdomain.SyncDirectionCodeCanonical}
 	api.patterns = map[string]string{supportDefaultSetting: "support/default"}
@@ -213,8 +215,173 @@ func TestPromptPushNamesSyncAIConfigVariationWhenTheVariationWriteIsForbidden(t 
 	require.Error(t, err)
 	assert.Equal(t, 1, countRequests(api.requests, http.MethodPatch, "/ai-configs/support/variations/default"), "the variation write is tried")
 	requireNoSettingsWrite(t, api.requests)
-	assert.Contains(t, err.Error(), "syncAIConfigVariation")
+	assert.Contains(t, err.Error(), "updateAIConfigVariation")
+	assert.NotContains(t, err.Error(), "syncAIConfigVariation", "no role has an action of that name")
 	assert.Contains(t, err.Error(), "proj/production:env/*:aiconfig/support", "names the AI Config resource as roles use it")
+}
+
+// A role without updateSyncManifest is refused before the first write. The
+// check is an empty manifest patch, which LaunchDarkly refuses with a 403
+// before it validates the body, so nothing changes in LaunchDarkly.
+func TestPromptPushStopsBeforeAnyWriteWhenTheManifestCheckIsForbidden(t *testing.T) {
+	root, api := managedVariationWithLocalChange(t)
+	api.manifestPreflightErr = errors.New(`{"code":"forbidden","message":"Access to the requested resource was denied","statusCode":403}`)
+
+	_, _, err := runPrompt(t, root, api, "--yes", "--output=plaintext")
+
+	require.Error(t, err)
+	assert.Equal(t, "Baseline", api.variation.Name, "the variation write did not happen")
+	assert.Zero(t, countRequests(api.requests, http.MethodPatch, "/ai-configs/support/variations/default"))
+	assert.Equal(t, 1, countRequests(api.requests, http.MethodPatch, "/configs/sync/manifests"), "one check, no write")
+	assert.Contains(t, err.Error(), "production/support/default: your role cannot update the sync manifest")
+	assert.Contains(t, err.Error(), "Nothing was applied")
+	assert.Contains(t, err.Error(), "updateSyncManifest")
+	assert.Contains(t, err.Error(), "proj/production:ai-code-sync/*")
+	assert.Contains(t, err.Error(), "sync_manifest_forbidden")
+}
+
+// A pull writes no variation in LaunchDarkly, but the manifest records the
+// pulled fingerprint, so a role without updateSyncManifest must stop before
+// the pull changes the local file.
+func TestPromptPullStopsBeforeAnyWriteWhenTheManifestCheckIsForbidden(t *testing.T) {
+	root := initRepository(t)
+	baseline := variation("Baseline")
+	writeVariation(t, root, baseline, false)
+	writeManifest(t, root, baseline)
+	api := &directAPI{variation: pointer(variation("Server"))}
+	managedInLaunchDarkly(api)
+	forbidden := errors.New(`{"code":"forbidden","message":"Access to the requested resource was denied","statusCode":403}`)
+	api.manifestPreflightErr = forbidden
+	api.manifestWriteErr = forbidden
+	lockPath := filepath.Join(root, syncdomain.RootDir, "sync.lock")
+	lockBefore, err := os.ReadFile(lockPath)
+	require.NoError(t, err)
+
+	_, _, err = runPrompt(t, root, api, "--yes", "--output=plaintext")
+
+	require.Error(t, err)
+	compiled, compileErr := synclocal.Compile(os.DirFS(root))
+	require.NoError(t, compileErr)
+	require.Len(t, compiled, 1)
+	assert.Equal(t, "Baseline", compiled[0].Variation.Name, "the local file keeps its text")
+	lockAfter, readErr := os.ReadFile(lockPath)
+	require.NoError(t, readErr)
+	assert.Equal(t, string(lockBefore), string(lockAfter), "sync.lock records nothing")
+	assert.Equal(t, 1, countRequests(api.requests, http.MethodPatch, "/configs/sync/manifests"), "one check, no write")
+	assert.Contains(t, err.Error(), "Nothing was applied")
+}
+
+// A pull that repins stale tool pins writes the variation in LaunchDarkly, so
+// a role without updateSyncManifest must stop before the pull changes anything.
+func TestPromptPullWithStalePinsStopsBeforeAnyWriteWhenTheManifestCheckIsForbidden(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "prompt.md"), []byte("Help\n"), 0o644))
+	writeLocalFile(t, root, "configs/support/default.ref.yaml",
+		"formatVersion: 1\nfile: prompt.md\nformat: markdown\ntools:\n  - key: search\n")
+	writeLocalFile(t, root, "tools/search.json",
+		`{"formatVersion":1,"key":"search","schema":{"type":"object"}}`+"\n")
+	server := variation("Server")
+	server.Instructions = "Help from LaunchDarkly"
+	server.Tools = []syncdomain.AttachmentRef{{Key: "search", Version: 1}}
+	api := &directAPI{
+		variation: &server,
+		tools: map[string]versionedTool{"search": {
+			Tool: syncdomain.Tool{Key: "search", Schema: map[string]any{"type": "object"}}, Version: 2,
+		}},
+		directions: map[string]syncdomain.SyncDirection{
+			"variation:support/default": syncdomain.SyncDirectionServerCanonical,
+		},
+		patterns: map[string]string{"variation:support/default": "support/default"},
+	}
+	forbidden := errors.New(`{"code":"forbidden","message":"Access to the requested resource was denied","statusCode":403}`)
+	api.manifestPreflightErr = forbidden
+	api.manifestWriteErr = forbidden
+	lockPath := filepath.Join(root, syncdomain.RootDir, "sync.lock")
+	lockBefore, _ := os.ReadFile(lockPath)
+
+	_, _, err := runPrompt(t, root, api, "--yes", "--output=plaintext")
+
+	require.Error(t, err)
+	assert.Equal(t, []syncdomain.AttachmentRef{{Key: "search", Version: 1}}, api.variation.Tools,
+		"the variation in LaunchDarkly keeps its pins")
+	prompt, readErr := os.ReadFile(filepath.Join(root, "prompt.md"))
+	require.NoError(t, readErr)
+	assert.Equal(t, "Help\n", string(prompt), "the local file keeps its text")
+	lockAfter, _ := os.ReadFile(lockPath)
+	assert.Equal(t, string(lockBefore), string(lockAfter), "sync.lock records nothing, with or without the early stop")
+	assert.Contains(t, err.Error(), "Nothing was applied")
+}
+
+// An add that creates a variation writes its file before the apply. A
+// refusal of the manifest check happens before the first write, so the file
+// goes, as it does when LaunchDarkly rejects the create.
+func TestPromptAddRemovesTheNewFileWhenTheManifestCheckIsForbidden(t *testing.T) {
+	root := initRepository(t)
+	api := &directAPI{modelConfigs: []syncapi.ModelConfig{claude}}
+	api.manifestPreflightErr = errors.New(`{"code":"forbidden","statusCode":403}`)
+
+	_, stderr, err := runPrompt(t, root, api, "add", "--project", "production", "--config-key", "support", "--key", "escalation",
+		"--model-config-key", "claude", "--content", "Escalate.", "--yes", "--no-input")
+
+	require.ErrorContains(t, err, "Nothing was applied")
+	assert.Contains(t, stderr, "Note: Removed .launchdarkly/production/"+escalationFile+".\n")
+	assert.NoFileExists(t, filepath.Join(root, syncdomain.RootDir, "production", escalationFile))
+	assert.Zero(t, countRequests(api.requests, http.MethodPost, "/ai-configs/support/variations"), "no create request")
+}
+
+// A role with updateSyncManifest gets a 400 for the empty patch, because the
+// body has no changes. The push proceeds, and the manifest write after it
+// records the change.
+func TestPromptPushProceedsWhenTheManifestCheckGetsA400(t *testing.T) {
+	root, api := managedVariationWithLocalChange(t)
+	api.manifestPreflightErr = errors.New(`{"code":"invalid_request","message":"upserts or deletions required","statusCode":400}`)
+
+	stdout, _, err := runPrompt(t, root, api, "--yes", "--output", "json")
+
+	require.NoError(t, err)
+	assert.Contains(t, stdout, `"status": "succeeded"`)
+	assert.Equal(t, "Local", api.variation.Name, "the push happened")
+	assert.Equal(t, 2, countRequests(api.requests, http.MethodPatch, "/configs/sync/manifests"), "the check and the write")
+	assertManifestFingerprint(t, root, variation("Local"))
+}
+
+// The check runs only before a write. A dry run and a plan that is in sync
+// send no manifest patch.
+func TestPromptMakesNoManifestCheckWithoutAWrite(t *testing.T) {
+	root, api := managedVariationWithLocalChange(t)
+	api.manifestPreflightErr = errors.New(`{"code":"forbidden","statusCode":403}`)
+
+	_, _, err := runPrompt(t, root, api, "--dry-run")
+	require.NoError(t, err)
+	assert.Zero(t, countRequests(api.requests, http.MethodPatch, "/configs/sync/manifests"), "a dry run makes no check")
+
+	inSync := initRepository(t)
+	writeVariation(t, inSync, variation("Baseline"), true)
+	writeManifest(t, inSync, variation("Baseline"))
+	api = &directAPI{variation: pointer(variation("Baseline"))}
+	api.manifestPreflightErr = errors.New(`{"code":"forbidden","statusCode":403}`)
+
+	_, _, err = runPrompt(t, inSync, api, "--yes")
+	require.NoError(t, err)
+	assert.Zero(t, countRequests(api.requests, http.MethodPatch, "/configs/sync/manifests"), "an in-sync plan makes no check")
+}
+
+// A push whose check passed, whose variation write succeeded, and whose
+// manifest write then gets a 403 names the missing action, updateSyncManifest
+// on the ai-code-sync resource, and says that LaunchDarkly has the change.
+func TestPromptPushNamesUpdateSyncManifestWhenTheManifestWriteIsForbidden(t *testing.T) {
+	root, api := managedVariationWithLocalChange(t)
+	api.manifestWriteErr = errors.New(`{"code":"forbidden","message":"Access to the requested resource was denied","statusCode":403}`)
+
+	stdout, _, err := runPrompt(t, root, api, "--yes", "--output=json")
+
+	require.Error(t, err)
+	assert.Equal(t, "Local", api.variation.Name, "the variation write happened")
+	assert.Contains(t, stdout, `"status": "succeeded"`, "the row reports the write")
+	assert.Contains(t, err.Error(), `"code":"sync_manifest_forbidden"`)
+	assert.Contains(t, err.Error(), "updateSyncManifest")
+	assert.Contains(t, err.Error(), "proj/production:ai-code-sync/*", "names the sync resource as roles use it")
+	assert.Contains(t, err.Error(), "applied its changes", "the user learns that the change is in LaunchDarkly")
 }
 
 // A link of a LaunchDarkly variation that no rule matches pushes it and
@@ -249,7 +416,7 @@ func TestLinkLeavesAVariationManagedInLaunchDarkly(t *testing.T) {
 
 // A 403 that the server lock sends because code owns the variation is not a
 // missing permission: the error passes on what LaunchDarkly said instead of
-// asking for syncAIConfigVariation.
+// asking for updateAIConfigVariation.
 func TestPromptPushDoesNotBlameTheRoleWhenTheLockRejectsTheWrite(t *testing.T) {
 	root, api := managedVariationWithLocalChange(t)
 	api.directions = map[string]syncdomain.SyncDirection{supportDefaultSetting: syncdomain.SyncDirectionCodeCanonical}
@@ -259,7 +426,7 @@ func TestPromptPushDoesNotBlameTheRoleWhenTheLockRejectsTheWrite(t *testing.T) {
 	_, _, err := runPrompt(t, root, api, "--yes", "--output=plaintext")
 
 	require.Error(t, err)
-	assert.NotContains(t, err.Error(), "syncAIConfigVariation", "the caller holds the permission; the lock is the cause")
+	assert.NotContains(t, err.Error(), "updateAIConfigVariation", "the caller holds the permission; the lock is the cause")
 	assert.Contains(t, err.Error(), "is managed in code")
 }
 
