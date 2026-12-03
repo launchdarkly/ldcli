@@ -7,21 +7,30 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/charmbracelet/bubbles/help"
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/list"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/huh"
 	"github.com/charmbracelet/lipgloss"
 )
 
 const noSelectionMessage = "select at least one resource"
 
 var (
-	errorColor     = lipgloss.AdaptiveColor{Light: "1", Dark: "9"}
 	toggleKey      = key.NewBinding(key.WithKeys("enter", "x"), key.WithHelp("enter", "select"))
 	submitKey      = key.NewBinding(key.WithKeys(" "), key.WithHelp("space", "submit"))
 	selectAllKey   = key.NewBinding(key.WithKeys("ctrl+a"), key.WithHelp("ctrl+a", "select all"))
-	cancelKey      = key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "cancel"))
+	cancelKey      = key.NewBinding(key.WithKeys("esc"))
 	forceCancelKey = key.NewBinding(key.WithKeys("ctrl+c"))
+
+	// These bindings only label the help line, in the words of the huh
+	// multiple select. The list handles these keys, not Update.
+	upHelp          = key.NewBinding(key.WithKeys("up"), key.WithHelp("↑", "up"))
+	downHelp        = key.NewBinding(key.WithKeys("down"), key.WithHelp("↓", "down"))
+	filterHelp      = key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "filter"))
+	applyFilterHelp = key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "set filter"))
+	clearFilterHelp = key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "clear filter"))
 )
 
 // multiSelectItem is one row of the picker. The Submit row has no choice.
@@ -41,6 +50,8 @@ type multiSelectModel[T any] struct {
 	choices     []Choice[T]
 	checked     []bool
 	list        list.Model
+	theme       *huh.Theme
+	help        help.Model
 	err         string
 	submitted   bool
 	canceled    bool
@@ -79,6 +90,8 @@ func newMultiSelectModel[T any](title, description string, choices []Choice[T]) 
 		description: description,
 		choices:     choices,
 		checked:     make([]bool, len(choices)),
+		theme:       formTheme(),
+		help:        help.New(),
 	}
 
 	items := make([]list.Item, 0, len(choices)+1)
@@ -88,21 +101,18 @@ func newMultiSelectModel[T any](title, description string, choices []Choice[T]) 
 	items = append(items, multiSelectItem{submit: true})
 
 	selector := list.New(items, multiSelectDelegate[T]{model: model}, 80, selectionHeight)
+	// The model draws the title, the filter, the help line, and an arrow
+	// instead of the page dots, as the huh multiple select did.
 	selector.SetShowTitle(false)
+	selector.SetShowFilter(false)
 	selector.SetShowStatusBar(false)
-	// The footer shows the help and an arrow instead of the page dots.
 	selector.SetShowPagination(false)
 	selector.SetShowHelp(false)
 	selector.DisableQuitKeybindings()
 	selector.Filter = keepSubmitRow(len(items) - 1)
+	selector.FilterInput.Prompt = "/"
 	selector.FilterInput.PromptStyle = lipgloss.NewStyle().Foreground(formAccent)
 	selector.FilterInput.Cursor.Style = lipgloss.NewStyle().Foreground(formAccent)
-	selector.AdditionalShortHelpKeys = func() []key.Binding {
-		if model.list.FilterState() != list.Unfiltered {
-			return []key.Binding{toggleKey, submitKey, selectAllKey}
-		}
-		return []key.Binding{toggleKey, submitKey, selectAllKey, cancelKey}
-	}
 	model.list = selector
 	return model
 }
@@ -212,32 +222,65 @@ func (model *multiSelectModel[T]) values() []T {
 	return values
 }
 
+// header is the title line and the description. As in huh, the filter takes
+// the place of the title, and an error puts a mark after the title.
 func (model *multiSelectModel[T]) header() string {
-	header := lipgloss.NewStyle().Foreground(formAccent).Bold(true).Render(model.title) + "\n"
-	if model.description != "" {
-		header += lipgloss.NewStyle().Faint(true).Render(model.description) + "\n"
+	styles := model.theme.Focused
+	var title string
+	switch model.list.FilterState() {
+	case list.Filtering:
+		title = model.list.FilterInput.View()
+	case list.FilterApplied:
+		title = styles.Title.Render(model.title) + styles.Description.Render("/"+model.list.FilterValue())
+	default:
+		title = styles.Title.Render(model.title)
 	}
 	if model.err != "" {
-		header += lipgloss.NewStyle().Foreground(errorColor).Render("* "+model.err) + "\n"
+		title += styles.ErrorIndicator.String()
+	}
+	header := title + "\n"
+	if model.description != "" {
+		header += styles.Description.Render(model.description) + "\n"
 	}
 	return header
 }
 
 func (model *multiSelectModel[T]) headerHeight() int {
-	return lipgloss.Height(model.header()) + 1
+	return lipgloss.Height(model.header())
 }
 
-// footerHeight is the arrow line and the help line below the rows.
-const footerHeight = 2
+// footerHeight is the arrow line, an empty line, and the help line.
+const footerHeight = 3
+
+// footer is the help line. As in huh, an error takes its place.
+func (model *multiSelectModel[T]) footer() string {
+	if model.err != "" {
+		return model.theme.Focused.ErrorMessage.Render(model.err)
+	}
+	bindings := []key.Binding{toggleKey, upHelp, downHelp}
+	switch model.list.FilterState() {
+	case list.Filtering:
+		bindings = append(bindings, applyFilterHelp, clearFilterHelp)
+	case list.FilterApplied:
+		bindings = append(bindings, filterHelp, clearFilterHelp)
+	default:
+		bindings = append(bindings, filterHelp)
+	}
+	bindings = append(bindings, submitKey, selectAllKey)
+	return model.help.ShortHelpView(bindings)
+}
 
 func (model *multiSelectModel[T]) View() string {
-	help := model.list.Styles.HelpStyle.Render(model.list.Help.View(model.list))
-	return model.header() + model.list.View() + "\n" + model.moreBelow() + "\n" + help
+	view := model.header() + model.list.View() + "\n"
+	if more := model.moreBelow(); more != "" {
+		view += more + "\n"
+	}
+	return view + "\n" + model.footer()
 }
 
 // moreBelow tells the user how many variations are below the visible rows.
 // If only the Submit row is below, it names that row. If nothing is below, it
-// is empty, so that the layout does not move.
+// is empty.
 func (model *multiSelectModel[T]) moreBelow() string {
 	visible := model.list.VisibleItems()
 	_, end := model.list.Paginator.GetSliceBounds(len(visible))
@@ -249,11 +292,11 @@ func (model *multiSelectModel[T]) moreBelow() string {
 	if count := len(below) - 1; count > 0 {
 		text = fmt.Sprintf("↓ %d more", count)
 	}
-	return lipgloss.NewStyle().Faint(true).PaddingLeft(2).Render(text)
+	return model.theme.Focused.Description.PaddingLeft(2).Render(text)
 }
 
 // multiSelectDelegate draws a checkbox row for each choice and a plain row for
-// Submit.
+// Submit, with the styles of the huh multiple select.
 type multiSelectDelegate[T any] struct {
 	model *multiSelectModel[T]
 }
@@ -267,29 +310,27 @@ func (delegate multiSelectDelegate[T]) Render(output io.Writer, selector list.Mo
 	if !ok {
 		return
 	}
-	cursor := index == selector.Index()
-	style := lipgloss.NewStyle()
-	if cursor {
-		style = style.Foreground(formAccent)
-	}
-	prefix := "  "
-	if cursor {
-		prefix = "> "
+	styles := delegate.model.theme.Focused
+	selectorWidth := lipgloss.Width(styles.MultiSelectSelector.String())
+	cursor := strings.Repeat(" ", selectorWidth)
+	if index == selector.Index() {
+		cursor = styles.MultiSelectSelector.String()
 	}
 
 	if item.submit {
-		_, _ = fmt.Fprint(output, style.Render(fmt.Sprintf("%sSubmit (%d selected)", prefix, delegate.model.count())))
+		label := fmt.Sprintf("Submit (%d selected)", delegate.model.count())
+		_, _ = fmt.Fprint(output, cursor+styles.UnselectedOption.Render(label))
 		return
 	}
 
 	choice := delegate.model.choices[item.index]
-	box := "[ ] "
-	if delegate.model.checked[item.index] {
-		box = "[•] "
-	}
-	lines := []string{style.Render(prefix + box + choice.Title)}
+	label := choice.Title
 	if choice.Description != "" {
-		lines = append(lines, lipgloss.NewStyle().Faint(true).Render(strings.Repeat(" ", lipgloss.Width(prefix+box))+choice.Description))
+		label += "\n" + choice.Description
 	}
-	_, _ = fmt.Fprint(output, strings.Join(lines, "\n"))
+	prefix, option := styles.UnselectedPrefix, styles.UnselectedOption
+	if delegate.model.checked[item.index] {
+		prefix, option = styles.SelectedPrefix, styles.SelectedOption
+	}
+	_, _ = fmt.Fprint(output, lipgloss.JoinHorizontal(lipgloss.Top, cursor, prefix.String(), option.Render(label)))
 }

@@ -428,6 +428,7 @@ func formTheme() *huh.Theme {
 	theme.Focused.SelectSelector = theme.Focused.SelectSelector.Foreground(formAccent)
 	theme.Focused.MultiSelectSelector = theme.Focused.MultiSelectSelector.Foreground(formAccent)
 	theme.Focused.SelectedOption = theme.Focused.SelectedOption.Foreground(formAccent)
+	theme.Focused.SelectedPrefix = theme.Focused.SelectedPrefix.Foreground(formAccent)
 	theme.Focused.FocusedButton = theme.Focused.FocusedButton.
 		Background(formAccent).
 		Foreground(buttonText)

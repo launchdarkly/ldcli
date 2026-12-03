@@ -356,7 +356,7 @@ func TestMultiSelectShowsHowManyVariationsAreBelow(t *testing.T) {
 	for range 13 {
 		press(model, downKey)
 	}
-	assert.NotContains(t, model.View(), "↓ ")
+	assert.NotContains(t, model.View(), " more")
 	assert.Contains(t, model.View(), "> Submit")
 }
 
@@ -372,7 +372,9 @@ func TestMultiSelectArrowNamesAHiddenSubmitRow(t *testing.T) {
 func TestMultiSelectFitsWithoutAnArrow(t *testing.T) {
 	model := newMultiSelectModel("Select", "", variationChoices())
 
-	assert.NotContains(t, model.View(), "↓ ")
+	view := model.View()
+	assert.NotContains(t, view, " more")
+	assert.NotContains(t, view, "↓ Submit")
 }
 
 func TestMultiSelectTabDoesNotSubmit(t *testing.T) {
@@ -427,11 +429,57 @@ func TestMultiSelectFilterKeepsTheSubmitRow(t *testing.T) {
 func TestMultiSelectHelpLineNamesTheKeys(t *testing.T) {
 	model := newMultiSelectModel("Select", "", variationChoices())
 
+	help := lineWith(t, model.View(), "enter select")
+	assert.True(t, strings.HasPrefix(help, "enter select"), "the help line starts at the left edge: %q", help)
+	assert.Contains(t, help, "space submit")
+	assert.Contains(t, help, "/ filter")
+	assert.Contains(t, help, "ctrl+a select all")
+}
+
+// lineWith returns the first line of view that contains text.
+func lineWith(t *testing.T, view, text string) string {
+	t.Helper()
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Contains(line, text) {
+			return strings.TrimRight(line, " ")
+		}
+	}
+	t.Fatalf("no line contains %q in:\n%s", text, view)
+	return ""
+}
+
+// The picker keeps the layout of the huh multiple select that it replaced.
+func TestMultiSelectKeepsTheHuhLayout(t *testing.T) {
+	model := newMultiSelectModel("Select prompt variations", "Choose one or more variations to write.", variationChoices())
+
+	lines := strings.Split(model.View(), "\n")
+	require.Greater(t, len(lines), 3)
+	assert.Equal(t, "Select prompt variations", strings.TrimRight(lines[0], " "))
+	assert.Equal(t, "Choose one or more variations to write.", strings.TrimRight(lines[1], " "))
+	assert.True(t, strings.HasPrefix(lines[2], "> [ ] Support agent"), "the rows start below the description: %q", lines[2])
+}
+
+// As in huh, an error marks the title and takes the place of the help line.
+func TestMultiSelectErrorTakesThePlaceOfTheHelpLine(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	press(model, spaceKey)
+
 	view := model.View()
-	assert.Contains(t, view, "enter select")
-	assert.Contains(t, view, "space submit")
-	assert.Contains(t, view, "/ filter")
-	assert.Contains(t, view, "esc cancel")
+	assert.True(t, strings.HasPrefix(view, "Select *"), "the title has an error mark")
+	assert.Contains(t, view, " * select at least one resource")
+	assert.NotContains(t, view, "enter select")
+}
+
+// As in huh, the filter takes the place of the title.
+func TestMultiSelectFilterShowsInTheTitleLine(t *testing.T) {
+	model := newMultiSelectModel("Select", "", variationChoices())
+
+	press(model, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}}, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	assert.True(t, strings.HasPrefix(model.View(), "/r"), "the filter is on the title line")
+
+	press(model, enterKey)
+	assert.True(t, strings.HasPrefix(model.View(), "Select/r"), "the title shows the applied filter")
 }
 
 // While a filter is active, escape clears the filter, so the help line does
