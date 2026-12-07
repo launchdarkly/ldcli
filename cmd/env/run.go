@@ -102,7 +102,7 @@ func childEnv(parent []string, values map[string]string) ([]string, error) {
 	env := make([]string, 0, len(parent)+len(keys))
 	for _, kv := range parent {
 		name, _, _ := strings.Cut(kv, "=")
-		if name == "LD_ACCESS_TOKEN" {
+		if strings.EqualFold(name, "LD_ACCESS_TOKEN") {
 			continue
 		}
 		if _, ok := values[name]; ok {
