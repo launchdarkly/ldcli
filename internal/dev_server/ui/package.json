@@ -66,6 +66,8 @@
     "framer-motion@12.15.0": {
       "motion-dom": "12.15.0"
     },
-    "@react-aria/focus": "3.20.3"
+    "@react-aria/focus": "3.20.3",
+    "@react-aria/interactions": "3.25.1",
+    "@react-aria/utils": "3.29.0"
   }
 }
