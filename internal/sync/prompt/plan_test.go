@@ -1067,7 +1067,7 @@ func TestServerCanonicalLinkedResourceDeletedInLaunchDarklyAsksForDetach(t *test
 func TestSourceLinkValidationNamesTheRealFileAndTheFlag(t *testing.T) {
 	action := SourceLinkAction{
 		ID:   syncdomain.VariationID("production", "support", "default"),
-		File: "agents.py", Format: "python", Select: "agents[", Map: map[string]string{"prompt": "instructions"},
+		File: "agents.py", Select: "agents[", Map: map[string]string{"prompt": "instructions"},
 	}
 
 	err := action.validate(syncdomain.ScopePrompts)

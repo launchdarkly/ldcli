@@ -43,11 +43,40 @@ func TestPromptCommandUsesActionSubcommands(t *testing.T) {
 	assert.Nil(t, toolLink.Flags().Lookup(modeFlag))
 }
 
+// The link help of a variation explains --select and --map: what each one
+// does, which formats need them, and an example for a code constant.
+func TestVariationLinkHelpExplainsSelectAndMap(t *testing.T) {
+	command := newLinkCmd(nil, syncdomain.KindVariation)
+
+	assert.Contains(t, command.Long, "--select picks one value in the file")
+	assert.Contains(t, command.Long, "--map names the part of the selected value that becomes each field")
+	assert.Contains(t, command.Long, "\n  Python, TypeScript, JavaScript: pass --select. "+
+		"Pass --map too, unless the value is a string. For a string, --map is prompt=$.\n")
+	assert.Contains(t, command.Long, "\n  JSON, YAML, TOML: --select is $ by default. Pass --map.\n")
+	assert.Contains(t, command.Long, "\n  Markdown: --select is $ and --map is prompt=body by default.\n")
+	assert.Contains(t, command.Long, "If a Python, TypeScript, or JavaScript file has no --select, the error lists the paths in the file.")
+	assert.NotContains(t, command.Long, "--format")
+	assert.Contains(t, command.Example, `--select 'constants[id="BASE_PROMPT"]'`)
+	assert.NotContains(t, command.Example, `--map 'prompt=$'`, "a string constant needs no --map")
+	assert.Contains(t, command.Flags().Lookup(selectFlag).Usage, "not a field=path mapping")
+}
+
+// The link help of a skill names the SKILL.md file, the only file that gets
+// the agent-skill format.
+func TestSkillLinkHelpNamesTheSkillFile(t *testing.T) {
+	command := newLinkCmd(nil, syncdomain.KindSkill)
+
+	assert.Contains(t, command.Long, "\n  SKILL.md: --select is $, and --map takes the description and the body of the file.\n")
+	assert.Contains(t, command.Long, "\n  Python, TypeScript, JavaScript: pass --select. "+
+		"Pass --map too, unless the value is a string. For a string, --map is markdown=$.\n")
+	assert.Contains(t, command.Long, "\n  Other files: --select is $ by default. Pass --map.")
+	assert.NotContains(t, command.Long, "agent-skill files")
+}
+
 func TestSourceLinkFlagsBuildTargetAndMappings(t *testing.T) {
 	command := newLinkCmd(nil, syncdomain.KindVariation)
 	require.NoError(t, command.ParseFlags([]string{
 		"--file", "agents.py",
-		"--format", "python",
 		"--select", `agents[id="support"]`,
 		"--map", "prompt=instructions",
 		"--project", "production",
@@ -66,7 +95,7 @@ func TestSourceLinkFlagsBuildTargetAndMappings(t *testing.T) {
 func TestSourceLinkFlagsCarryTheUpsertIntent(t *testing.T) {
 	command := newLinkCmd(nil, syncdomain.KindVariation)
 	require.NoError(t, command.ParseFlags([]string{
-		"--file", "agents.py", "--format", "python", "--select", `agents[id="support"]`,
+		"--file", "agents.py", "--select", `agents[id="support"]`,
 		"--project", "production", "--config-key", "support", "--key", "default",
 		"--upsert", "--model-config-key", "gpt-5", "--mode", "completion",
 	}))
@@ -151,6 +180,25 @@ func TestLinkValidatesTheTargetFlags(t *testing.T) {
 	assert.Contains(t, err.Error(), "--key")
 }
 
+func TestLinkMapFlagNamesTheStringDefault(t *testing.T) {
+	command := NewSyncCmd(nil, nil)
+	usage := map[string]string{
+		"prompts": "Field and its path in the selected value, in field=path form, for example prompt=instructions. " +
+			"Repeat for more fields. Optional for a Markdown file, " +
+			"or for a Python, TypeScript, or JavaScript select that picks a string.",
+		"tools": "Field and its path in the selected value, in field=path form, for example description=instructions. " +
+			"Repeat for more fields. Optional for a Python, TypeScript, or JavaScript select that picks a string.",
+		"skills": "Field and its path in the selected value, in field=path form, for example description=instructions. " +
+			"Repeat for more fields. Optional for a SKILL.md file, " +
+			"or for a Python, TypeScript, or JavaScript select that picks a string.",
+	}
+	for name, want := range usage {
+		link, _, err := command.Find([]string{name, "link"})
+		require.NoError(t, err)
+		assert.Equal(t, want, link.Flags().Lookup("map").Usage, "%s link", name)
+	}
+}
+
 func TestSyncCommandIncludesExamples(t *testing.T) {
 	command := NewSyncCmd(nil, nil)
 
@@ -191,6 +239,15 @@ func TestPromptCommandHelpIncludesExamples(t *testing.T) {
 	}
 }
 
+// A model config key has a provider prefix. The example shows one, because
+// users copy the example.
+func TestLinkExampleUsesAModelConfigKey(t *testing.T) {
+	link, _, err := NewPromptCmd(nil).Find([]string{"link"})
+	require.NoError(t, err)
+
+	assert.Contains(t, link.Example, "--model-config-key OpenAI.gpt-5 ")
+}
+
 func TestPromptCommandsRegisterDiffFlag(t *testing.T) {
 	command := NewPromptCmd(nil)
 	tests := map[string]struct {
@@ -228,7 +285,7 @@ func TestPromptCommandsRegisterTargetFlags(t *testing.T) {
 		"watch":       {path: []string{"watch"}, help: filterFlagHelp},
 		"add":         {path: []string{"add"}, help: questionFlagHelp},
 		"detach":      {path: []string{"detach"}, help: questionFlagHelp},
-		"attach tool": {path: []string{"attach", "tool"}, help: targetFlagHelp{project: questionFlagHelp.project}},
+		"attach tool": {path: []string{"attach", "tool"}, help: targetFlagHelp{project: questionFlagHelp.project, projectDefault: true}},
 		"link":        {path: []string{"link"}, help: questionFlagHelp},
 	}
 
@@ -247,8 +304,10 @@ func TestPromptCommandsRegisterTargetFlags(t *testing.T) {
 				}
 				return ""
 			}
+			project := target.Flags().Lookup(cliflags.ProjectFlag)
 			assert.Equal(t, test.help, targetFlagHelp{
 				project: usage(cliflags.ProjectFlag), configKey: usage(configKeyFlag), key: usage(keyFlag),
+				projectDefault: project != nil && project.Annotations[projectDefaultAnnotation] != nil,
 			})
 			assert.NotContains(t, target.Example, "production/support/default --", "examples use target flags")
 		})
@@ -257,7 +316,8 @@ func TestPromptCommandsRegisterTargetFlags(t *testing.T) {
 
 // Sync flags come only from the command line. The shared ldcli validation
 // copies environment variables and configuration values into every flag, so
-// validatedArgs must undo that for the sync flags.
+// validatedArgs must undo that for the sync flags. The project is the
+// exception: it keeps the project configuration, as other commands do.
 func TestValidatedArgsKeepsSyncFlagsFromTheCommandLineOnly(t *testing.T) {
 	t.Cleanup(viper.Reset)
 	viper.Reset()
@@ -285,6 +345,99 @@ func TestValidatedArgsKeepsSyncFlagsFromTheCommandLineOnly(t *testing.T) {
 		assert.Equal(t, want != flag.DefValue, flag.Changed, name)
 	}
 	assert.Equal(t, "https://example.test", viper.GetString(cliflags.BaseURIFlag), "global flags keep environment values")
+}
+
+// The project configuration gives way to an argument that names a project
+// itself. An explicit --project stays, and the command then rejects the clash.
+func TestValidatedArgsDropsTheConfiguredProjectForASelectorOrTarget(t *testing.T) {
+	tests := map[string]struct {
+		path  []string
+		flags []string
+		args  []string
+		want  string
+	}{
+		"add with a selector":               {path: []string{"add"}, args: []string{"demo/support/default"}, want: ""},
+		"add with a selector and --project": {path: []string{"add"}, flags: []string{"--project", "from-flag"}, args: []string{"demo/support/default"}, want: "from-flag"},
+		"add without a selector":            {path: []string{"add"}, want: "from-environment"},
+		"detach with a selector":            {path: []string{"detach"}, args: []string{"demo/support/default"}, want: ""},
+		"attach with --to":                  {path: []string{"attach", "tool"}, flags: []string{"--to", "demo/support/default"}, args: []string{"search"}, want: ""},
+		"attach without --to":               {path: []string{"attach", "tool"}, args: []string{"search"}, want: "from-environment"},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(viper.Reset)
+			viper.Reset()
+			viper.SetEnvPrefix("LD")
+			viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+			viper.AutomaticEnv()
+			t.Setenv("LD_BASE_URI", "https://example.test")
+			t.Setenv("LD_OUTPUT", "json")
+			t.Setenv("LD_PROJECT", "from-environment")
+
+			command, _, err := NewPromptCmd(nil).Find(test.path)
+			require.NoError(t, err)
+			require.NoError(t, command.ParseFlags(test.flags))
+			require.NoError(t, command.Args(command, test.args))
+
+			assert.Equal(t, test.want, targetFilter(command).Project)
+		})
+	}
+}
+
+// The project configuration fills --project only on a command that uses the
+// project as a target. On a sync, --project is a filter, and an empty value
+// means the whole workspace.
+func TestValidatedArgsKeepsTheConfiguredProjectOnlyOnTargetCommands(t *testing.T) {
+	tests := map[string]struct {
+		path  []string
+		flags []string
+		want  string
+	}{
+		"prompts":      {path: nil, want: ""},
+		"watch":        {path: []string{"watch"}, want: ""},
+		"add":          {path: []string{"add"}, want: "from-environment"},
+		"link":         {path: []string{"link"}, flags: []string{"--file", "prompt.md"}, want: "from-environment"},
+		"detach":       {path: []string{"detach"}, want: "from-environment"},
+		"attach tool":  {path: []string{"attach", "tool"}, want: "from-environment"},
+		"attach skill": {path: []string{"attach", "skill"}, want: "from-environment"},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(viper.Reset)
+			viper.Reset()
+			viper.SetEnvPrefix("LD")
+			viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+			viper.AutomaticEnv()
+			t.Setenv("LD_BASE_URI", "https://example.test")
+			t.Setenv("LD_OUTPUT", "json")
+			t.Setenv("LD_PROJECT", "from-environment")
+
+			command, _, err := NewPromptCmd(nil).Find(test.path)
+			require.NoError(t, err)
+			require.NoError(t, command.ParseFlags(test.flags))
+			require.NoError(t, command.Args(command, nil))
+
+			assert.Equal(t, test.want, targetFilter(command).Project)
+		})
+	}
+}
+
+// --project on the command line wins over the project configuration.
+func TestValidatedArgsPrefersTheProjectFlagToTheConfiguration(t *testing.T) {
+	t.Cleanup(viper.Reset)
+	viper.Reset()
+	viper.SetEnvPrefix("LD")
+	viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+	viper.AutomaticEnv()
+	t.Setenv("LD_BASE_URI", "https://example.test")
+	t.Setenv("LD_OUTPUT", "json")
+	t.Setenv("LD_PROJECT", "from-environment")
+
+	command := NewPromptCmd(nil)
+	require.NoError(t, command.ParseFlags([]string{"--project", "from-flag"}))
+	require.NoError(t, command.Args(command, nil))
+
+	assert.Equal(t, "from-flag", targetFilter(command).Project)
 }
 
 func TestAttachSubcommandsAcceptOptionalKeyAndTarget(t *testing.T) {
@@ -358,4 +511,13 @@ func TestSyncJoinedPlaintextNamesEachLocation(t *testing.T) {
 	assert.NotContains(t, report.Message, "agents.py:4:12", "JSON keeps the location in its own fields")
 	require.Len(t, report.Problems, 1)
 	assert.Equal(t, 4, report.Problems[0].Line)
+}
+
+// Link takes the format from the file extension, so it has no --format flag.
+func TestLinkHasNoFormatFlag(t *testing.T) {
+	for _, kind := range []syncdomain.Kind{syncdomain.KindVariation, syncdomain.KindTool, syncdomain.KindSkill} {
+		command := newLinkCmd(nil, kind)
+		assert.Nil(t, command.Flags().Lookup("format"), "%s link has no --format", kind)
+		assert.NotContains(t, command.Example, "--format", "%s link examples", kind)
+	}
 }

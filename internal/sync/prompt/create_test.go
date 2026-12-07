@@ -766,7 +766,8 @@ func TestCreateVariationNeedsAModelConfigThatExists(t *testing.T) {
 
 	_, _, err := runScoped(t, root, api, syncprompt.Options{Scope: syncdomain.ScopePrompts, Action: action, Yes: true})
 
-	require.EqualError(t, err, `model config "llama" was not found`)
+	require.ErrorContains(t, err, `model config "llama" was not found in project "production"`)
+	require.ErrorContains(t, err, "--model-config-key takes a model config key, not a model name.")
 	requireOnlyReads(t, api.requests)
 	assert.NoDirExists(t, filepath.Join(root, syncdomain.RootDir))
 }

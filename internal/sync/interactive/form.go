@@ -78,14 +78,18 @@ type searchModel[T any] struct {
 	hasMore    bool
 	searching  bool
 	loading    bool
-	canceled   bool
-	selected   bool
-	value      T
-	err        error
+	// first is true until the first page arrives.
+	first    bool
+	canceled bool
+	selected bool
+	value    T
+	err      error
 }
 
 // SearchSelect presents one reusable selector whose search and pagination are
-// both backed by the catalog API. Pressing slash opens the search field.
+// both backed by the catalog API. Pressing slash opens the search field. The
+// first page loads inside the program, which shows a loading line until the
+// page arrives, so the screen is never empty between two selectors.
 func SearchSelect[T any](options SearchOptions[T]) (T, bool, error) {
 	var zero T
 	pageSize := options.PageSize
@@ -93,12 +97,7 @@ func SearchSelect[T any](options SearchOptions[T]) (T, bool, error) {
 		pageSize = 25
 	}
 
-	items, totalCount, err := options.Fetch("", pageSize, 0)
-	if err != nil {
-		return zero, false, err
-	}
-
-	model := newSearchModel(options, items, totalCount, pageSize)
+	model := newSearchModel(options, pageSize)
 	program := tea.NewProgram(
 		model,
 		tea.WithAltScreen(),
@@ -123,7 +122,9 @@ func SearchSelect[T any](options SearchOptions[T]) (T, bool, error) {
 	return result.value, false, nil
 }
 
-func newSearchModel[T any](options SearchOptions[T], items []T, totalCount, pageSize int) *searchModel[T] {
+// newSearchModel returns a selector that waits for its first page. Init
+// starts the fetch of that page.
+func newSearchModel[T any](options SearchOptions[T], pageSize int) *searchModel[T] {
 	input := textinput.New()
 	input.Prompt = "/ "
 	input.Placeholder = options.SearchPlaceholder
@@ -148,21 +149,19 @@ func newSearchModel[T any](options SearchOptions[T], items []T, totalCount, page
 		}
 	}
 
-	model := &searchModel[T]{
-		options:    options,
-		list:       selector,
-		input:      input,
-		items:      items,
-		pageSize:   pageSize,
-		totalCount: totalCount,
+	return &searchModel[T]{
+		options:  options,
+		list:     selector,
+		input:    input,
+		pageSize: pageSize,
+		loading:  true,
+		first:    true,
 	}
-	model.hasMore = len(items) == pageSize && (totalCount == 0 || len(items) < totalCount)
-	model.rebuildList(false)
-	return model
 }
 
+// Init fetches the first page. The view shows a loading line until it arrives.
 func (model *searchModel[T]) Init() tea.Cmd {
-	return nil
+	return model.fetch("", 0)
 }
 
 func (model *searchModel[T]) Update(message tea.Msg) (tea.Model, tea.Cmd) {
@@ -175,7 +174,9 @@ func (model *searchModel[T]) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		model.input.Width = max(1, min(message.Width-4, 76))
 	case tea.KeyMsg:
 		if model.loading {
-			if message.String() == "ctrl+c" {
+			// A slow or failing request must not trap the user, so escape
+			// cancels a load as it cancels the list.
+			if message.String() == "ctrl+c" || message.String() == "esc" {
 				model.canceled = true
 				return model, tea.Quit
 			}
@@ -202,7 +203,12 @@ func (model *searchModel[T]) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 
 func (model *searchModel[T]) View() string {
 	if model.loading {
-		return model.list.Styles.Title.Render(model.options.SelectTitle) + "\n\nSearching LaunchDarkly…\n"
+		status := "Searching LaunchDarkly…"
+		if model.first {
+			status = "Loading " + model.options.ItemName + "…"
+		}
+		return model.list.Styles.Title.Render(model.options.SelectTitle) + "\n\n" + status + "\n\n" +
+			lipgloss.NewStyle().Faint(true).Render("esc cancel") + "\n"
 	}
 	if model.searching {
 		return model.list.Styles.Title.Render(model.options.SearchTitle) + "\n\n" +
@@ -267,7 +273,7 @@ func (model *searchModel[T]) fetch(query string, offset int) tea.Cmd {
 }
 
 func (model *searchModel[T]) receivePage(page searchPage[T]) (tea.Model, tea.Cmd) {
-	model.loading = false
+	model.loading, model.first = false, false
 	if page.err != nil {
 		model.err = page.err
 		return model, tea.Quit
@@ -374,42 +380,6 @@ func selectChoice[T any](
 		return zero, canceled, err
 	}
 	return choices[selected].Value, false, nil
-}
-
-// MultiSelect asks the user to choose one or more values.
-func MultiSelect[T any](input io.Reader, output io.Writer, title, description string, choices []Choice[T]) ([]T, bool, error) {
-	if len(choices) == 0 {
-		return nil, false, nil
-	}
-
-	var selected []int
-	options := make([]huh.Option[int], len(choices))
-	for index, choice := range choices {
-		options[index] = huh.NewOption(choiceLabel(choice), index)
-	}
-
-	field := huh.NewMultiSelect[int]().
-		Title(title).
-		Description(description).
-		Options(options...).
-		Height(selectionHeight).
-		Value(&selected).
-		Validate(func(values []int) error {
-			if len(values) == 0 {
-				return errors.New("select at least one resource")
-			}
-			return nil
-		})
-	canceled, err := RunForm(input, output, field)
-	if err != nil || canceled {
-		return nil, canceled, err
-	}
-
-	values := make([]T, 0, len(selected))
-	for _, index := range selected {
-		values = append(values, choices[index].Value)
-	}
-	return values, false, nil
 }
 
 // RunForm runs fields with the shared sync theme and terminal streams.

@@ -3,6 +3,7 @@ package all
 import (
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -330,17 +331,21 @@ func FuzzPathIndexNeverPanics(f *testing.F) {
 
 func TestReferenceValidationUsesStableProblem(t *testing.T) {
 	id := syncdomain.VariationID("project", "config", "default")
-	tests := []syncdomain.Reference{
-		{Format: "python", Select: `agents[id="support"]`, Map: map[string]string{"prompt": "instructions"}},
-		{File: "agents.py", Format: "python", Map: map[string]string{"prompt": "instructions"}},
-		{File: "agents.py", Format: "python", Select: `agents[id="support"]`},
-		{File: "agents.py", Format: "python", Select: `agents[id="support"]`, Map: map[string]string{"description": "instructions"}},
+	tests := []struct {
+		reference syncdomain.Reference
+		code      syncdomain.ErrorCode
+	}{
+		{reference: syncdomain.Reference{Format: "python", Select: `agents[id="support"]`, Map: map[string]string{"prompt": "instructions"}}, code: syncdomain.ErrorInvalidReference},
+		// A missing select has its own code, so that link can read the file and name its paths.
+		{reference: syncdomain.Reference{File: "agents.py", Format: "python", Map: map[string]string{"prompt": "instructions"}}, code: syncdomain.ErrorSelectRequired},
+		{reference: syncdomain.Reference{File: "agents.json", Format: "json", Select: `agents[id="support"]`}, code: syncdomain.ErrorInvalidReference},
+		{reference: syncdomain.Reference{File: "agents.py", Format: "python", Select: `agents[id="support"]`, Map: map[string]string{"description": "instructions"}}, code: syncdomain.ErrorInvalidReference},
 	}
-	for _, reference := range tests {
-		_, err := adapter.NormalizeReference(id, reference)
+	for _, test := range tests {
+		_, err := adapter.NormalizeReference(id, test.reference)
 		problem, ok := syncdomain.ProblemFrom(err)
 		require.True(t, ok)
-		assert.Equal(t, syncdomain.ErrorInvalidReference, problem.Code)
+		assert.Equal(t, test.code, problem.Code)
 		assert.Equal(t, id.Label(), problem.Resource)
 	}
 }
@@ -355,4 +360,123 @@ func FuzzPathParserNeverPanics(f *testing.F) {
 	f.Fuzz(func(t *testing.T, value string) {
 		_ = adapter.ParsePath(value)
 	})
+}
+
+func TestNormalizeReferenceInfersTheFormatFromTheExtension(t *testing.T) {
+	variation := syncdomain.VariationID("project", "config", "default")
+	tool := syncdomain.ResourceID{Kind: syncdomain.KindTool, ProjectKey: "project", LookupKey: "tool"}
+	skill := syncdomain.ResourceID{Kind: syncdomain.KindSkill, ProjectKey: "project", LookupKey: "skill"}
+	tests := []struct {
+		id   syncdomain.ResourceID
+		file string
+		want string
+	}{
+		{variation, "agents/support.py", "python"},
+		{variation, "agents/support.ts", "typescript"},
+		{variation, "agents/support.tsx", "typescript"},
+		{variation, "agents/support.mts", "typescript"},
+		{variation, "agents/support.cts", "typescript"},
+		{variation, "agents/support.js", "javascript"},
+		{variation, "agents/support.jsx", "javascript"},
+		{variation, "agents/support.mjs", "javascript"},
+		{variation, "agents/support.cjs", "javascript"},
+		{variation, "prompts/support.md", "markdown"},
+		{variation, "prompts/support.markdown", "markdown"},
+		{variation, "prompts/SUPPORT.MD", "markdown"},
+		{variation, "prompts/support.json", "json"},
+		{variation, "prompts/support.yaml", "yaml"},
+		{variation, "prompts/support.yml", "yaml"},
+		{variation, "prompts/support.toml", "toml"},
+		{variation, ".agents/skills/refunds/SKILL.md", "markdown"},
+		{tool, "tools/server.ts", "typescript"},
+		{skill, ".agents/skills/refunds/SKILL.md", "agent-skill"},
+		{skill, "docs/refunds.md", "markdown"},
+	}
+	fields := map[syncdomain.Kind]string{
+		syncdomain.KindVariation: "prompt", syncdomain.KindTool: "description", syncdomain.KindSkill: "description",
+	}
+	for _, test := range tests {
+		t.Run(string(test.id.Kind)+" "+test.file, func(t *testing.T) {
+			reference, err := adapter.NormalizeReference(test.id, syncdomain.Reference{
+				File: test.file, Select: "$", Map: map[string]string{fields[test.id.Kind]: "value"},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, test.want, reference.Format)
+		})
+	}
+}
+
+func TestNormalizeReferenceKeepsAnExplicitFormat(t *testing.T) {
+	reference, err := adapter.NormalizeReference(syncdomain.VariationID("project", "config", "default"), syncdomain.Reference{
+		File: "prompts/support.md", Format: "json", Select: "$", Map: map[string]string{"prompt": "value"},
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "json", reference.Format)
+}
+
+func TestNormalizeReferenceRefusesAnUnknownExtension(t *testing.T) {
+	for _, file := range []string{"agents/prompt.txt", "agents/Makefile"} {
+		t.Run(file, func(t *testing.T) {
+			_, err := adapter.NormalizeReference(syncdomain.VariationID("project", "config", "default"), syncdomain.Reference{
+				File: file, Select: "$", Map: map[string]string{"prompt": "value"},
+			})
+
+			problem, ok := syncdomain.ProblemFrom(err)
+			require.True(t, ok, "%v", err)
+			assert.Equal(t, syncdomain.ErrorUnsupportedFormat, problem.Code)
+			assert.Equal(t, `cannot tell the format of "`+file+`" from its extension`, problem.Message)
+			assert.Equal(t, "Use a file with one of these extensions: "+
+				".cjs, .cts, .js, .json, .jsx, .markdown, .md, .mjs, .mts, .py, .toml, .ts, .tsx, .yaml, .yml.", problem.Suggestion)
+		})
+	}
+}
+
+// Only a skill can use a SKILL.md file, so only the problem of a skill names it.
+func TestUnknownExtensionNamesTheSkillFileOnlyForASkill(t *testing.T) {
+	tests := map[syncdomain.Kind]bool{
+		syncdomain.KindVariation: false,
+		syncdomain.KindTool:      false,
+		syncdomain.KindSkill:     true,
+	}
+	for kind, names := range tests {
+		t.Run(string(kind), func(t *testing.T) {
+			id := syncdomain.ResourceID{Kind: kind, ProjectKey: "project", LookupKey: "key"}
+			if kind == syncdomain.KindVariation {
+				id = syncdomain.VariationID("project", "config", "default")
+			}
+			_, err := adapter.NormalizeReference(id, syncdomain.Reference{File: "notes.txt"})
+
+			problem, ok := syncdomain.ProblemFrom(err)
+			require.True(t, ok, "%v", err)
+			assert.Equal(t, names, strings.Contains(problem.Suggestion, "A skill can also use a SKILL.md file."), problem.Suggestion)
+		})
+	}
+}
+
+// A format without a default map says which format needs the map, and gives
+// an example with the text field of the kind.
+func TestNormalizeReferenceNamesTheFormatThatNeedsAMap(t *testing.T) {
+	tests := []struct {
+		id     syncdomain.ResourceID
+		file   string
+		format string
+		field  string
+	}{
+		{id: syncdomain.VariationID("project", "config", "default"), file: "prompt.json", format: "json", field: "prompt"},
+		{id: syncdomain.VariationID("project", "config", "default"), file: "prompt.toml", format: "toml", field: "prompt"},
+		{id: syncdomain.ResourceID{Kind: syncdomain.KindTool, ProjectKey: "project", LookupKey: "tool"}, file: "tool.md", format: "markdown", field: "description"},
+		{id: syncdomain.ResourceID{Kind: syncdomain.KindSkill, ProjectKey: "project", LookupKey: "skill"}, file: "refunds.md", format: "markdown", field: "markdown"},
+	}
+	for _, test := range tests {
+		t.Run(test.file, func(t *testing.T) {
+			_, err := adapter.NormalizeReference(test.id, syncdomain.Reference{File: test.file})
+
+			problem, ok := syncdomain.ProblemFrom(err)
+			require.True(t, ok, "%v", err)
+			assert.Equal(t, syncdomain.ErrorInvalidReference, problem.Code)
+			assert.Equal(t, `map is required for format "`+test.format+`"`, problem.Message)
+			assert.Equal(t, "Pass --map, for example --map "+test.field+"=<path>.", problem.Suggestion)
+		})
+	}
 }

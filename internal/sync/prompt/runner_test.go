@@ -190,9 +190,9 @@ func TestValidateOptions(t *testing.T) {
 	require.ErrorContains(t, validateOptions(Options{
 		Scope: syncdomain.ScopePrompts,
 		Action: SourceLinkAction{
-			ID: syncdomain.VariationID("project", "config", "default"), File: "prompt.md",
+			ID: syncdomain.VariationID("project", "config", "default"), File: "prompt.txt",
 		},
-	}), "--format is required")
+	}), `cannot tell the format of "prompt.txt" from its extension`)
 	require.ErrorContains(t, validateOptions(Options{
 		Action: SyncAction{Watch: true, DryRun: true},
 	}), "watch does not support --dry-run")

@@ -770,7 +770,7 @@ func applyServerChange(
 		problem := syncdomain.NewProblem(
 			syncdomain.ErrorSyncVariationForbidden,
 			fmt.Sprintf("your role cannot write variation %q of AI Config %q in project %q", variationKey, configKey, projectKey),
-			fmt.Sprintf("Ask a LaunchDarkly admin to grant your role the syncAIConfigVariation action on the AI Config proj/%s:env/*:aiconfig/%s.", projectKey, configKey),
+			fmt.Sprintf("Ask a LaunchDarkly admin to grant your role the updateAIConfigVariation action on the AI Config proj/%s:env/*:aiconfig/%s.", projectKey, configKey),
 		).WithResource(resource.ID)
 		problem.Cause = writeErr
 		return nil, problem
