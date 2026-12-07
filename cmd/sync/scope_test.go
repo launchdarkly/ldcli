@@ -10,6 +10,8 @@ import (
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/launchdarkly/ldcli/cmd/cliflags"
 )
 
 // syncCommandFlags is the exact flag set of every sync command that runs. A
@@ -26,19 +28,19 @@ var syncCommandFlags = map[string][]string{
 	"sync prompts attach skill": {"conflict", "diff", "no-input", "project", "resolve", "to", "yes"},
 	"sync prompts detach":       {"archive", "config-key", "key", "no-input", "project", "yes"},
 	"sync prompts link": {
-		"config-key", "conflict", "diff", "file", "format", "key", "map",
+		"config-key", "conflict", "diff", "file", "key", "map",
 		"mode", "model-config-key", "no-input", "project", "resolve", "select", "upsert", "yes",
 	},
 	"sync tools":         {"conflict", "diff", "dry-run", "key", "no-input", "project", "yes"},
 	"sync tools watch":   {"conflict", "diff", "key", "no-input", "project", "yes"},
 	"sync tools add":     {"description", "diff", "dry-run", "json-schema", "key", "no-input", "project", "yes"},
 	"sync tools detach":  {"key", "no-input", "project", "yes"},
-	"sync tools link":    {"conflict", "diff", "file", "format", "key", "map", "no-input", "project", "select", "upsert", "yes"},
+	"sync tools link":    {"conflict", "diff", "file", "key", "map", "no-input", "project", "select", "upsert", "yes"},
 	"sync skills":        {"conflict", "diff", "dry-run", "key", "no-input", "project", "yes"},
 	"sync skills watch":  {"conflict", "diff", "key", "no-input", "project", "yes"},
 	"sync skills add":    {"content", "description", "diff", "dry-run", "key", "name", "no-input", "project", "yes"},
 	"sync skills detach": {"key", "no-input", "project", "yes"},
-	"sync skills link":   {"conflict", "diff", "file", "format", "key", "map", "no-input", "project", "select", "upsert", "yes"},
+	"sync skills link":   {"conflict", "diff", "file", "key", "map", "no-input", "project", "select", "upsert", "yes"},
 }
 
 func TestSyncCommandsHaveExactFlags(t *testing.T) {
@@ -57,7 +59,9 @@ func TestSyncCommandsHaveExactFlags(t *testing.T) {
 }
 
 // No sync flag takes its value from an LD_* environment variable or from the
-// ldcli configuration, in any sync command.
+// ldcli configuration, except --project on a command that uses the project as
+// a target: add, link, attach, and detach. On a sync, --project is a filter,
+// and the configuration must not narrow the sync.
 func TestSyncCommandsReadSyncFlagsOnlyFromTheCommandLine(t *testing.T) {
 	t.Cleanup(viper.Reset)
 	viper.Reset()
@@ -77,11 +81,17 @@ func TestSyncCommandsReadSyncFlagsOnlyFromTheCommandLine(t *testing.T) {
 		t.Setenv("LD_"+strings.ToUpper(strings.ReplaceAll(name, "-", "_")), "from-environment")
 	}
 
+	targets := map[string]bool{"add": true, "link": true, "detach": true}
 	for _, command := range runnableSyncCommands(NewSyncCmd(nil, nil)) {
 		require.NoError(t, command.ParseFlags(nil))
 		var args []string
 		require.NoError(t, command.Args(command, args), command.CommandPath())
+		isTarget := targets[command.Name()] || (command.Parent() != nil && command.Parent().Name() == "attach")
 		command.LocalNonPersistentFlags().VisitAll(func(flag *pflag.Flag) {
+			if flag.Name == cliflags.ProjectFlag && isTarget {
+				assert.Equal(t, "from-config", flag.Value.String(), "%s --project takes the project configuration", command.CommandPath())
+				return
+			}
 			assert.False(t, flag.Changed, "%s --%s", command.CommandPath(), flag.Name)
 		})
 	}

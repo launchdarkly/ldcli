@@ -27,6 +27,7 @@ const (
 	ErrorAttachmentDefinitionMissing ErrorCode = "attachment_definition_missing"
 	ErrorSyncSettingUnavailable      ErrorCode = "sync_setting_unavailable"
 	ErrorSyncVariationForbidden      ErrorCode = "sync_variation_forbidden"
+	ErrorSyncManifestForbidden       ErrorCode = "sync_manifest_forbidden"
 	ErrorVariationManagedInCode      ErrorCode = "variation_managed_in_code"
 	ErrorBindingStale                ErrorCode = "binding_stale"
 	ErrorStateChanged                ErrorCode = "state_changed"
@@ -36,6 +37,10 @@ const (
 	ErrorResourceDeleted             ErrorCode = "resource_deleted_in_launchdarkly"
 	ErrorPlaceholderAmbiguous        ErrorCode = "placeholder_translation_ambiguous"
 	ErrorImportUnresolved            ErrorCode = "import_unresolved"
+	ErrorModelConfigNotFound         ErrorCode = "model_config_not_found"
+	ErrorNoVariations                ErrorCode = "no_variations"
+	ErrorSelectRequired              ErrorCode = "select_required"
+	ErrorLocalFileMissing            ErrorCode = "local_file_missing"
 	// ErrorMultipleProblems reports several problems at once. The message
 	// has every problem, and the problems field has the structured ones.
 	ErrorMultipleProblems ErrorCode = "multiple_problems"

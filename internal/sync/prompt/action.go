@@ -59,7 +59,6 @@ type DetachAction struct {
 type SourceLinkAction struct {
 	ID     syncdomain.ResourceID
 	File   string
-	Format string
 	Select string
 	Map    map[string]string
 	// Upsert creates the resource in LaunchDarkly when it does not exist,
@@ -118,8 +117,6 @@ func (action SourceLinkAction) validate(scope syncdomain.Scope) error {
 		return fmt.Errorf("%s cannot link %s", scope, action.ID.Label())
 	case action.File == "":
 		return errors.New("--file is required")
-	case action.Format == "":
-		return errors.New("--format is required")
 	case syncdomain.ValidateKey(action.ID.ProjectKey) != nil:
 		return fmt.Errorf("invalid project key %q", action.ID.ProjectKey)
 	case syncdomain.ValidateKey(action.ID.LookupKey) != nil && action.ID.Kind != syncdomain.KindVariation:
@@ -143,8 +140,12 @@ func (action SourceLinkAction) validate(scope syncdomain.Scope) error {
 		return fmt.Errorf("invalid --model-config-key %q", action.ModelConfigKey)
 	}
 	_, err := syncadapter.NormalizeReference(action.ID, syncdomain.Reference{
-		File: action.File, Format: action.Format, Select: action.Select, Map: action.Map,
+		File: action.File, Select: action.Select, Map: action.Map,
 	})
+	if problem, ok := syncdomain.ProblemFrom(err); ok && problem.Code == syncdomain.ErrorSelectRequired {
+		// Link reads the file and names its paths in this problem.
+		return nil
+	}
 	return err
 }
 

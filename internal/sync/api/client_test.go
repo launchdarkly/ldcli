@@ -372,6 +372,9 @@ func TestClientUpdateVariation(t *testing.T) {
 	assert.NotContains(t, string(request.Body), `"mode"`)
 }
 
+// The API rejects an empty model config key with a 400, so a variation
+// without a model config leaves the field out and LaunchDarkly keeps its
+// value. The other owned fields are sent empty to clear them.
 func TestClientUpdateVariationSendsEmptyOwnedFieldsToClearThem(t *testing.T) {
 	transport := &recordingClient{}
 	client := NewClient(transport, "token", "https://example.com")
@@ -387,10 +390,10 @@ func TestClientUpdateVariationSendsEmptyOwnedFieldsToClearThem(t *testing.T) {
 	assert.JSONEq(t, `{
 		"name": "Helpful",
 		"instructions": "",
-		"modelConfigKey": "",
 		"model": {},
 		"outputFormat": {}
 	}`, string(transport.Requests[0].Body))
+	assert.NotContains(t, string(transport.Requests[0].Body), `"modelConfigKey"`)
 }
 
 func TestClientUpdateCompletionVariationOmitsAgentFields(t *testing.T) {

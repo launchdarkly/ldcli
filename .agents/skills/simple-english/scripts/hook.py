@@ -218,10 +218,12 @@ def post_edit(harness, event):
 
 
 def stop(harness, event):
+    if event.get("stop_hook_active"):
+        return 0
     problems = reply_problems(event.get("last_assistant_message") or "")
     if problems:
-        message = "simple-english reply check: " + ", ".join(problems) + ". Answer in prose."
-        print(json.dumps({"systemMessage": message}))
+        reason = "simple-english reply check: " + ", ".join(problems) + ". Rewrite your last reply in prose."
+        print(json.dumps({"decision": "block", "reason": reason}))
     return 0
 
 
