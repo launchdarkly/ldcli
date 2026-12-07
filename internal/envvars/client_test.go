@@ -82,6 +82,18 @@ func TestDoSendsHeaders(t *testing.T) {
 	assert.Equal(t, "/api/v2/projects/my%20proj/environments/prod%2Fx/variables", gotPath)
 }
 
+func TestRevealSendsJSONContentType(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+		assert.Equal(t, int64(0), r.ContentLength)
+		_, _ = w.Write([]byte(`{"key":"API_KEY","value":"synthetic"}`))
+	})
+
+	_, err := c.Reveal(context.Background(), "demo", "production", "API_KEY")
+	require.NoError(t, err)
+}
+
 func TestDoRefusesRedirects(t *testing.T) {
 	var redirectTargetCalled bool
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -205,7 +205,7 @@ func (c *Client) do(ctx context.Context, method, requestURL string, body, out an
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("LD-API-Version", resources.APIVersion)
 	req.Header.Set("User-Agent", fmt.Sprintf("launchdarkly-cli/v%s", c.cliVersion))
-	if body != nil {
+	if body != nil || method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
 	}
 
