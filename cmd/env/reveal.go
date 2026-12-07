@@ -56,7 +56,7 @@ func runReveal(cmd *cobra.Command, key, version string) error {
 	}
 
 	if cliflags.GetOutputKind(cmd) == "json" {
-		return writeJSON(cmd.OutOrStdout(), v)
+		return writeJSON(cmd, v)
 	}
 	if isTerminal(cmd.OutOrStdout()) && hasTerminalControl(v.Value) {
 		fmt.Fprintln(cmd.ErrOrStderr(), "The value has control characters. ldcli shows it quoted. To get the raw value, send the output to a pipe or a file.")
