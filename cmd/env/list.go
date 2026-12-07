@@ -7,6 +7,7 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -90,7 +91,7 @@ func displayValue(v envvars.Variable) string {
 		if v.Value == nil {
 			return ""
 		}
-		if strings.ContainsAny(*v.Value, "\t\r\n") {
+		if hasControl(*v.Value) {
 			return fmt.Sprintf("%q", *v.Value)
 		}
 		return *v.Value
@@ -99,4 +100,10 @@ func displayValue(v envvars.Variable) string {
 	default:
 		return "(hidden)"
 	}
+}
+
+// hasControl reports whether s has a control character, such as a newline or
+// a terminal escape sequence.
+func hasControl(s string) bool {
+	return strings.IndexFunc(s, unicode.IsControl) >= 0
 }

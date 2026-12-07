@@ -145,6 +145,17 @@ func TestList(t *testing.T) {
 		assert.NotContains(t, r.stdout, "secret-value")
 	})
 
+	t.Run("escapes control characters in plain values", func(t *testing.T) {
+		f := newFakeServer(t)
+		f.seed("demo", "production", "BANNER", "plain", "a\x1b[2Jb\nc")
+
+		r := runEnv(t, "", append([]string{"env", "list"}, targetArgs(f, adminToken, "production")...)...)
+
+		require.NoError(t, r.err)
+		assert.NotContains(t, r.stdout, "\x1b")
+		assert.Contains(t, r.stdout, `"a\x1b[2Jb\nc"`)
+	})
+
 	t.Run("environments are separate", func(t *testing.T) {
 		f := newFakeServer(t)
 		f.seed("demo", "production", "LOG_LEVEL", "plain", "info")
