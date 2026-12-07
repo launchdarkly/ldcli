@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -84,16 +86,48 @@ func runSet(cmd *cobra.Command, key, version string) error {
 	return nil
 }
 
+// maxPromptBytes is the longest line that a terminal can read in one line. A
+// terminal can drop the bytes after this limit without an error.
+const maxPromptBytes = 4095
+
+// readHidden reads one line from the terminal and does not show it. If the
+// user presses Ctrl+C, it shows the input again before ldcli exits.
+func readHidden(fd int) ([]byte, error) {
+	state, err := term.GetState(fd)
+	if err != nil {
+		return nil, err
+	}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	done := make(chan struct{})
+	defer func() {
+		signal.Stop(signals)
+		close(done)
+	}()
+	go func() {
+		select {
+		case <-signals:
+			_ = term.Restore(fd, state)
+			os.Exit(130)
+		case <-done:
+		}
+	}()
+	return term.ReadPassword(fd)
+}
+
 // readValue reads the value from stdin. If stdin is a terminal, it asks for
 // the value and does not show what the user types.
 func readValue(cmd *cobra.Command) (string, error) {
 	in := cmd.InOrStdin()
 	if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
 		fmt.Fprint(cmd.ErrOrStderr(), "Value (input is hidden): ")
-		b, err := term.ReadPassword(int(f.Fd()))
+		b, err := readHidden(int(f.Fd()))
 		fmt.Fprintln(cmd.ErrOrStderr())
 		if err != nil {
 			return "", errors.NewError("could not read the value from the terminal")
+		}
+		if len(b) >= maxPromptBytes {
+			return "", errors.NewError("the value is too long for the prompt. Send the value on stdin with a pipe")
 		}
 		return string(b), nil
 	}
