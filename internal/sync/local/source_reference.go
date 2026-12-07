@@ -28,6 +28,15 @@ func (definition SourceDefinition) ID() syncdomain.ResourceID {
 	return syncdomain.ResourceID{}
 }
 
+// Reference returns the reference that the definition compiled from, with
+// its map explicit.
+func (definition SourceDefinition) Reference() Reference {
+	if definition.Variation != nil {
+		return *definition.Variation.Source
+	}
+	return *definition.Attachment.Source
+}
+
 // CompileSource compiles a proposed reference without writing its descriptor.
 func CompileSource(repositoryRoot string, id syncdomain.ResourceID, reference Reference) (SourceDefinition, error) {
 	bundle, err := ReadSourceBundle(repositoryRoot, reference)
@@ -154,6 +163,12 @@ func compileSource(id syncdomain.ResourceID, reference Reference, bundle syncada
 		return SourceDefinition{}, publicationProblem(
 			reference.File, "source is generated, vendored, or minified", "Link the authored source file.", nil,
 		)
+	}
+	// A descriptor of a code format can leave out the map. The resolved
+	// reference carries it, so that later steps read an explicit map.
+	reference, err := syncadapter.ResolveReference(bundle, id, reference)
+	if err != nil {
+		return SourceDefinition{}, err
 	}
 	projection, indexedSelections, err := syncadapter.ParseSourceWithSelections(bundle, id, reference)
 	if err != nil {

@@ -35,6 +35,10 @@ func (adapter ecmaScriptAdapter) Inspect(bundle adapter.SourceBundle) (*adapter.
 
 func (ecmaScriptAdapter) Defaults(syncdomain.Kind) (string, map[string]string) { return "", nil }
 
+// SelectsStrings marks TypeScript and JavaScript as formats whose select can
+// pick a plain string.
+func (ecmaScriptAdapter) SelectsStrings() {}
+
 func (adapter ecmaScriptAdapter) Dependencies(document adapter.Document) ([]string, error) {
 	tree, err := code.ParseTree(document, typeScriptLanguage(document.Path, adapter.typed))
 	if err != nil {

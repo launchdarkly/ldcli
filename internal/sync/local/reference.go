@@ -30,7 +30,7 @@ func definitionConflict(id syncdomain.ResourceID, message string) error {
 
 // NewSourceReference validates an external source and its mapping.
 func NewSourceReference(
-	repositoryRoot, workingDirectory, file, format, selectPath string,
+	repositoryRoot, workingDirectory, file, selectPath string,
 	fieldMap map[string]string,
 ) (Reference, error) {
 	if file == "" {
@@ -62,7 +62,7 @@ func NewSourceReference(
 
 	relative, _ := filepath.Rel(root, target)
 	reference := Reference{
-		File: filepath.ToSlash(relative), Format: format, Select: selectPath, Map: fieldMap,
+		File: filepath.ToSlash(relative), Select: selectPath, Map: fieldMap,
 	}
 	if _, err := resolveSourcePath(root, reference.File); err != nil {
 		return Reference{}, err

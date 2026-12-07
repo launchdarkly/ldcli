@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -313,6 +314,65 @@ func TestCatalogClientModelConfigsRejectsInvalidResponse(t *testing.T) {
 	_, err := client.ModelConfigs("project")
 
 	require.ErrorContains(t, err, "decode model configs response")
+}
+
+// modelConfigVersionPage returns count versions, newest first, from the
+// version first down.
+func modelConfigVersionPage(first, count int) []ModelConfig {
+	versions := make([]ModelConfig, count)
+	for index := range versions {
+		version := first - index
+		versions[index] = ModelConfig{Key: "claude", ID: fmt.Sprintf("claude-%d", version), Version: version}
+	}
+	return versions
+}
+
+// The versions of a model config come in pages of at most 100. The client
+// reads pages until it has every version.
+func TestCatalogClientModelConfigVersionsReadsEveryPage(t *testing.T) {
+	full, last := modelConfigVersionPage(101, 100), modelConfigVersionPage(1, 1)
+	transport := &recordingClient{Responses: [][]byte{
+		mustCatalogJSON(t, Page[ModelConfig]{Items: full, TotalCount: 101}),
+		mustCatalogJSON(t, Page[ModelConfig]{Items: last, TotalCount: 101}),
+	}}
+
+	versions, err := NewClient(transport, "token", "https://example.com").ModelConfigVersions("project", "claude")
+
+	require.NoError(t, err)
+	assert.Equal(t, append(full, last...), versions)
+	require.Len(t, transport.Requests, 2)
+	for index, offset := range []string{"0", "100"} {
+		request := transport.Requests[index]
+		assert.Equal(t, "GET", request.Method)
+		assert.Equal(t, "https://example.com/api/v2/projects/project/ai-configs/model-configs/claude/versions", request.Path)
+		assert.Equal(t, "100", request.Query.Get("limit"))
+		assert.Equal(t, offset, request.Query.Get("offset"))
+	}
+}
+
+// A response without totalCount still reads every page. A page shorter than
+// the limit is the last one.
+func TestCatalogClientModelConfigVersionsReadsEveryPageWithoutATotalCount(t *testing.T) {
+	full, last := modelConfigVersionPage(150, 100), modelConfigVersionPage(50, 50)
+	transport := &recordingClient{Responses: [][]byte{
+		mustCatalogJSON(t, Page[ModelConfig]{Items: full}),
+		mustCatalogJSON(t, Page[ModelConfig]{Items: last}),
+	}}
+
+	versions, err := NewClient(transport, "token", "https://example.com").ModelConfigVersions("project", "claude")
+
+	require.NoError(t, err)
+	assert.Len(t, versions, 150)
+	assert.Equal(t, 1, versions[len(versions)-1].Version, "the oldest version is on the second page")
+	require.Len(t, transport.Requests, 2)
+}
+
+func TestCatalogClientModelConfigVersionsReturnsRequestError(t *testing.T) {
+	client := NewClient(&recordingClient{Err: errors.New("unavailable")}, "token", "https://example.com")
+
+	_, err := client.ModelConfigVersions("project", "claude")
+
+	require.ErrorContains(t, err, `list versions of model config "claude" in project "project": unavailable`)
 }
 
 func mustCatalogJSON(t *testing.T, value any) []byte {

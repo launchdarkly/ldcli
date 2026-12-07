@@ -157,6 +157,21 @@ func missingTargetFlags(options Options) string {
 	}
 }
 
+// noVariations returns the problem of a config without variations. It names
+// the commands that create the first variation.
+func noVariations(projectKey, configKey string) *syncdomain.Problem {
+	target := fmt.Sprintf("--project %s --config-key %s --key <variation-key>", projectKey, configKey)
+	return syncdomain.NewProblem(
+		syncdomain.ErrorNoVariations,
+		fmt.Sprintf("config %q in project %q has no variations to pull", configKey, projectKey),
+		"To create a variation from a file in your code, run ldcli sync prompts link "+target+
+			" --file <file> --upsert. "+
+			"A Markdown file needs no other flags. "+
+			"For the flags of other files, run ldcli sync prompts link --help. "+
+			"To create one in LaunchDarkly, run ldcli sync prompts add "+target+" with --model-config-key and --content.",
+	)
+}
+
 // promptForVariations asks the user for a project, a config, and one or more
 // variations. ProjectKey and ConfigKey skip their questions. The bool result
 // is true when the user cancels.
@@ -179,7 +194,7 @@ func promptForVariations(options Options) ([]synclocal.VariationFile, bool, erro
 		return nil, canceled, err
 	}
 	if len(config.Variations) == 0 {
-		return nil, false, fmt.Errorf("config %q has no prompt variations", config.Key)
+		return nil, false, noVariations(project.Key, config.Key)
 	}
 
 	choices, existingCount, err := variationChoices(options.Store, project.Key, config)
