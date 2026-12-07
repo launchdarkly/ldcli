@@ -66,3 +66,15 @@ func (c *Client) Reveal(ctx context.Context, projectKey, environmentKey, key str
 	}
 	return v, nil
 }
+
+// Resolve returns the values of all variables in an environment, by key.
+// LaunchDarkly includes secret values, so a caller must not print them.
+func (c *Client) Resolve(ctx context.Context, projectKey, environmentKey string) (map[string]string, error) {
+	var res struct {
+		Variables map[string]string `json:"variables"`
+	}
+	if _, err := c.do(ctx, http.MethodPost, c.environmentPath(projectKey, environmentKey, "resolved-variables"), nil, &res); err != nil {
+		return nil, err
+	}
+	return res.Variables, nil
+}
