@@ -22,7 +22,7 @@ const RouteSelector = () => {
   const currentPath = location.pathname === '/' ? '/ui' : location.pathname;
   const currentOption = options.find((option) => option.key === currentPath);
 
-  const handleSelectionChange = (key: React.Key) => {
+  const handleSelectionChange = (key: React.Key | null) => {
     if (typeof key === 'string') {
       window.location.href = key;
     }
