@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -65,6 +66,28 @@ func TestSourcePathFailuresUseStableCodes(t *testing.T) {
 			assert.Equal(t, test.code, problem.Code)
 		})
 	}
+}
+
+// A missing field lists the paths at its level. A key that is not an
+// identifier is quoted, and the list stops at maxListedPaths.
+func TestPathNotFoundListsThePathsAtItsLevel(t *testing.T) {
+	items := make([]*Node, 0, maxListedPaths+2)
+	for index := range maxListedPaths + 2 {
+		items = append(items, &Node{Fields: map[string]*Node{"id": {Value: fmt.Sprintf("p%02d", index)}}})
+	}
+	root := &Node{Fields: map[string]*Node{
+		"my-key":  {Value: "text"},
+		"empty":   {Collection: true},
+		"prompts": {Items: items},
+	}}
+
+	_, err := root.Resolve("missing")
+
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, `Update the select or map path. Paths at this level: ["my-key"], `+
+		`prompts[id="p00"], prompts[id="p01"], prompts[id="p02"], prompts[id="p03"], prompts[id="p04"], `+
+		`prompts[id="p05"], prompts[id="p06"], prompts[id="p07"], prompts[id="p08"], and 3 more.`, problem.Suggestion)
 }
 
 func TestBuildProjectionAcceptsAllMappedFieldTypes(t *testing.T) {

@@ -130,6 +130,30 @@ func TestPromptForVariationsSkipsTheQuestionsThatFlagsAnswer(t *testing.T) {
 	assert.Empty(t, files, "every variation of the config is already synced")
 }
 
+// A config without variations gives nothing to pull. The problem names the
+// two commands that create the first variation.
+func TestPromptForVariationsNamesTheCreateCommandsOfAConfigWithoutVariations(t *testing.T) {
+	catalog := &noSearchCatalog{config: syncapi.Config{Key: "config", Mode: syncdomain.VariationModeAgent}}
+
+	_, _, err := promptForVariations(Options{
+		Catalog: catalog, Store: synclocal.NewStore(t.TempDir()), Input: bytes.NewBuffer(nil), Output: bytes.NewBuffer(nil),
+		ProjectKey: "project", ConfigKey: "config",
+	})
+
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok, "error: %v", err)
+	assert.Equal(t, syncdomain.ErrorNoVariations, problem.Code)
+	assert.Equal(t, `config "config" in project "project" has no variations to pull`, problem.Message)
+	assert.Equal(t, "To create a variation from a file in your code, run "+
+		"ldcli sync prompts link --project project --config-key config --key <variation-key> "+
+		"--file <file> --upsert. "+
+		"A Markdown file needs no other flags. "+
+		"For the flags of other files, run ldcli sync prompts link --help. "+
+		"To create one in LaunchDarkly, run "+
+		"ldcli sync prompts add --project project --config-key config --key <variation-key> with --model-config-key and --content.",
+		problem.Suggestion)
+}
+
 // noSearchCatalog fails when a question searches projects or configs.
 type noSearchCatalog struct {
 	config syncapi.Config

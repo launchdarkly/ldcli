@@ -1702,3 +1702,56 @@ func TestSourceSnapshotResolvesANameOnce(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "old", string(data))
 }
+
+func TestDescriptorWithoutMapSyncsAStringConstant(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "eval.py", `BASE_PROMPT = "Help with orders."
+`)
+	writeTestFile(t, root, ".launchdarkly/project/configs/support/default.ref.yaml", `formatVersion: 1
+file: eval.py
+format: python
+select: 'constants[id="BASE_PROMPT"]'
+`)
+
+	resources, err := CompileWorkspace(root)
+	require.NoError(t, err)
+	require.Len(t, resources, 1)
+	assert.Equal(t, "Help with orders.", resources[0].Variation.Instructions)
+	require.NotNil(t, resources[0].Source)
+	assert.Equal(t, map[string]string{"prompt": "$"}, resources[0].Source.Map)
+
+	prompt := "Help with orders and shipping."
+	_, err = NewStore(root).ReplaceSources([]SourceReplacement{{
+		ID: resources[0].ID(), Reference: *resources[0].Source,
+		Projection: syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: &prompt},
+	}})
+	require.NoError(t, err)
+	content, err := os.ReadFile(filepath.Join(root, "eval.py"))
+	require.NoError(t, err)
+	assert.Equal(t, "BASE_PROMPT = \"Help with orders and shipping.\"\n", string(content))
+}
+
+// A descriptor without a map still guards its constant against an edit
+// through another descriptor.
+func TestReplaceSourcesKeepsABindingWithoutAMap(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "app/agent.py", "from agents import Agent\nfrom .prompts import PROMPT\nagent = Agent(instructions=PROMPT, model=\"gpt-5\")\n")
+	writeTestFile(t, root, "app/prompts.py", "PROMPT = \"Original\"\n")
+	variationID := syncdomain.VariationID("project", "support", "default")
+	variationReference := Reference{File: "app/agent.py", Format: "python", Select: `agents[id="agent"]`, Map: map[string]string{"prompt": "instructions"}}
+	writeDescriptorForTest(t, root, variationID, variationReference)
+	otherID := syncdomain.VariationID("project", "support", "other")
+	writeDescriptorForTest(t, root, otherID, Reference{
+		File: "app/prompts.py", Format: "python", Select: `constants[id="PROMPT"]`,
+	})
+
+	_, err := NewStore(root).ReplaceSources([]SourceReplacement{{
+		ID: variationID, Reference: variationReference,
+		Projection: syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: stringPointer("Updated")},
+	}})
+
+	require.ErrorContains(t, err, otherID.Label())
+	shared, err := os.ReadFile(filepath.Join(root, "app", "prompts.py"))
+	require.NoError(t, err)
+	assert.Equal(t, "PROMPT = \"Original\"\n", string(shared))
+}

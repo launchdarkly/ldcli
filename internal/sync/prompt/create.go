@@ -242,6 +242,10 @@ func (runner Runner) applyCreate(
 	switch {
 	case err == nil:
 		_ = notes.Printf("Note: Created %s.\n", path)
+	case len(outcomes) == 0:
+		// The apply stopped before its first write, so nothing reached
+		// LaunchDarkly and the file must go.
+		return remove(err)
 	case len(outcomes) == 1 && outcomes[0].Status == OutcomeFailed && !syncapi.MutationMayHaveSucceeded(err):
 		return remove(err)
 	}

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -77,7 +78,7 @@ func (root *Node) resolve(text, scope string) (*Node, []indexedResolution, error
 			return nil, nil, syncdomain.NewProblem(
 				syncdomain.ErrorPathNotFound,
 				fmt.Sprintf("field %q was not found", step.key),
-				"Update the select or map path.",
+				"Update the select or map path."+pathsAt(current),
 			)
 		}
 		current = next
@@ -141,6 +142,52 @@ func (root *Node) resolve(text, scope string) (*Node, []indexedResolution, error
 		}
 	}
 	return current, indexes, nil
+}
+
+// maxListedPaths is the most paths that a path problem lists.
+const maxListedPaths = 10
+
+// pathsAt names the paths that start at node, for a path problem. A
+// collection gives a selector for each item that has an id, and an empty
+// collection gives no path.
+func pathsAt(node *Node) string {
+	paths := pathList(node)
+	if paths == "" {
+		return ""
+	}
+	return " Paths at this level: " + paths + "."
+}
+
+// pathList joins the paths that start at node, at most maxListedPaths of them.
+func pathList(node *Node) string {
+	var paths []string
+	for _, key := range slices.Sorted(maps.Keys(node.Fields)) {
+		name := key
+		if !isBareKey(key) {
+			name = fmt.Sprintf("[%q]", key)
+		}
+		field := node.Fields[key]
+		if !field.IsCollection() {
+			paths = append(paths, name)
+			continue
+		}
+		for _, item := range field.Items {
+			if id, ok := item.Fields["id"]; ok {
+				if text, ok := id.Value.(string); ok {
+					paths = append(paths, fmt.Sprintf("%s[id=%q]", name, text))
+				}
+			}
+		}
+	}
+	if len(paths) == 0 {
+		return ""
+	}
+	more := ""
+	if len(paths) > maxListedPaths {
+		more = fmt.Sprintf(", and %d more", len(paths)-maxListedPaths)
+		paths = paths[:maxListedPaths]
+	}
+	return strings.Join(paths, ", ") + more
 }
 
 // indexedSelections records the identity of each indexed item, so that a
