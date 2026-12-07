@@ -11,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/launchdarkly/ldcli/internal/resources"
 )
 
 func TestParseBaseURI(t *testing.T) {
@@ -75,7 +77,7 @@ func TestDoSendsHeaders(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, status)
 	assert.Equal(t, "test-token", got.Get("Authorization"))
-	assert.Equal(t, APIVersion, got.Get("LD-API-Version"))
+	assert.Equal(t, resources.APIVersion, got.Get("LD-API-Version"))
 	assert.Equal(t, "launchdarkly-cli/vtest-version", got.Get("User-Agent"))
 	assert.Equal(t, "/api/v2/projects/my%20proj/environments/prod%2Fx/variables", gotPath)
 }

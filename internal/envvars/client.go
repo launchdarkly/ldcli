@@ -20,12 +20,11 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/launchdarkly/ldcli/internal/resources"
 )
 
 const (
-	// APIVersion is the LaunchDarkly API version that the client sends.
-	APIVersion = "20240415"
-
 	// DefaultTimeout is the maximum time for one request.
 	DefaultTimeout = 30 * time.Second
 
@@ -204,7 +203,7 @@ func (c *Client) do(ctx context.Context, method, requestURL string, body, out an
 	}
 	req.Header.Set("Authorization", c.accessToken)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("LD-API-Version", APIVersion)
+	req.Header.Set("LD-API-Version", resources.APIVersion)
 	req.Header.Set("User-Agent", fmt.Sprintf("launchdarkly-cli/v%s", c.cliVersion))
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
