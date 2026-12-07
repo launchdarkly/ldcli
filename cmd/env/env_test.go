@@ -18,3 +18,10 @@ func TestEnvCmdIsRegistered(t *testing.T) {
 	assert.Contains(t, string(out), "--project")
 	assert.Contains(t, string(out), "--environment")
 }
+
+func TestEnvCmdShowsHelpWithoutAccessToken(t *testing.T) {
+	out, err := cmd.CallCmd(t, cmd.APIClients{}, analytics.NoopClientFn{}.Tracker(), []string{"env"})
+
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "Manage environment variables and secrets")
+}

@@ -32,6 +32,12 @@ Each variable has a kind:
 Every command needs --project and --environment. The commands do not read them
 from the configuration file, so that you always name the environment.`,
 		Args: cobra.NoArgs,
+		// The group only shows help, so it does not need an access token.
+		PreRun: func(cmd *cobra.Command, _ []string) {
+			if f := cmd.Flags().Lookup(cliflags.AccessTokenFlag); f != nil {
+				delete(f.Annotations, cobra.BashCompOneRequiredFlag)
+			}
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return cmd.Help()
 		},
