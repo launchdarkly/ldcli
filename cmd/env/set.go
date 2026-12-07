@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -86,8 +87,8 @@ func runSet(cmd *cobra.Command, key, version string) error {
 	return nil
 }
 
-// maxPromptBytes is the longest line that a terminal can read in one line. A
-// terminal can drop the bytes after this limit without an error.
+// maxPromptBytes is the longest line that a Unix terminal can read in one
+// line. The terminal can drop the bytes after this limit without an error.
 const maxPromptBytes = 4095
 
 // readHidden reads one line from the terminal and does not show it. If the
@@ -126,7 +127,7 @@ func readValue(cmd *cobra.Command) (string, error) {
 		if err != nil {
 			return "", errors.NewError("could not read the value from the terminal")
 		}
-		if len(b) >= maxPromptBytes {
+		if runtime.GOOS != "windows" && len(b) >= maxPromptBytes {
 			return "", errors.NewError("the value is too long for the prompt. Send the value on stdin with a pipe")
 		}
 		return string(b), nil
