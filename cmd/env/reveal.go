@@ -3,9 +3,14 @@ package env
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"strings"
+	"unicode"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"github.com/launchdarkly/ldcli/cmd/cliflags"
 	"github.com/launchdarkly/ldcli/internal/envvars"
@@ -53,6 +58,24 @@ func runReveal(cmd *cobra.Command, key, version string) error {
 	if cliflags.GetOutputKind(cmd) == "json" {
 		return writeJSON(cmd.OutOrStdout(), v)
 	}
+	if isTerminal(cmd.OutOrStdout()) && hasTerminalControl(v.Value) {
+		fmt.Fprintln(cmd.ErrOrStderr(), "The value has control characters. ldcli shows it quoted. To get the raw value, send the output to a pipe or a file.")
+		fmt.Fprintf(cmd.OutOrStdout(), "%q\n", v.Value)
+		return nil
+	}
 	fmt.Fprintln(cmd.OutOrStdout(), v.Value)
 	return nil
+}
+
+func isTerminal(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	return ok && term.IsTerminal(int(f.Fd()))
+}
+
+// hasTerminalControl reports whether s has a control character that can change
+// the state of a terminal. Newlines and tabs are safe.
+func hasTerminalControl(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool {
+		return r != '\n' && r != '\t' && unicode.IsControl(r)
+	}) >= 0
 }
