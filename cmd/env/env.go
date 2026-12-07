@@ -42,6 +42,10 @@ from the configuration file, so that you always name the environment.`,
 			return cmd.Help()
 		},
 		PersistentPreRun: func(cmd *cobra.Command, _ []string) {
+			// The bare group shows help, and the help function sends its own event.
+			if !cmd.HasParent() || cmd.Parent().Name() != "env" {
+				return
+			}
 			tracker := analyticsTrackerFn(
 				viper.GetString(cliflags.AccessTokenFlag),
 				viper.GetString(cliflags.BaseURIFlag),
