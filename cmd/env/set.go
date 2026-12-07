@@ -76,6 +76,9 @@ func runSet(cmd *cobra.Command, key, version string) error {
 		return errors.NewError(err.Error())
 	}
 
+	if cliflags.GetOutputKind(cmd) != "json" {
+		warnFieldsIgnored(cmd)
+	}
 	if cliflags.GetOutputKind(cmd) == "json" {
 		return writeJSON(cmd, v)
 	}

@@ -48,6 +48,9 @@ func runList(cmd *cobra.Command, version string) error {
 	}
 
 	out := cmd.OutOrStdout()
+	if cliflags.GetOutputKind(cmd) != "json" {
+		warnFieldsIgnored(cmd)
+	}
 	if cliflags.GetOutputKind(cmd) == "json" {
 		if items == nil {
 			items = []envvars.Variable{}
@@ -112,4 +115,11 @@ func displayValue(v envvars.Variable) string {
 // a terminal escape sequence.
 func hasControl(s string) bool {
 	return strings.IndexFunc(s, unicode.IsControl) >= 0
+}
+
+// warnFieldsIgnored tells the user that --fields applies only to JSON output.
+func warnFieldsIgnored(cmd *cobra.Command) {
+	if len(cliflags.GetFields(cmd)) > 0 {
+		fmt.Fprintln(cmd.ErrOrStderr(), "note: --fields is only supported with JSON output; ignoring")
+	}
 }

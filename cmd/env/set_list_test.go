@@ -197,6 +197,17 @@ func TestList(t *testing.T) {
 		assert.Equal(t, []map[string]any{{"key": "LOG_LEVEL", "kind": "plain"}}, got.Items)
 	})
 
+	t.Run("plaintext output warns that --fields is ignored", func(t *testing.T) {
+		f := newFakeServer(t)
+		f.seed("demo", "production", "LOG_LEVEL", "plain", "info")
+
+		r := runEnv(t, "", append([]string{"env", "list", "--fields", "key"}, targetArgs(f, adminToken, "production")...)...)
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stdout, "LOG_LEVEL")
+		assert.Contains(t, r.stderr, "--fields is only supported with JSON output")
+	})
+
 	t.Run("empty environment shows how to add a variable", func(t *testing.T) {
 		f := newFakeServer(t)
 
