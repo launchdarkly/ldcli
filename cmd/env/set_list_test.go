@@ -183,6 +183,20 @@ func TestList(t *testing.T) {
 		assert.Equal(t, "info", got.Items[0]["value"])
 	})
 
+	t.Run("json output keeps only --fields", func(t *testing.T) {
+		f := newFakeServer(t)
+		f.seed("demo", "production", "LOG_LEVEL", "plain", "info")
+
+		r := runEnv(t, "", append([]string{"env", "list", "--output", "json", "--fields", "key,kind"}, targetArgs(f, adminToken, "production")...)...)
+
+		require.NoError(t, r.err)
+		var got struct {
+			Items []map[string]any `json:"items"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(r.stdout), &got))
+		assert.Equal(t, []map[string]any{{"key": "LOG_LEVEL", "kind": "plain"}}, got.Items)
+	})
+
 	t.Run("empty environment shows how to add a variable", func(t *testing.T) {
 		f := newFakeServer(t)
 

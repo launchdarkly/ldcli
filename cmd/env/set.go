@@ -74,7 +74,7 @@ func runSet(cmd *cobra.Command, key, version string) error {
 	}
 
 	if cliflags.GetOutputKind(cmd) == "json" {
-		return writeJSON(cmd.OutOrStdout(), v)
+		return writeJSON(cmd, v)
 	}
 	action := "Updated"
 	if created {

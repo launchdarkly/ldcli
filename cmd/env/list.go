@@ -3,7 +3,6 @@ package env
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/launchdarkly/ldcli/cmd/cliflags"
 	"github.com/launchdarkly/ldcli/internal/envvars"
 	"github.com/launchdarkly/ldcli/internal/errors"
+	"github.com/launchdarkly/ldcli/internal/output"
 )
 
 func newListCmd(version string) *cobra.Command {
@@ -52,7 +52,7 @@ func runList(cmd *cobra.Command, version string) error {
 		if items == nil {
 			items = []envvars.Variable{}
 		}
-		return writeJSON(out, map[string]any{"items": items})
+		return writeJSON(cmd, map[string]any{"items": items})
 	}
 
 	if len(items) == 0 {
@@ -75,12 +75,18 @@ func formatTime(ms int64) string {
 	return time.UnixMilli(ms).UTC().Format(time.RFC3339)
 }
 
-func writeJSON(out io.Writer, v any) error {
+// writeJSON writes v as JSON. It keeps only the fields in --fields, if set.
+func writeJSON(cmd *cobra.Command, v any) error {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return errors.NewError("could not encode the output")
 	}
-	_, err = fmt.Fprintln(out, string(b))
+	if fields := cliflags.GetFields(cmd); len(fields) > 0 {
+		if b, err = output.FilterFields(b, fields); err != nil {
+			return errors.NewError("could not encode the output")
+		}
+	}
+	_, err = fmt.Fprintln(cmd.OutOrStdout(), string(b))
 	return err
 }
 
