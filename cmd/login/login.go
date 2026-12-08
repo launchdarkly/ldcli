@@ -17,20 +17,34 @@ import (
 	"github.com/launchdarkly/ldcli/internal/resources"
 )
 
+const neverExpiresFlag = "never-expires"
+
 func NewLoginCmd(client resources.UnauthenticatedClient) *cobra.Command {
+	return newLoginCmd(client, browser.OpenURL)
+}
+
+func newLoginCmd(client resources.UnauthenticatedClient, openURL func(string) error) *cobra.Command {
 	cmd := cobra.Command{
-		Long:  "",
-		RunE:  run(client),
+		Long: `Log in to your LaunchDarkly account to set up the CLI.
+
+Without --never-expires, the token's expiration follows your organization's settings. If your organization has no expiration settings, the token does not expire.`,
+		RunE:  run(client, openURL),
 		Short: "Log in to your LaunchDarkly account to set up the CLI",
 		Use:   "login",
 	}
+	cmd.Flags().Bool(neverExpiresFlag, false, "Create a token that never expires. Your organization may require tokens to expire; if so, login fails and you can run it again without this flag.")
 
 	return &cmd
 }
 
-func run(client resources.UnauthenticatedClient) func(*cobra.Command, []string) error {
+func run(client resources.UnauthenticatedClient, openURL func(string) error) func(*cobra.Command, []string) error {
 	return func(cmd *cobra.Command, args []string) error {
 		if ok, err := config.AccessTokenIsSet(viper.GetViper().ConfigFileUsed()); !ok {
+			return err
+		}
+
+		neverExpires, err := cmd.Flags().GetBool(neverExpiresFlag)
+		if err != nil {
 			return err
 		}
 
@@ -55,7 +69,7 @@ func run(client resources.UnauthenticatedClient) func(*cobra.Command, []string) 
 		b.WriteString("If your browser does not open automatically, you can paste the above URL into your browser.")
 		fmt.Fprintln(cmd.OutOrStdout(), b.String())
 
-		_ = browser.OpenURL(fullURL)
+		_ = openURL(fullURL)
 
 		deviceAuthorizationToken, err := login.FetchToken(
 			client,
@@ -63,6 +77,7 @@ func run(client resources.UnauthenticatedClient) func(*cobra.Command, []string) 
 			viper.GetString(cliflags.BaseURIFlag),
 			login.TokenInterval,
 			login.MaxFetchTokenAttempts,
+			neverExpires,
 		)
 		if err != nil {
 			return err
