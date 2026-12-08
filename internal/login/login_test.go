@@ -65,34 +65,48 @@ func TestFetchDeviceAuthorization(t *testing.T) {
 }
 
 func TestFetchToken(t *testing.T) {
-	t.Run("with a token response", func(t *testing.T) {
-		minimalDuration := 1 * time.Microsecond
-		minimalAttempts := 1
-		input, _ := json.Marshal(map[string]string{
-			"deviceCode": "test-device-code",
-		})
-		output, _ := json.Marshal(map[string]string{
-			"accessToken": "test-access-token",
-		})
-		mockClient := mockClient{}
-		mockClient.On(
-			"MakeUnauthenticatedRequest",
-			"POST",
-			"http://test.com/internal/device-authorization/token",
-			input,
-		).Return(output, nil)
-
-		result, err := login.FetchToken(
-			&mockClient,
-			"test-device-code",
-			"http://test.com",
-			minimalDuration,
-			minimalAttempts,
-		)
-
-		require.NoError(t, err)
-		assert.Equal(t, "test-access-token", result)
+	neverExpiresBody, err := json.Marshal(map[string]any{
+		"deviceCode":   "test-device-code",
+		"neverExpires": true,
 	})
+	require.NoError(t, err)
+
+	tests := map[string]struct {
+		neverExpires bool
+		body         []byte
+	}{
+		"with a token response": {
+			body: []byte(`{"deviceCode":"test-device-code"}`),
+		},
+		"with a token that never expires": {
+			neverExpires: true,
+			body:         neverExpiresBody,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			mockClient := mockClient{}
+			mockClient.On(
+				"MakeUnauthenticatedRequest",
+				"POST",
+				"http://test.com/internal/device-authorization/token",
+				tt.body,
+			).Return([]byte(`{"accessToken":"test-access-token"}`), nil).Once()
+
+			result, err := login.FetchToken(
+				&mockClient,
+				"test-device-code",
+				"http://test.com",
+				time.Microsecond,
+				1,
+				tt.neverExpires,
+			)
+
+			require.NoError(t, err)
+			assert.Equal(t, "test-access-token", result)
+			mockClient.AssertExpectations(t)
+		})
+	}
 }
 
 func TestFetchToken_WithError(t *testing.T) {
@@ -112,6 +126,10 @@ func TestFetchToken_WithError(t *testing.T) {
 			errCode:     "expired_token",
 			expectedErr: "Your request has expired. Please try logging in again.",
 		},
+		"with an expiry required response": {
+			errCode:     "expiry_required",
+			expectedErr: "Your organization requires CLI tokens to expire. Run ldcli login again without --never-expires.",
+		},
 		"with an error response": {
 			errCode:     "error_code",
 			expectedErr: "We cannot complete your request: error message",
@@ -121,9 +139,14 @@ func TestFetchToken_WithError(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			minimalDuration := 1 * time.Microsecond
 			minimalAttempts := 1
-			input, _ := json.Marshal(map[string]string{
+			neverExpires := tt.errCode == "expiry_required"
+			payload := map[string]any{
 				"deviceCode": "test-device-code",
-			})
+			}
+			if neverExpires {
+				payload["neverExpires"] = true
+			}
+			input, _ := json.Marshal(payload)
 			output, _ := json.Marshal(map[string]string{
 				"code":    tt.errCode,
 				"message": "error message",
@@ -143,6 +166,7 @@ func TestFetchToken_WithError(t *testing.T) {
 				"http://test.com",
 				minimalDuration,
 				minimalAttempts,
+				neverExpires,
 			)
 
 			assert.EqualError(t, err, tt.expectedErr)

@@ -67,6 +67,7 @@ func FetchToken(
 	baseURI string,
 	interval time.Duration,
 	maxAttempts int,
+	neverExpires bool,
 ) (string, error) {
 	var attempts int
 	for {
@@ -77,6 +78,7 @@ func FetchToken(
 			client,
 			deviceCode,
 			baseURI,
+			neverExpires,
 		)
 		if err == nil {
 			return deviceAuthorizationToken.AccessToken, nil
@@ -97,6 +99,8 @@ func FetchToken(
 			return "", errors.NewError("Your request has been denied.")
 		case "expired_token":
 			return "", errors.NewError("Your request has expired. Please try logging in again.")
+		case "expiry_required":
+			return "", errors.NewError("Your organization requires CLI tokens to expire. Run ldcli login again without --never-expires.")
 		default:
 			return "", errors.NewErrorWrapped(fmt.Sprintf("We cannot complete your request: %s", e.Message), err)
 		}
@@ -108,11 +112,14 @@ func fetchToken(
 	client resources.UnauthenticatedClient,
 	deviceCode string,
 	baseURI string,
+	neverExpires bool,
 ) (DeviceAuthorizationToken, error) {
 	path := fmt.Sprintf("%s/internal/device-authorization/token", baseURI)
-	body, _ := json.Marshal(map[string]string{
-		"deviceCode": deviceCode,
-	})
+	payload := map[string]any{"deviceCode": deviceCode}
+	if neverExpires {
+		payload["neverExpires"] = true
+	}
+	body, _ := json.Marshal(payload)
 	res, err := client.MakeUnauthenticatedRequest("POST", path, body)
 	if err != nil {
 		return DeviceAuthorizationToken{}, err
