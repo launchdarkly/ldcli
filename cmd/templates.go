@@ -20,6 +20,7 @@ Commands:
   {{rpad "signup" 29}} Create a new LaunchDarkly account
   {{rpad "dev-server" 29}} Run a development server to serve flags locally
   {{rpad "sync" 29}} Synchronize local resources with LaunchDarkly
+  {{rpad "env" 29}} Manage environment variables and secrets for an environment
   {{rpad "aws-devops-agent" 29}} Set up the AWS DevOps Agent in your AWS account
 
 Common resource commands:
