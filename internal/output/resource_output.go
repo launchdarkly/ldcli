@@ -214,6 +214,12 @@ func NewCmdOutputError(err error, outputKind string) error {
 	return errs.NewError(CmdOutputError(outputKind, err))
 }
 
+// FilterFields keeps only the given top-level fields of a JSON object. For a
+// list with "items", it keeps the fields of each item.
+func FilterFields(input []byte, fields []string) ([]byte, error) {
+	return filterFields(input, fields)
+}
+
 func filterFields(input []byte, fields []string) ([]byte, error) {
 	fieldSet := make(map[string]bool, len(fields))
 	for _, f := range fields {

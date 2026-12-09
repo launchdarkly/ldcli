@@ -26,6 +26,11 @@ func TestValidateValue(t *testing.T) {
 	err = ValidateValue("hunter2\x00")
 	assert.Error(t, err)
 	assert.NotContains(t, err.Error(), "hunter2")
+
+	err = ValidateValue("hunter2\xff")
+	assert.Error(t, err)
+	assert.NotContains(t, err.Error(), "hunter2")
+	assert.NoError(t, ValidateValue("héllo wörld"))
 }
 
 func TestValidateKind(t *testing.T) {

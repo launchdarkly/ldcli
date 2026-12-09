@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -41,6 +42,9 @@ func ValidateValue(value string) error {
 	}
 	if strings.ContainsRune(value, 0) {
 		return errors.New("the value contains a NUL character")
+	}
+	if !utf8.ValidString(value) {
+		return errors.New("the value is not valid UTF-8 text")
 	}
 	return nil
 }
