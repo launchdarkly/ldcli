@@ -426,7 +426,10 @@ See each command's help for details on how to use the generated script.`, rootCm
 		outcome = analytics.HELP
 	case err != nil:
 		outcome = analytics.ERROR
-		fmt.Fprintln(os.Stderr, err.Error())
+		// The child command of "ldcli env run" already printed its own errors.
+		if !errors.As(err, new(*envcmd.ExitError)) {
+			fmt.Fprintln(os.Stderr, err.Error())
+		}
 	default:
 		outcome = analytics.SUCCESS
 	}
@@ -453,6 +456,10 @@ See each command's help for details on how to use the generated script.`, rootCm
 	// Exit after the completed event is sent. os.Exit stops the process
 	// immediately, so an earlier exit lost the error event.
 	if outcome == analytics.ERROR {
+		var exitErr *envcmd.ExitError
+		if errors.As(err, &exitErr) {
+			os.Exit(exitErr.Code)
+		}
 		os.Exit(1)
 	}
 }

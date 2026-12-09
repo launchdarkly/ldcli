@@ -120,6 +120,44 @@ ldcli observability keys --project default --product-type logs --key service_nam
 
 These commands print compact text by default, also when stdout is not a terminal. To get the full records as JSON, use `--json`. If `aggregate` shows a sample factor, the values are estimates. For exact counts, use a shorter time range.
 
+### Environment Variable Commands
+
+The `env` commands store environment variables and secrets in one LaunchDarkly environment. These commands are a hackathon preview. They work only on the `hackathon/env-vars` branch, and LaunchDarkly must have the `enable-environment-variables-api` flag on.
+
+To install the preview, run one of these commands:
+
+```sh-session
+go install github.com/launchdarkly/ldcli@hackathon/env-vars
+go build -o ldcli-hack .
+```
+
+Each variable has a kind. A plain value is visible to all users who can view the environment. A sensitive value is hidden, but a user with permission can reveal it. A secret value is never shown. Only `ldcli env run` gets it.
+
+Every command needs `--project` and `--environment`. The `set` command reads the value only from stdin:
+
+```sh-session
+printf 'postgres://demo-prod' | ldcli env set DATABASE_URL --kind secret --project demo --environment production
+printf 'sk-demo-123' | ldcli env set API_KEY --kind sensitive --project demo --environment production
+printf 'info' | ldcli env set LOG_LEVEL --kind plain --project demo --environment production
+ldcli env list --project demo --environment production
+ldcli env reveal API_KEY --project demo --environment production
+```
+
+#### Use the variables in CI
+
+The `ldcli env run` command gets all values of an environment and runs a command with them in its environment. ldcli runs the command directly, not in a shell. ldcli removes `LD_ACCESS_TOKEN` from the environment of the command, and it writes no values to disk. If the command fails, ldcli exits with the same exit code.
+
+```sh-session
+export LD_ACCESS_TOKEN=<service-token>
+ldcli env run --project demo --environment production -- ./examples/env/check-env.sh
+```
+
+The script [`examples/env/check-env.sh`](examples/env/check-env.sh) checks the three demo variables and prints only `OK: 3 values loaded`.
+
+In CI, use a service token with a custom role that allows only `resolveEnvironmentVariables` on one environment. That token cannot list or reveal values, and it cannot read other environments. The command that you run gets the secret values. ldcli cannot stop that command from printing them, so do not print the environment in CI logs.
+
+A user who can write variables can change what CI runs, for example with `PATH`. Give write access only to users who can deploy code.
+
 ### Resource Commands
 
 Resource commands mirror the LaunchDarkly API and make requests for a given resource. To see a full list of resources supported by the CLI, enter `ldcli --help` into your terminal.
