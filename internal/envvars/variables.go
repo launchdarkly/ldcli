@@ -50,3 +50,19 @@ func (v Variable) WithoutProtectedValue() Variable {
 	}
 	return v
 }
+
+// RevealedVariable is the response of a reveal request.
+type RevealedVariable struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+// Reveal returns the value of a sensitive variable. LaunchDarkly refuses the
+// request for other kinds.
+func (c *Client) Reveal(ctx context.Context, projectKey, environmentKey, key string) (RevealedVariable, error) {
+	var v RevealedVariable
+	if _, err := c.do(ctx, http.MethodPost, c.environmentPath(projectKey, environmentKey, "variables", key, "reveal"), nil, &v); err != nil {
+		return RevealedVariable{}, err
+	}
+	return v, nil
+}

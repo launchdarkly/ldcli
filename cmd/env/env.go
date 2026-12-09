@@ -62,6 +62,7 @@ from the configuration file, so that you always name the environment.`,
 	cmd.AddCommand(
 		newSetCmd(version),
 		newListCmd(version),
+		newRevealCmd(version),
 	)
 
 	cmd.PersistentFlags().String(cliflags.ProjectFlag, "", projectFlagDescription)
