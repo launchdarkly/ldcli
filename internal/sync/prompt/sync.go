@@ -129,6 +129,9 @@ func (runner Runner) runWorkspaceSyncWithSource(
 		// content, even when a later step such as the lock write failed.
 		err = errors.Join(err, prepared.Rollback(workspace.local))
 	}
+	if err == nil && prepared != nil {
+		writeRuntimeHint(options.ErrorOutput, options.OutputKind, prepared.ID, prepared.Reference)
+	}
 	return err
 }
 
