@@ -5274,12 +5274,13 @@ func TestSettingFlipToPushStillPlansTheLinkedToolRow(t *testing.T) {
 		},
 	}
 
-	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
+	// LaunchDarkly changed after the last sync, so only --force pushes.
+	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json", "--force")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"tool search update_local", "variation support/default update_server"}, planRows(t, stdout),
 		"the flipped push plans a row for its linked tool")
 
-	_, _, err = runPrompt(t, root, api, "--yes")
+	_, _, err = runPrompt(t, root, api, "--yes", "--force")
 
 	require.NoError(t, err)
 	assert.Equal(t, "Baseline tool", *api.tools["search"].Description, "the server-canonical tool is not published")
@@ -5426,15 +5427,15 @@ func assertEmptyPromptStoppedTheRun(t *testing.T, api *directAPI, stdout, stderr
 	assert.Contains(t, output, "the prompt selected from agents.py is empty")
 }
 
-// A code-canonical setting turns a pull into a push after the plan checked
-// the push. The empty prompt is still refused.
+// A code-canonical setting with --force turns a pull into a push after the
+// plan checked the push. The empty prompt is still refused.
 func TestCodeCanonicalPushOfAnEmptyLinkedPromptStopsTheRun(t *testing.T) {
 	root, api := writeEmptyLinkedPrompt(t, "")
 	api.directions = map[string]syncdomain.SyncDirection{
 		"variation:support/default": syncdomain.SyncDirectionCodeCanonical,
 	}
 
-	stdout, stderr, err := runPrompt(t, root, api, "--yes")
+	stdout, stderr, err := runPrompt(t, root, api, "--yes", "--force")
 
 	assertEmptyPromptStoppedTheRun(t, api, stdout, stderr, err)
 }

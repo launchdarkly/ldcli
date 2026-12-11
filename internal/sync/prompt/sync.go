@@ -68,6 +68,12 @@ func (runner Runner) runWorkspaceSyncWithSource(
 	}
 
 	interactive := runner.interactive(options)
+	// A resource that LaunchDarkly has a newer version for blocks the sync.
+	// Stop before the conflict questions, because the answers cannot apply.
+	if reviewed.plan.hasServerNewer() {
+		_, err := reviewAndConfirmPlan(options, reviewed.plan, interactive)
+		return err
+	}
 	conflicts, err := resolveConflicts(options, reviewed.plan, options.Input, interactive, watched)
 	switch {
 	case err != nil:

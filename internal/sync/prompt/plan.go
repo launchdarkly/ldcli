@@ -98,6 +98,10 @@ type PlannedResource struct {
 	// directionOverride is true when the LaunchDarkly sync setting of the
 	// resource chose the side that wins, instead of the three-way comparison.
 	directionOverride bool
+	// serverNewer is true when the repository owns the resource, but
+	// LaunchDarkly changed after the last sync of this working copy. The row
+	// is a conflict that only --force resolves.
+	serverNewer bool
 	// createsConfig is true when the create of the variation also creates
 	// its config, because LaunchDarkly has none.
 	createsConfig bool
@@ -793,6 +797,12 @@ func (plan Plan) HasChanges() bool {
 	})
 }
 
+// hasServerNewer reports whether a resource that the repository owns has a
+// newer version in LaunchDarkly than the last sync of this working copy.
+func (plan Plan) hasServerNewer() bool {
+	return slices.ContainsFunc(plan.Resources, func(resource PlannedResource) bool { return resource.serverNewer })
+}
+
 // BlockingError returns one error for each conflict or invalid resource, in
 // plan order. A plan row shows only the first clause of an error, so this
 // error carries the full message of every row.
@@ -801,7 +811,11 @@ func (plan Plan) BlockingError() error {
 	for _, resource := range plan.Resources {
 		switch resource.Action {
 		case ActionConflict:
-			blocking = append(blocking, fmt.Errorf("cannot sync conflicted resource %s", resource.ID.Label()))
+			if resource.Problem != nil {
+				blocking = append(blocking, fmt.Errorf("cannot sync %s: %w", resource.ID.Label(), resource.Problem))
+			} else {
+				blocking = append(blocking, fmt.Errorf("cannot sync conflicted resource %s", resource.ID.Label()))
+			}
 		case ActionError:
 			if resource.Problem != nil {
 				blocking = append(blocking, fmt.Errorf("cannot sync %s: %w", resource.ID.Label(), resource.Problem))

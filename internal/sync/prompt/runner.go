@@ -30,6 +30,9 @@ type syncWorkspace struct {
 	local synclocal.Store
 	// baselines keeps the sync.lock file and the remote manifest.
 	baselines syncmanifest.Baselines
+	// force pushes a resource that the repository owns even when
+	// LaunchDarkly changed after the last sync of this working copy.
+	force bool
 }
 
 // Runner runs the prompt sync commands. Tests replace its function fields.
@@ -74,6 +77,7 @@ func (runner Runner) Run(options Options) error {
 		root:      resolved.Root,
 		local:     local,
 		baselines: syncmanifest.NewBaselineStore(syncmanifest.NewStore(runner.api(options), resolved.Source), local),
+		force:     options.Force,
 	}
 
 	switch action := options.Action.(type) {
