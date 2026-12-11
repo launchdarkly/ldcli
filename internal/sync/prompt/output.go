@@ -470,6 +470,8 @@ func planReason(resource PlannedResource) string {
 		return "same as LaunchDarkly"
 	case resource.Action == ActionRemoveManifest:
 		return "gone on both sides"
+	case resource.serverNewer:
+		return "LaunchDarkly has a newer version"
 	case resource.Action == ActionConflict:
 		return "changed on both sides"
 	case resource.Action == ActionError:
@@ -701,6 +703,8 @@ func staleSuggestion(resource PlannedResource) string {
 	switch {
 	case !resource.SyncedElsewhere:
 		return ""
+	case resource.serverNewer:
+		return "Run git pull to get the other change, and then run sync again. To overwrite the change, pass --force."
 	case resource.Action == ActionUpdateLocal:
 		return "If the other working copy pushed its change to Git, run git pull before you sync. " +
 			"Then your sync.lock does not get a merge conflict."

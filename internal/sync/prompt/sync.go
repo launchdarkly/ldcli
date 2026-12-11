@@ -68,6 +68,12 @@ func (runner Runner) runWorkspaceSyncWithSource(
 	}
 
 	interactive := runner.interactive(options)
+	// A resource that LaunchDarkly has a newer version for blocks the sync.
+	// Stop before the conflict questions, because the answers cannot apply.
+	if reviewed.plan.hasServerNewer() {
+		_, err := reviewAndConfirmPlan(options, reviewed.plan, interactive)
+		return err
+	}
 	conflicts, err := resolveConflicts(options, reviewed.plan, options.Input, interactive, watched)
 	switch {
 	case err != nil:
@@ -122,6 +128,9 @@ func (runner Runner) runWorkspaceSyncWithSource(
 		// descriptor stays, because LaunchDarkly or the source has the new
 		// content, even when a later step such as the lock write failed.
 		err = errors.Join(err, prepared.Rollback(workspace.local))
+	}
+	if err == nil && prepared != nil {
+		writeRuntimeHint(options.ErrorOutput, options.OutputKind, prepared.ID, prepared.Reference)
 	}
 	return err
 }

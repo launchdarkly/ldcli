@@ -124,3 +124,52 @@ func TestCLILinkRefusesAnUnknownExtensionWithoutFormat(t *testing.T) {
 	assert.NotContains(t, err.Error(), "SKILL.md", "only a skill can use a SKILL.md file")
 	assert.NoFileExists(t, filepath.Join(root, ".launchdarkly", "production", "configs", "support", "default.ref.yaml"))
 }
+
+// After a link, the plain output names the AI SDK call that the app needs at
+// runtime. JSON output stays machine readable and has no hint.
+func TestCLILinkNamesTheRuntimeCallOnlyInPlainOutput(t *testing.T) {
+	for name, test := range map[string]struct {
+		arguments []string
+		want      bool
+	}{
+		"plaintext": {[]string{"--output", "plaintext"}, true},
+		"JSON":      {[]string{"--output", "json"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := initRepository(t)
+			require.NoError(t, os.WriteFile(filepath.Join(root, "agents.py"),
+				[]byte("from agents import Agent\nsupport = Agent(instructions=\"Local text\")\n"), 0o644))
+			server := variation("Server")
+			api := &directAPI{
+				variation: &server,
+				directions: map[string]syncdomain.SyncDirection{
+					"variation:support/default": syncdomain.SyncDirectionCodeCanonical,
+				},
+			}
+			arguments := append([]string{
+				"link",
+				"--file", "agents.py",
+				"--select", `agents[id="support"]`,
+				"--map", "prompt=instructions",
+				"--project", "production",
+				"--config-key", "support",
+				"--key", "default",
+				"--yes", "--no-input",
+			}, test.arguments...)
+
+			stdout, notes, err := runPrompt(t, root, api, arguments...)
+
+			require.NoError(t, err)
+			assert.Equal(t, "Local text", api.variation.Instructions)
+			call := `await resolve_openai_agent(agent, key="support", context=context, linked_variation="default")`
+			if !test.want {
+				assert.NotContains(t, stdout+notes, "resolve_openai_agent")
+				return
+			}
+			assert.Contains(t, notes, "Note: Your app must call the AI SDK at runtime")
+			assert.Contains(t, notes, "\n  "+call+"\n")
+			assert.Contains(t, notes, "That API is a draft")
+			assert.NotContains(t, stdout, call)
+		})
+	}
+}

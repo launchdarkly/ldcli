@@ -29,6 +29,7 @@ const (
 	diffFlag           = "diff"
 	dryRunFlag         = "dry-run"
 	fileFlag           = "file"
+	forceFlag          = "force"
 	jsonSchemaFlag     = "json-schema"
 	keyFlag            = "key"
 	modeFlag           = "mode"
@@ -50,6 +51,7 @@ func NewPromptCmd(client resources.Client) *cobra.Command {
 		Short: "Synchronize local prompt variations with LaunchDarkly",
 		Long: "Bootstrap local prompt variations from LaunchDarkly, add more variations, or synchronize changes using the LaunchDarkly manifest. " +
 			"Sync rechecks state before every write, rerun sync after a change. " +
+			staleCheckoutHelp + " " +
 			"Tool and skill files that no prompt variation uses are not in this plan. Use ldcli sync all, ldcli sync tools, or ldcli sync skills to sync them.",
 		Example: `  # Preview synchronization changes
   ldcli sync prompts --dry-run
@@ -61,7 +63,10 @@ func NewPromptCmd(client resources.Client) *cobra.Command {
   ldcli sync prompts --yes --no-input
 
   # Sync one config, and prefer local changes when conflicts occur
-  ldcli sync prompts --project production --config-key support --yes --conflict=local`,
+  ldcli sync prompts --project production --config-key support --yes --conflict=local
+
+  # Replace a newer LaunchDarkly version of a variation that the repository owns
+  ldcli sync prompts --project production --config-key support --key default --force`,
 		Args: validatedArgs(cobra.NoArgs),
 		RunE: runCommand(client, syncdomain.ScopePrompts, buildSyncAction),
 	}
@@ -107,6 +112,7 @@ func runCommand(client resources.Client, scope syncdomain.Scope, buildAction act
 		yes, _ := cmd.Flags().GetBool(yesFlag)
 		noInput, _ := cmd.Flags().GetBool(noInputFlag)
 		diff, _ := cmd.Flags().GetBool(diffFlag)
+		force, _ := cmd.Flags().GetBool(forceFlag)
 		outputKind := cliflags.GetOutputKind(cmd)
 
 		err = syncprompt.NewRunner(client).Run(syncprompt.Options{
@@ -117,6 +123,7 @@ func runCommand(client resources.Client, scope syncdomain.Scope, buildAction act
 			Scope:            scope,
 			Action:           action,
 			ConflictPolicy:   policy,
+			Force:            force,
 			Yes:              yes,
 			NoInput:          noInput,
 			Diff:             diff,
@@ -374,9 +381,20 @@ func addApplyFlags(cmd *cobra.Command, scope syncdomain.Scope, dryRun bool) {
 	if scope == syncdomain.ScopePrompts {
 		cmd.Flags().StringArray(resolveFlag, nil, "Resolve one variation conflict (project-key/config-key/variation-key=choice)")
 	}
+	cmd.Flags().Bool(forceFlag, false, forceFlagHelp)
 	cmd.Flags().Bool(yesFlag, false, "Apply changes without confirmation")
 	cmd.Flags().Bool(noInputFlag, false, "Fail instead of prompting for missing input")
 }
+
+// staleCheckoutHelp explains the stale checkout check of a sync.
+const staleCheckoutHelp = "A resource that the repository owns pushes only if LaunchDarkly has not changed it since the last sync of this working copy. " +
+	"If LaunchDarkly has a newer version, for example from a sync on another branch, sync reports a conflict and writes nothing. " +
+	"Pull the latest changes from Git and run sync again, or pass --force to replace the LaunchDarkly version."
+
+// forceFlagHelp describes --force. --conflict and --resolve do not apply to
+// a resource that the repository owns, because its side is always local.
+const forceFlagHelp = "Push a resource that the repository owns, even if LaunchDarkly changed it after the last sync of this working copy. " +
+	"The push replaces the LaunchDarkly version."
 
 // targetFlagHelp is the help text of the target flags of one command. An
 // empty text leaves out its flag.

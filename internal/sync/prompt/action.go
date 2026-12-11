@@ -201,6 +201,10 @@ type Options struct {
 	// Action is the operation to run. A nil action is a SyncAction.
 	Action         CommandAction
 	ConflictPolicy ConflictPolicy
+	// Force pushes a resource that the repository owns even when
+	// LaunchDarkly changed after the last sync of this working copy. Without
+	// it, sync reports a conflict for that resource and writes nothing.
+	Force bool
 	// Yes applies the plan without a confirmation prompt.
 	Yes bool
 	// NoInput makes each prompt for missing input an error.

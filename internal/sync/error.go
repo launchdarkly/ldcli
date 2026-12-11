@@ -41,6 +41,7 @@ const (
 	ErrorNoVariations                ErrorCode = "no_variations"
 	ErrorSelectRequired              ErrorCode = "select_required"
 	ErrorLocalFileMissing            ErrorCode = "local_file_missing"
+	ErrorLaunchDarklyNewer           ErrorCode = "launchdarkly_newer"
 	// ErrorMultipleProblems reports several problems at once. The message
 	// has every problem, and the problems field has the structured ones.
 	ErrorMultipleProblems ErrorCode = "multiple_problems"

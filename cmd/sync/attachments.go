@@ -78,7 +78,8 @@ func attachmentScopeLong(kind syncdomain.AttachmentKind) string {
 	}
 	return fmt.Sprintf("Synchronize local %[1]s files with LaunchDarkly. A %[1]s syncs on its own, also when no prompt variation uses it. "+
 		"To create a %[1]s, run sync %[1]ss add with %[4]s, or %[2]s.%[3]s "+
-		"Sync rechecks state before every write. If the state changed, run sync again.", kind, upsert, name, createFlag(kind))
+		"Sync rechecks state before every write. If the state changed, run sync again. "+
+		staleCheckoutHelp, kind, upsert, name, createFlag(kind))
 }
 
 // attachmentAddLong is the description of sync tools add or sync skills add.

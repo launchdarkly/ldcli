@@ -178,7 +178,7 @@ func (runner Runner) createResource(
 	}
 	reviewed := workspaceState{projectKeys: []string{row.ID.ProjectKey}, plan: Plan{Scope: options.Scope, Resources: []PlannedResource{row}}}
 	// The review sees the ownership that the apply reads again.
-	if err := applySourceDirections(client, reviewed.plan.Resources); err != nil {
+	if err := applySourceDirections(client, reviewed.plan.Resources, options.Force); err != nil {
 		return err
 	}
 	if options.dryRun() {

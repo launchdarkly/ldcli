@@ -51,6 +51,12 @@ var linkExamples = map[syncdomain.Kind]string{
     --yes --no-input`,
 }
 
+// linkRuntimeHelp tells the user what the app needs after a link of a prompt
+// variation.
+var linkRuntimeHelp = map[syncdomain.Kind]string{
+	syncdomain.KindVariation: " After a link, the output names the AI SDK call that your app must make at runtime for targeting, rollouts, and monitoring.",
+}
+
 // newLinkCmd creates the link command of one resource kind. Link records a
 // .ref.yaml descriptor for a repository source and then syncs the resource.
 func newLinkCmd(client resources.Client, kind syncdomain.Kind) *cobra.Command {
@@ -66,6 +72,7 @@ func newLinkCmd(client resources.Client, kind syncdomain.Kind) *cobra.Command {
 		Long: fmt.Sprintf("Link a repository source to one %s. "+
 			"Link reads only the named file, shows the descriptor and the sync plan, and writes the descriptor after you confirm. "+
 			"It then syncs the %s. With --upsert, it creates the %s in LaunchDarkly when it does not exist, and the config of a variation too.", noun, noun, noun) +
+			linkRuntimeHelp[kind] +
 			"\n\n" + selectAndMapHelp(kind),
 		Example: linkExamples[kind],
 		Args:    validatedArgs(cobra.NoArgs),
