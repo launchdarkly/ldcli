@@ -750,13 +750,41 @@ func staleSuggestion(resource PlannedResource) string {
 	}
 	switch resource.Action {
 	case ActionUpdateLocal:
-		return "LaunchDarkly holds that change, so this sync pulls it. " +
-			"Run git pull afterwards, so that your sync.lock and theirs agree."
+		return stalePullSentence(resource) + " Run git pull afterwards, so that your sync.lock and theirs agree."
 	case ActionConflict:
-		return "Your file changed too. Choose a side with --conflict or --resolve, " +
+		return staleConflictSentence(resource) + " Choose a side with --conflict or --resolve, " +
 			"or run git pull to get the other change first and then run sync again."
 	}
 	return staleActionSentence(resource) + " Run git pull afterwards, so that both sync.lock files agree."
+}
+
+// stalePullSentence says why a stale row pulls. LaunchDarkly holds the other
+// copy's change only when it differs from this copy's lock. When it still
+// matches the lock, a LaunchDarkly rule or the managed setting turned a push
+// of a local edit into the pull, or the file is missing.
+func stalePullSentence(resource PlannedResource) string {
+	switch {
+	case resource.ServerFingerprint != resource.BaselineFingerprint:
+		return "LaunchDarkly holds that change, so this sync pulls it."
+	case !resource.hasLocal():
+		return "Your file is missing, so this sync restores it from LaunchDarkly."
+	default:
+		return "A LaunchDarkly sync rule or the managed setting owns the resource, " +
+			"so this sync pulls LaunchDarkly over your local edit."
+	}
+}
+
+// staleConflictSentence says which local change blocks the pull of a stale
+// row. The file itself changed, or a tool or skill that it uses changed.
+func staleConflictSentence(resource PlannedResource) string {
+	switch {
+	case resource.attachmentConflict:
+		return "A tool or skill that your file uses changed locally too."
+	case resource.LocalFingerprint != resource.BaselineFingerprint:
+		return "Your file changed too."
+	default:
+		return "A local change blocks the pull."
+	}
 }
 
 // staleActionSentence names what the sync does for a stale row that neither

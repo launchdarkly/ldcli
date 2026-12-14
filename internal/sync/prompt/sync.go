@@ -3,6 +3,7 @@ package prompt
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 
@@ -236,6 +237,7 @@ func (runner Runner) applyPlan(
 	baseline := current.baseline.AdoptRemote(settledStaleResources(plan, outcomes))
 	if _, err := workspace.baselines.Save(baseline, next); err != nil {
 		failures = append(failures, err)
+		failUnrecordedRows(plan, outcomes, err)
 	}
 	if err := workspace.local.RemoveEmptyDirectories(); err != nil {
 		failures = append(failures, err)
@@ -245,6 +247,26 @@ func (runner Runner) applyPlan(
 	}
 	writeRepinNotes(options.ErrorOutput, plan, outcomes)
 	return outcomes, errors.Join(failures...)
+}
+
+// failUnrecordedRows fails each stale row that is in sync when the save did
+// not write the baseline. The manifest write is the only work of such a row,
+// so the result must not count the row as recorded. A row that pushed or
+// pulled keeps its success, because its file or LaunchDarkly change happened.
+func failUnrecordedRows(plan Plan, outcomes []ResourceOutcome, saveErr error) {
+	stale := make(map[syncdomain.ResourceID]bool, len(plan.Resources))
+	for _, resource := range plan.Resources {
+		if resource.SyncedElsewhere && resource.Action == ActionInSync {
+			stale[resource.ID] = true
+		}
+	}
+	for index := range outcomes {
+		outcome := &outcomes[index]
+		if outcome.Status == OutcomeSucceeded && stale[outcome.ID] {
+			outcome.Status = OutcomeFailed
+			outcome.Error = fmt.Sprintf("manifest entry not recorded: %s", saveErr)
+		}
+	}
 }
 
 // settledStaleResources returns the resources that another working copy

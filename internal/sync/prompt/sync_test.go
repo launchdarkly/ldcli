@@ -66,3 +66,34 @@ func TestCheckManifestWriteAccessCoversTheProjectOfAStaleInSyncRow(t *testing.T)
 	assert.Contains(t, err.Error(), "Nothing was applied")
 	assert.Equal(t, []string{"production", "staging"}, transport.patched, "the check covers both projects before any write")
 }
+
+// The manifest write is the only work of a stale row that is in sync. When
+// the save fails, that row fails, and a row whose push happened keeps its
+// success.
+func TestFailUnrecordedRowsFailsOnlyTheStaleInSyncRows(t *testing.T) {
+	stale := PlannedResource{
+		ID:              ResourceID{Kind: syncdomain.KindVariation, ProjectKey: "production", LookupKey: "support/default"},
+		Action:          ActionInSync,
+		SyncedElsewhere: true,
+	}
+	push := PlannedResource{
+		ID:     ResourceID{Kind: syncdomain.KindVariation, ProjectKey: "production", LookupKey: "support/other"},
+		Action: ActionUpdateServer,
+	}
+	settled := PlannedResource{
+		ID:     ResourceID{Kind: syncdomain.KindVariation, ProjectKey: "production", LookupKey: "support/third"},
+		Action: ActionInSync,
+	}
+	outcomes := []ResourceOutcome{
+		{ID: stale.ID, Action: ActionInSync, Status: OutcomeSucceeded},
+		{ID: push.ID, Action: ActionUpdateServer, Status: OutcomeSucceeded},
+		{ID: settled.ID, Action: ActionInSync, Status: OutcomeSucceeded},
+	}
+
+	failUnrecordedRows(Plan{Resources: []PlannedResource{stale, push, settled}}, outcomes, errors.New("manifest write failed"))
+
+	assert.Equal(t, OutcomeFailed, outcomes[0].Status)
+	assert.Equal(t, "manifest entry not recorded: manifest write failed", outcomes[0].Error)
+	assert.Equal(t, OutcomeSucceeded, outcomes[1].Status, "the push happened")
+	assert.Equal(t, OutcomeSucceeded, outcomes[2].Status, "a row that no other copy synced has no manifest write")
+}

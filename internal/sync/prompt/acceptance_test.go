@@ -1826,6 +1826,38 @@ func TestPromptStaleInSyncRowClearsTheNoteOnTheNextRun(t *testing.T) {
 	assert.NotContains(t, review, "Another working copy synced")
 }
 
+// The manifest write is the only work of a stale row that is in sync. When
+// that write fails after the apply, the result must not say that the entry
+// was recorded, and the note stays for the next run.
+func TestPromptStaleInSyncRowFailsWhenTheManifestWriteFails(t *testing.T) {
+	root := initRepository(t)
+	baseline := variation("Baseline")
+	writeVariation(t, root, baseline, false)
+	writeManifest(t, root, baseline)
+	api := &directAPI{variation: pointer(baseline)}
+	_, _, err := runPrompt(t, root, api, "--yes")
+	require.NoError(t, err)
+	other := variation("Other working copy")
+	writeRemoteManifest(t, root, other)
+	manifestsByRoot[root].Items[0].Version = 2
+	// The access check passes, and the write with the entry fails.
+	api.manifestWriteErr = errors.New("manifest write failed")
+
+	stdout, _, err := runPrompt(t, root, api, "--yes")
+
+	require.ErrorContains(t, err, "manifest write failed")
+	assert.Contains(t, stdout, "Failed: variation production/support/default: manifest entry not recorded: ")
+	assert.Contains(t, stdout, "manifest write failed\n")
+	assert.Contains(t, stdout, "0 applied, 1 failed.\n")
+	assert.NotContains(t, stdout, "manifest entry recorded")
+	assertManifestFingerprint(t, root, other)
+
+	api.manifestWriteErr = nil
+	_, review, err := runPrompt(t, root, api, "--dry-run")
+	require.NoError(t, err)
+	assert.Contains(t, review, "Another working copy synced variation production/support/default", "the row is still stale")
+}
+
 // When this copy edited the file too, the stale row is a conflict, and the
 // user may choose either side, LaunchDarkly included, although code owns
 // the variation.
