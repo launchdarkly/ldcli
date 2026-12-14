@@ -226,6 +226,12 @@ func checkSourcePublications(
 	}
 	store := synclocal.NewStore(repositoryRoot)
 	for _, indexes := range sourcePullGroups(repositoryRoot, resources) {
+		// A conflict that LaunchDarkly wins becomes a pull, and the check
+		// runs again on the resolved plan. Each row drops the previews of
+		// the first pass, so that a row that fails now does not keep them.
+		for _, index := range indexes {
+			resources[index].Files = nil
+		}
 		replacements := make([]synclocal.SourceReplacement, 0, len(indexes))
 		var groupErr error
 		for _, index := range indexes {
@@ -272,8 +278,10 @@ func filesWrittenFor(id ResourceID, previews []synclocal.FilePreview) []syncloca
 	return files
 }
 
-// failSourcePull records the error of a pull into a source on its row.
+// failSourcePull records the error of a pull into a source on its row. The
+// row shows no file preview, because the pull writes no file.
 func failSourcePull(resource *PlannedResource, err error) {
+	resource.Files = nil
 	if problem, ok := syncdomain.ProblemFrom(err); ok {
 		setProblem(resource, problem)
 		return
@@ -304,6 +312,9 @@ func previewManagedPulls(
 		if file, ok := localFiles[resource.ID]; ok {
 			localFile = &file.Variation
 		}
+		// A second pass previews again, so the row keeps no preview of the
+		// first pass if this one fails.
+		resource.Files = nil
 		files, err := store.PreviewVariations([]synclocal.VariationReplacement{{
 			ProjectKey:      resource.ID.ProjectKey,
 			ConfigKey:       configKey,
