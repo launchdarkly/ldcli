@@ -733,7 +733,10 @@ func staleSuggestion(resource PlannedResource) string {
 		return "Your file changed too. Choose a side with --conflict or --resolve, " +
 			"or run git pull to get the other change first and then run sync again."
 	default:
-		return "Run git pull to get the latest .launchdarkly files and sync.lock, and then run sync again."
+		// The row has nothing to pull or push, but the remote manifest holds
+		// the other copy's entry. The apply writes this copy's entry over it.
+		return "This sync records your entry in the remote manifest. " +
+			"Run git pull afterwards, so that both sync.lock files agree."
 	}
 }
 

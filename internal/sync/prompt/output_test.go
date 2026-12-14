@@ -441,7 +441,7 @@ func TestStaleSuggestionMatchesTheAction(t *testing.T) {
 	assert.Empty(t, staleSuggestion(PlannedResource{Action: ActionUpdateLocal}))
 	assert.Contains(t, staleSuggestion(PlannedResource{Action: ActionUpdateLocal, SyncedElsewhere: true}), "this sync pulls it")
 	assert.Contains(t, staleSuggestion(PlannedResource{Action: ActionConflict, SyncedElsewhere: true}), "--conflict or --resolve")
-	assert.Contains(t, staleSuggestion(PlannedResource{Action: ActionInSync, SyncedElsewhere: true}), "run sync again")
+	assert.Contains(t, staleSuggestion(PlannedResource{Action: ActionInSync, SyncedElsewhere: true}), "records your entry in the remote manifest")
 }
 
 func TestWritePlanRendersHumanFriendlyAttachmentDiff(t *testing.T) {
