@@ -314,34 +314,49 @@ func BuildPlan(baseline syncmanifest.Manifest, local []syncdomain.SyncedResource
 }
 
 // serverUnchangedBeforeRelationships reports whether the server variation
-// still matches the baseline when the projection leaves out each
-// relationship list that the descriptor has and the descriptor keeps in
-// full. Such a list is new in the descriptor, for example from an attach,
-// which seeds it from the list in LaunchDarkly. An empty list on the server
-// is the same as no list. A list in LaunchDarkly with an item that the
-// descriptor does not have is a real difference, so a push does not drop it.
+// still matches the baseline when the projection leaves out a relationship
+// list that the descriptor gained since the baseline, for example from an
+// attach, which seeds the list from LaunchDarkly. The baseline does not say
+// which list it left out, so the check tries the tools list, the skills
+// list, and both, and a match names the gained list. A list that the
+// baseline includes stays in the projection, so a change to it in
+// LaunchDarkly still counts. An empty list on the server is the same as no
+// list. A list in LaunchDarkly with an item that the descriptor does not
+// have is a real difference, so a push does not drop it.
 func serverUnchangedBeforeRelationships(
 	id ResourceID,
 	server syncdomain.Variation,
 	reference syncdomain.Reference,
 	baseline string,
 ) bool {
-	bare, dropped := reference, false
-	if reference.Tools != nil && keepsAttachments(*reference.Tools, server.Tools) {
-		bare.Tools, dropped = nil, true
+	withoutTools := reference.Tools != nil && keepsAttachments(*reference.Tools, server.Tools)
+	withoutSkills := reference.Skills != nil && keepsAttachments(*reference.Skills, server.Skills)
+	var candidates []syncdomain.Reference
+	if withoutTools {
+		bare := reference
+		bare.Tools = nil
+		candidates = append(candidates, bare)
 	}
-	if reference.Skills != nil && keepsAttachments(*reference.Skills, server.Skills) {
-		bare.Skills, dropped = nil, true
+	if withoutSkills {
+		bare := reference
+		bare.Skills = nil
+		candidates = append(candidates, bare)
 	}
-	if !dropped {
-		return false
+	if withoutTools && withoutSkills {
+		bare := reference
+		bare.Tools, bare.Skills = nil, nil
+		candidates = append(candidates, bare)
 	}
-	projection, err := syncdomain.ProjectVariation(server, bare)
-	if err != nil {
-		return false
+	for _, bare := range candidates {
+		projection, err := syncdomain.ProjectVariation(server, bare)
+		if err != nil {
+			continue
+		}
+		if fingerprint, err := syncdomain.FingerprintProjection(id, projection); err == nil && fingerprint == baseline {
+			return true
+		}
 	}
-	fingerprint, err := syncdomain.FingerprintProjection(id, projection)
-	return err == nil && fingerprint == baseline
+	return false
 }
 
 // keepsAttachments reports whether the list of a descriptor has every

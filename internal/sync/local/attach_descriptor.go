@@ -16,15 +16,15 @@ import (
 // its comments when the list can be edited in place. It returns the paths
 // that changed. The next sync pushes the new list to LaunchDarkly.
 //
-// existing holds the attachments of the same kind that the variation has
+// existing loads the attachments of the same kind that the variation has
 // in LaunchDarkly. A descriptor without the list does not project that
-// list, so the new list starts from existing, and each of them gets its
-// local file too. The push then keeps the attachments that the variation
-// already had.
+// list, so the new list starts from them, and each of them gets its local
+// file too. The push then keeps the attachments that the variation already
+// had. A descriptor with the list does not call existing.
 func (store Store) AttachToDescriptor(
 	id syncdomain.ResourceID,
 	attachment syncdomain.Attachment,
-	existing []syncdomain.Attachment,
+	existing func() ([]syncdomain.Attachment, error),
 ) ([]string, error) {
 	descriptorPath, err := ReferencePath(id)
 	if err != nil {
@@ -52,7 +52,11 @@ func (store Store) AttachToDescriptor(
 	if refs != nil {
 		list = slices.Clone(*refs)
 	} else {
-		for _, item := range existing {
+		seed, err := existing()
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range seed {
 			if item.Kind == attachment.Kind && item.Key() != attachment.Key() {
 				list = append(list, syncdomain.AttachmentRef{Key: item.Key()})
 				files = append(files, item)

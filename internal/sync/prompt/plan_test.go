@@ -257,6 +257,31 @@ func TestServerUnchangedBeforeRelationshipsKeepsLaunchDarklyAttachments(t *testi
 	assert.False(t, serverUnchangedBeforeRelationships(id, server, reference, baseline), "another field changed")
 }
 
+// A descriptor that already lists skills keeps that list in the comparison
+// when it gains a tools list. The baseline includes the skills, so only the
+// gained list leaves the projection, and a changed skills list in
+// LaunchDarkly still counts.
+func TestServerUnchangedBeforeRelationshipsLeavesOutOnlyTheGainedList(t *testing.T) {
+	id := syncdomain.VariationID("project", "config", "default")
+	skills := []syncdomain.AttachmentRef{{Key: "review"}}
+	reference := syncdomain.Reference{
+		File: "prompt.md", Format: "markdown", Map: map[string]string{"prompt": "$"}, Skills: &skills,
+	}
+	server := testVariation("server")
+	server.Skills = []syncdomain.AttachmentRef{{Key: "review", Version: 1}}
+	before, err := syncdomain.ProjectVariation(server, reference)
+	require.NoError(t, err)
+	baseline, err := syncdomain.FingerprintProjection(id, before)
+	require.NoError(t, err)
+	tools := []syncdomain.AttachmentRef{{Key: "search"}}
+	reference.Tools = &tools
+
+	assert.True(t, serverUnchangedBeforeRelationships(id, server, reference, baseline), "the tools list is the gained list")
+
+	server.Skills = []syncdomain.AttachmentRef{{Key: "review", Version: 1}, {Key: "triage", Version: 1}}
+	assert.False(t, serverUnchangedBeforeRelationships(id, server, reference, baseline), "LaunchDarkly changed the skills list")
+}
+
 func TestBuildPlanFirstSync(t *testing.T) {
 	local := testVariation("local")
 	different := testVariation("server")

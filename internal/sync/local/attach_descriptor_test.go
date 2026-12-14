@@ -1,6 +1,7 @@
 package local
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -23,7 +24,11 @@ func TestAttachToDescriptorSeedsTheListFromLaunchDarkly(t *testing.T) {
 	tool := syncdomain.Tool{Key: "search", Description: stringPointer("Search"), Schema: map[string]any{"type": "object"}}
 	attachment := syncdomain.Attachment{Kind: syncdomain.AttachmentTool, Version: 4, Tool: &tool}
 	kept := syncdomain.Tool{Key: "existing", Description: stringPointer("Existing"), Schema: map[string]any{"type": "object"}}
-	existing := []syncdomain.Attachment{{Kind: syncdomain.AttachmentTool, Version: 2, Tool: &kept}}
+	loads := 0
+	existing := func() ([]syncdomain.Attachment, error) {
+		loads++
+		return []syncdomain.Attachment{{Kind: syncdomain.AttachmentTool, Version: 2, Tool: &kept}}, nil
+	}
 
 	paths, err := NewStore(root).AttachToDescriptor(id, attachment, existing)
 
@@ -35,8 +40,13 @@ func TestAttachToDescriptorSeedsTheListFromLaunchDarkly(t *testing.T) {
 	assert.FileExists(t, filepath.Join(root, ".launchdarkly", "project", "tools", "existing.json"), "the kept tool gets its local file")
 	assert.FileExists(t, filepath.Join(root, ".launchdarkly", "project", "tools", "search.json"))
 
+	assert.Equal(t, 1, loads, "the store loads the LaunchDarkly list once")
+
+	// A descriptor with a list does not need the LaunchDarkly list, so a
+	// failed load does not stop the attach.
 	writeTestFile(t, root, descriptorPath, "formatVersion: 1\nfile: prompt.md\nformat: markdown\ntools:\n  - key: other\n")
-	paths, err = NewStore(root).AttachToDescriptor(id, attachment, existing)
+	failing := func() ([]syncdomain.Attachment, error) { return nil, errors.New("LaunchDarkly is down") }
+	paths, err = NewStore(root).AttachToDescriptor(id, attachment, failing)
 	require.NoError(t, err)
 	content, err = os.ReadFile(filepath.Join(root, filepath.FromSlash(descriptorPath)))
 	require.NoError(t, err)

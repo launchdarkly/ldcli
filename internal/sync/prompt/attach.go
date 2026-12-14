@@ -79,9 +79,9 @@ func attachToVariation(store synclocal.Store, client syncapi.Client, options att
 		// attachment goes into the tools or skills list of the descriptor.
 		// A descriptor without the list does not know the attachments that
 		// the variation has in LaunchDarkly, so the list starts from them.
-		existing, err := serverAttachments(client, options.RepositoryRoot, projectKey, configKey, variationKey, options.Kind)
-		if err != nil {
-			return err
+		// The store reads them only when it needs them.
+		existing := func() ([]syncdomain.Attachment, error) {
+			return serverAttachments(client, options.RepositoryRoot, projectKey, configKey, variationKey, options.Kind)
 		}
 		_, err = store.AttachToDescriptor(target.ID(), attachment, existing)
 		return err

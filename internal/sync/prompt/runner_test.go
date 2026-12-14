@@ -2,7 +2,10 @@ package prompt
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -394,4 +397,87 @@ func initGitRepository(t *testing.T) string {
 		require.NoError(t, err, "%s", output)
 	}
 	return root
+}
+
+// An attach to a linked variation whose descriptor already lists its tools
+// does not read the tools of the variation from LaunchDarkly. The descriptor
+// list wins, so a tool that LaunchDarkly cannot serve does not stop the
+// attach. A descriptor without the list reads them.
+func TestAttachToLinkedVariationReadsLaunchDarklyToolsOnlyWithoutAList(t *testing.T) {
+	root := t.TempDir()
+	store := synclocal.NewStore(root)
+	id := syncdomain.VariationID("project", "config", "default")
+	descriptorPath, err := synclocal.ReferencePath(id)
+	require.NoError(t, err)
+	writeFile := func(name, content string) {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	}
+	writeFile("prompt.md", "Help\n")
+	writeFile(".launchdarkly/project/tools/existing.json", `{"formatVersion":1,"key":"existing","schema":{"type":"object"}}`)
+	writeFile(descriptorPath, "formatVersion: 1\nfile: prompt.md\nformat: markdown\nmap:\n  prompt: $\ntools:\n  - key: existing\n")
+	transport := &linkedAttachAPI{t: t}
+	client := syncapi.NewClient(transport, "token", "https://example.com")
+	options := attachOptions{
+		RepositoryRoot: root, ProjectKey: "project", VariationID: "config/default",
+		Kind: syncdomain.AttachmentTool, Key: "search",
+	}
+
+	err = attachToVariation(store, client, options)
+
+	require.NoError(t, err)
+	assert.Zero(t, transport.existingReads, "the descriptor list wins, so the existing tool is not read")
+	content, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(descriptorPath)))
+	require.NoError(t, err)
+	assert.Contains(t, string(content), "tools:\n  - key: existing\n  - key: search\n")
+
+	// Without the list, the attach needs the LaunchDarkly tools, and a tool
+	// that LaunchDarkly cannot serve stops it.
+	writeFile(descriptorPath, "formatVersion: 1\nfile: prompt.md\nformat: markdown\nmap:\n  prompt: $\n")
+	require.NoError(t, os.Remove(filepath.Join(root, ".launchdarkly", "project", "tools", "existing.json")))
+	require.NoError(t, os.Remove(filepath.Join(root, ".launchdarkly", "project", "tools", "search.json")))
+	err = attachToVariation(store, client, options)
+	require.ErrorContains(t, err, "existing")
+	assert.Equal(t, 1, transport.existingReads)
+}
+
+// linkedAttachAPI serves the config of a linked variation that has the tool
+// "existing", serves the tool "search", and fails each read of "existing".
+type linkedAttachAPI struct {
+	t             *testing.T
+	existingReads int
+}
+
+func (api *linkedAttachAPI) MakeRequest(
+	_ string,
+	method string,
+	path string,
+	_ string,
+	_ url.Values,
+	_ []byte,
+	_ bool,
+) ([]byte, error) {
+	switch {
+	case method == http.MethodGet && strings.HasSuffix(path, "/ai-configs/config"):
+		return json.Marshal(map[string]any{
+			"key": "config", "name": "Config", "mode": "agent",
+			"variations": []map[string]any{{
+				"key": "default", "name": "Default", "instructions": "Help",
+				"tools": []map[string]any{{"key": "existing", "version": 2}},
+			}},
+		})
+	case method == http.MethodGet && strings.HasSuffix(path, "/ai-tools/search"):
+		return json.Marshal(map[string]any{"key": "search", "schema": map[string]any{"type": "object"}, "version": 4})
+	case method == http.MethodGet && strings.HasSuffix(path, "/ai-tools/existing"):
+		api.existingReads++
+		return nil, errors.New(`tool "existing" is not available`)
+	default:
+		api.t.Fatalf("unexpected request %s %s", method, path)
+		return nil, nil
+	}
+}
+
+func (*linkedAttachAPI) MakeUnauthenticatedRequest(string, string, []byte) ([]byte, error) {
+	return nil, nil
 }
