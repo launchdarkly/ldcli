@@ -56,6 +56,7 @@ func (runner Runner) runWorkspaceSyncWithSource(
 	if err != nil {
 		return err
 	}
+	reviewed.plan.flagNotes = ignoredConflictChoices(options.ConflictPolicy, reviewed.plan)
 	if prepared != nil {
 		reviewed.plan.ForceConfirmation = true
 		writeDescriptorPreview(options.ErrorOutput, *prepared)
