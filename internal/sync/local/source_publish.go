@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"syscall"
 
@@ -404,29 +405,29 @@ func verifyUnlinkedResources(
 	}
 	for _, key := range slices.Sorted(maps.Keys(checks)) {
 		reference := checks[key]
-		previous, err := parseSourceFile(before, reference)
+		previous, err := viewSourceFile(before, reference)
 		if err != nil {
 			continue
 		}
-		next, err := parseSourceFile(after, reference)
+		next, err := viewSourceFile(after, reference)
 		if err != nil {
 			continue
 		}
 		// A resource that a replacement writes changes by design. A
 		// resource that a descriptor links has verifyOtherBindings to
 		// guard its mapped fields, and its owner can change the rest.
-		linked := selectedResources(before, previous, key, linkedReferences(replacements, bindings))
-		for _, collection := range slices.Sorted(maps.Keys(previous.Fields)) {
-			if collection == "constants" || next.Fields[collection] == nil {
+		linked := selectedResources(before, previous.root, key, linkedReferences(replacements, bindings))
+		for _, collection := range slices.Sorted(maps.Keys(previous.root.Fields)) {
+			if collection == "constants" || next.root.Fields[collection] == nil {
 				continue
 			}
-			for index, item := range previous.Fields[collection].Items {
+			for index, item := range previous.root.Fields[collection].Items {
 				id, ok := resourceIDOf(item)
 				if !ok || linked[item] {
 					continue
 				}
-				after := resourceAfter(next.Fields[collection], previous.Fields[collection], index, id)
-				if after == nil || resourceSnapshot(item) == resourceSnapshot(after) {
+				after := resourceAfter(next.root.Fields[collection], previous.root.Fields[collection], index, id)
+				if after == nil || previous.snapshot(item) == next.snapshot(after) {
 					continue
 				}
 				selector := fmt.Sprintf("%s[id=%q]", collection, id)
@@ -457,14 +458,60 @@ func codeReference(file, format string) (Reference, bool) {
 	return Reference{File: file, Format: format}, true
 }
 
-// parseSourceFile parses a file of a snapshot with the imports that its
-// format reports, so that an imported constant has its value.
-func parseSourceFile(snapshot *sourceSnapshot, reference Reference) (*syncadapter.Node, error) {
+// resourceView is one parse of a file with its imports, and what the
+// snapshot of a resource in it needs: the bytes of each file that a node
+// spans, and the value of each constant that a dynamic expression can name.
+type resourceView struct {
+	root      *syncadapter.Node
+	source    *sourceSnapshot
+	constants map[string]string
+}
+
+// viewSourceFile parses a file of a snapshot with the imports that its
+// format reports, so that an imported constant has its value. The constants
+// of the file and of each import are recorded by name.
+func viewSourceFile(snapshot *sourceSnapshot, reference Reference) (resourceView, error) {
 	bundle, err := snapshot.bundle(reference)
 	if err != nil {
-		return nil, err
+		return resourceView{}, err
 	}
-	return syncadapter.Parse(bundle, reference.Format)
+	root, err := syncadapter.Parse(bundle, reference.Format)
+	if err != nil {
+		return resourceView{}, err
+	}
+	view := resourceView{root: root, source: snapshot, constants: map[string]string{}}
+	view.recordConstants(root)
+	for _, path := range slices.Sorted(maps.Keys(bundle.Dependencies)) {
+		dependency, ok := codeReference(path, "")
+		if !ok {
+			continue
+		}
+		parsed, err := syncadapter.ParseDocument(bundle.Dependencies[path], dependency.Format)
+		if err != nil {
+			continue
+		}
+		view.recordConstants(parsed)
+	}
+	return view, nil
+}
+
+// recordConstants records the snapshot of each constant of a parsed file
+// that no earlier file declared.
+func (view resourceView) recordConstants(root *syncadapter.Node) {
+	constants := root.Fields["constants"]
+	if constants == nil {
+		return
+	}
+	plain := resourceView{source: view.source}
+	for _, item := range constants.Items {
+		id, ok := resourceIDOf(item)
+		if !ok {
+			continue
+		}
+		if _, seen := view.constants[id]; !seen {
+			view.constants[id] = plain.snapshot(item)
+		}
+	}
 }
 
 // linkedReferences returns the reference of each replacement and of each
@@ -481,9 +528,11 @@ func linkedReferences(replacements []SourceReplacement, bindings []sourceBinding
 }
 
 // selectedResources returns the resources of a parsed file that the
-// references select. A selector such as agents[0], agents[name="A"], or
-// agents[id="a"].instructions resolves to a node of a resource, so the check
-// resolves each selector against the tree instead of comparing its text.
+// references select or map. A selector such as agents[0], agents[name="A"],
+// or agents[id="a"].instructions resolves to a node of a resource, so the
+// check resolves each selector against the tree instead of comparing its
+// text. A selector above the resources, such as $, reaches a resource
+// through a mapped path, so each mapped path resolves too.
 func selectedResources(before *sourceSnapshot, root *syncadapter.Node, key string, references []Reference) map[*syncadapter.Node]bool {
 	selected := make(map[*syncadapter.Node]bool)
 	for _, reference := range references {
@@ -495,10 +544,18 @@ func selectedResources(before *sourceSnapshot, root *syncadapter.Node, key strin
 		if err != nil {
 			continue
 		}
+		nodes := []*syncadapter.Node{node}
+		for _, path := range reference.Map {
+			if mapped, err := node.Resolve(path); err == nil {
+				nodes = append(nodes, mapped)
+			}
+		}
 		for _, collection := range root.Fields {
 			for _, item := range collection.Items {
-				if containsNode(item, node) {
-					selected[item] = true
+				for _, node := range nodes {
+					if containsNode(item, node) {
+						selected[item] = true
+					}
 				}
 			}
 		}
@@ -569,14 +626,15 @@ func itemWithID(collection *syncadapter.Node, id string) *syncadapter.Node {
 	return nil
 }
 
-// resourceSnapshot renders the readable values of a resource, so that two
-// parses of a file compare on content and not on byte positions. It records
-// every readable value at any depth, so that a value below a field with no
-// value of its own, such as a model_settings call or a list with a dynamic
-// entry, still compares.
-func resourceSnapshot(item *syncadapter.Node) string {
+// snapshot renders the values of a resource, so that two parses of a file
+// compare on content and not on byte positions. It records every readable
+// value at any depth, so that a value below a field with no value of its
+// own, such as a model_settings call or a list with a dynamic entry, still
+// compares. A value that sync cannot read compares by its source text and
+// by the constants that the text names.
+func (view resourceView) snapshot(item *syncadapter.Node) string {
 	values := make(map[string]any)
-	collectValues(item, "", values, map[*syncadapter.Node]bool{})
+	view.collect(item, "", values, map[*syncadapter.Node]bool{})
 	encoded, err := json.Marshal(values)
 	if err != nil {
 		return fmt.Sprint(values)
@@ -584,9 +642,9 @@ func resourceSnapshot(item *syncadapter.Node) string {
 	return string(encoded)
 }
 
-// collectValues records the value of node at path, or the values below it
-// when it has none.
-func collectValues(node *syncadapter.Node, path string, values map[string]any, visited map[*syncadapter.Node]bool) {
+// collect records the value of node at path, or the values below it when
+// it has none.
+func (view resourceView) collect(node *syncadapter.Node, path string, values map[string]any, visited map[*syncadapter.Node]bool) {
 	if node == nil || visited[node] {
 		return
 	}
@@ -595,12 +653,52 @@ func collectValues(node *syncadapter.Node, path string, values map[string]any, v
 		values[path] = node.Value
 		return
 	}
+	if len(node.Fields) == 0 && len(node.Items) == 0 {
+		values[path] = view.expression(node)
+		return
+	}
 	for _, name := range slices.Sorted(maps.Keys(node.Fields)) {
-		collectValues(node.Fields[name], path+"."+name, values, visited)
+		view.collect(node.Fields[name], path+"."+name, values, visited)
 	}
 	for index, child := range node.Items {
-		collectValues(child, fmt.Sprintf("%s[%d]", path, index), values, visited)
+		view.collect(child, fmt.Sprintf("%s[%d]", path, index), values, visited)
 	}
+}
+
+// identifierPattern matches a name in the text of an expression.
+var identifierPattern = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+
+// expression renders a value that sync cannot read, such as an f-string, a
+// sum, or a call: the text of its span, its reason, and the value of each
+// constant that the text names. The text of such an expression stays the
+// same when a constant that it names changes, so the values of the named
+// constants make the change visible.
+func (view resourceView) expression(node *syncadapter.Node) map[string]any {
+	text := view.text(node)
+	rendered := map[string]any{"text": text, "reason": node.Reason}
+	uses := map[string]string{}
+	for _, name := range identifierPattern.FindAllString(text, -1) {
+		if value, ok := view.constants[name]; ok {
+			uses[name] = value
+		}
+	}
+	if len(uses) != 0 {
+		rendered["uses"] = uses
+	}
+	return rendered
+}
+
+// text returns the source text that a node spans, or an empty string when
+// the node has no span or the file is not in the snapshot.
+func (view resourceView) text(node *syncadapter.Node) string {
+	if view.source == nil || node.File == "" || node.End <= node.Start {
+		return ""
+	}
+	document, err := view.source.document(node.File)
+	if err != nil || node.End > len(document.Data) {
+		return ""
+	}
+	return string(document.Data[node.Start:node.End])
 }
 
 // sharedSourceProblem explains that another variation reads the edited file

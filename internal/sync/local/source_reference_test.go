@@ -1997,3 +1997,103 @@ func TestCheckSourcesAllowsAPullThatChangesAnUnmappedFieldOfALinkedAgent(t *test
 
 	require.NoError(t, err, "the other agent is linked, so it is not an unlinked resource")
 }
+
+// A reference can select a node above the agents, such as $, and reach one
+// agent through a mapped path. The check resolves each mapped path too, so
+// that agent is the target of the pull, and another agent that reads the
+// same constant is still refused.
+func TestCheckSourcesMarksTheResourceOfAMappedPathAsTheTarget(t *testing.T) {
+	reference := Reference{
+		File: "agents/triage.py", Format: "python", Select: `$`,
+		Map: map[string]string{"prompt": `agents[id="triage_a"].instructions`},
+	}
+	linked := syncdomain.VariationID("project", "triage", "a")
+	replacement := SourceReplacement{
+		ID: linked, Reference: reference,
+		Projection: syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: stringPointer("Sort the request into billing or returns.")},
+	}
+
+	t.Run("the pull of the mapped agent goes through", func(t *testing.T) {
+		root := t.TempDir()
+		writeTestFile(t, root, "agents/triage.py",
+			"from agents import Agent\n"+
+				"TRIAGE_PROMPT = \"Sort the request.\"\n"+
+				"triage_a = Agent(name=\"A\", instructions=TRIAGE_PROMPT)\n"+
+				"triage_b = Agent(name=\"B\", instructions=\"Answer billing questions.\")\n")
+		writeDescriptorForTest(t, root, linked, reference)
+
+		err := NewStore(root).CheckSources([]SourceReplacement{replacement})
+
+		require.NoError(t, err, "the mapped path names the agent that changes")
+	})
+
+	t.Run("another agent that reads the constant is refused", func(t *testing.T) {
+		root := t.TempDir()
+		writeTestFile(t, root, "agents/triage.py",
+			"from agents import Agent\n"+
+				"TRIAGE_PROMPT = \"Sort the request.\"\n"+
+				"triage_a = Agent(name=\"A\", instructions=TRIAGE_PROMPT)\n"+
+				"triage_b = Agent(name=\"B\", instructions=TRIAGE_PROMPT)\n")
+		writeDescriptorForTest(t, root, linked, reference)
+
+		err := NewStore(root).CheckSources([]SourceReplacement{replacement})
+
+		require.Error(t, err)
+		problem, ok := syncdomain.ProblemFrom(err)
+		require.True(t, ok)
+		assert.Equal(t, syncdomain.ErrorSourceShared, problem.Code)
+		assert.Equal(t, `agents[id="triage_b"] in agents/triage.py also reads the edited value, so this change would change it too`, problem.Message)
+	})
+}
+
+// An unlinked agent can read a shared constant inside an expression that
+// sync cannot read, such as an f-string or a sum. The text of the expression
+// stays the same when the constant changes, so the check also compares the
+// values of the constants that the text names, and the pull is refused.
+func TestCheckSourcesRefusesAPullThatChangesAnExpressionOfAnUnlinkedAgent(t *testing.T) {
+	for name, files := range map[string]map[string]string{
+		"f-string": {
+			"agents/triage.py": "from agents import Agent\n" +
+				"TRIAGE_PROMPT = \"Sort the request.\"\n" +
+				"triage_a = Agent(name=\"A\", instructions=TRIAGE_PROMPT)\n" +
+				"triage_b = Agent(name=\"B\", instructions=f\"{TRIAGE_PROMPT} Be brief.\")\n",
+		},
+		"concatenation": {
+			"agents/triage.py": "from agents import Agent\n" +
+				"TRIAGE_PROMPT = \"Sort the request.\"\n" +
+				"triage_a = Agent(name=\"A\", instructions=TRIAGE_PROMPT)\n" +
+				"triage_b = Agent(name=\"B\", instructions=TRIAGE_PROMPT + \" Be brief.\")\n",
+		},
+		"imported constant in an f-string": {
+			"agents/prompts.py": "TRIAGE_PROMPT = \"Sort the request.\"\n",
+			"agents/triage.py": "from agents import Agent\n" +
+				"from .prompts import TRIAGE_PROMPT\n" +
+				"triage_a = Agent(name=\"A\", instructions=TRIAGE_PROMPT)\n" +
+				"triage_b = Agent(name=\"B\", instructions=f\"{TRIAGE_PROMPT} Be brief.\")\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			for file, content := range files {
+				writeTestFile(t, root, file, content)
+			}
+			reference := Reference{
+				File: "agents/triage.py", Format: "python", Select: `agents[id="triage_a"]`,
+				Map: map[string]string{"prompt": "instructions"},
+			}
+			linked := syncdomain.VariationID("project", "triage", "a")
+			writeDescriptorForTest(t, root, linked, reference)
+
+			err := NewStore(root).CheckSources([]SourceReplacement{{
+				ID: linked, Reference: reference,
+				Projection: syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: stringPointer("Sort the request into billing or returns.")},
+			}})
+
+			require.Error(t, err)
+			problem, ok := syncdomain.ProblemFrom(err)
+			require.True(t, ok)
+			assert.Equal(t, syncdomain.ErrorSourceShared, problem.Code)
+			assert.Equal(t, `agents[id="triage_b"] in agents/triage.py also reads the edited value, so this change would change it too`, problem.Message)
+		})
+	}
+}
