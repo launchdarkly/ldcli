@@ -1974,7 +1974,7 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 	case "call":
 		if function := node.ChildByFieldName("function"); function != nil {
 			callee := code.Text(function, source)
-			if callee == "textwrap.dedent" || callee == "dedent" {
+			if pythonTextwrapDedent(node, callee, source) {
 				if value := pythonDedent(node, source); value != nil {
 					return value
 				}
@@ -1989,6 +1989,35 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 // without adjacent parts.
 func pythonStringLiteral(node *sitter.Node) bool {
 	return node.Kind() == "string" || node.Kind() == "concatenated_string"
+}
+
+// pythonTextwrapDedent reports whether a call is textwrap.dedent through
+// the imports of the file: `textwrap.dedent` or `tw.dedent` after
+// `import textwrap as tw`, or `dedent` or `dd` after `from textwrap import
+// dedent as dd`. Any other function named dedent belongs to the program
+// and can return other text, so it stays a call that runs at run time.
+func pythonTextwrapDedent(call *sitter.Node, callee string, source []byte) bool {
+	root := call
+	for root.Parent() != nil {
+		root = root.Parent()
+	}
+	if module, name, dotted := strings.Cut(callee, "."); dotted {
+		if name != "dedent" {
+			return false
+		}
+		for _, site := range pythonModuleAliasSites(root, source) {
+			if site.module == "textwrap" && site.alias == module {
+				return true
+			}
+		}
+		return false
+	}
+	for _, site := range pythonImportSites(root, source) {
+		if site.binding.module == "textwrap" && site.binding.name == "dedent" && site.binding.alias == callee {
+			return true
+		}
+	}
+	return false
 }
 
 // pythonDedent reads textwrap.dedent("""...""") as the dedented text of its
@@ -2019,6 +2048,9 @@ func pythonDedent(call *sitter.Node, source []byte) *adapter.Node {
 	}
 	start, end := int(call.StartByte()), int(call.EndByte())
 	return adapter.String(value, start, end, func(text string) ([]byte, error) {
+		if err := pythonDedentWriteError(text); err != nil {
+			return nil, err
+		}
 		body := code.Indent(text, margin)
 		if closingIndent != "" && strings.HasSuffix(body, "\n") {
 			body += closingIndent
@@ -2029,6 +2061,35 @@ func pythonDedent(call *sitter.Node, source []byte) *adapter.Node {
 		encoded = append(encoded, source[literalEnd:end]...)
 		return code.MatchLineEndings(encoded, source[start:end]), nil
 	})
+}
+
+// pythonDedentWriteError reports a value that textwrap.dedent cannot give
+// back after a write. The write puts the margin in front of each line, and
+// dedent removes the margin again. Dedent also turns a line of spaces only
+// into an empty line, and it removes the spaces that every line shares, so
+// a value with either one reads back as different text.
+func pythonDedentWriteError(text string) error {
+	indented, plain := false, false
+	for index, line := range strings.Split(text, "\n") {
+		if line == "" {
+			continue
+		}
+		switch {
+		case strings.TrimLeft(line, " \t") == "":
+			return fmt.Errorf(
+				"textwrap.dedent() turns line %d, which has only spaces, into an empty line, so sync cannot write the value back. Remove the spaces from that line, or use a plain string literal.",
+				index+1,
+			)
+		case line[0] == ' ' || line[0] == '\t':
+			indented = true
+		default:
+			plain = true
+		}
+	}
+	if indented && !plain {
+		return fmt.Errorf("every line of the value starts with spaces, which textwrap.dedent() removes, so sync cannot write the value back. %s", code.PlainStringFix)
+	}
+	return nil
 }
 
 // pythonNumber reads an integer or float literal, with a sign, digit

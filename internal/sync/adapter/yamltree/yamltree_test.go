@@ -1,6 +1,8 @@
 package yamltree
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -184,4 +186,152 @@ func TestBlockScalarsWithIndicatorsStayReadOnly(t *testing.T) {
 
 	assert.Equal(t, adapter.CapabilityReadOnly, root.Fields["keep"].Capability)
 	assert.Equal(t, adapter.CapabilityReadOnly, root.Fields["explicit"].Capability)
+}
+
+// An empty block scalar under an indented key has no content line to copy
+// the indent from, so a write indents the text past the key. The next key
+// at the indent of the empty scalar is not its content.
+func TestEmptyNestedBlockScalarWritesPastItsKey(t *testing.T) {
+	for _, test := range []struct {
+		name, source, want string
+	}{
+		{
+			name:   "two-space document",
+			source: "researcher:\n  backstory: |\n  role: Senior\n",
+			want:   "researcher:\n  backstory: |\n    Ten years.\n  role: Senior\n",
+		},
+		{
+			name:   "four-space document",
+			source: "researcher:\n    backstory: |\n    role: Senior\n",
+			want:   "researcher:\n    backstory: |\n        Ten years.\n    role: Senior\n",
+		},
+		{
+			name:   "item in a list",
+			source: "steps:\n  - |\n  - next\n",
+			want:   "steps:\n  - |\n    Ten years.\n  - next\n",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			data := []byte(test.source)
+			var document yaml.Node
+			require.NoError(t, yaml.Unmarshal(data, &document))
+			root, err := Build(data, document.Content[0], 0, false)
+			require.NoError(t, err)
+
+			node, err := root.Resolve(strings.TrimSuffix(strings.Split(test.source, "\n")[0], ":"))
+			require.NoError(t, err)
+			if node.Fields != nil {
+				node = node.Fields["backstory"]
+			} else {
+				node = node.Items[0]
+			}
+			assert.Equal(t, "", node.Value)
+			assert.Equal(t, adapter.CapabilityDirect, node.Capability)
+			assert.Equal(t, "|", string(data[node.Start:node.End]), "the span is the header only")
+
+			encoded, err := node.Encode("Ten years.\n")
+			require.NoError(t, err)
+			updated := string(data[:node.Start]) + string(encoded) + string(data[node.End:])
+			assert.Equal(t, test.want, updated)
+			var parsed any
+			require.NoError(t, yaml.Unmarshal([]byte(updated), &parsed))
+			assert.Contains(t, fmt.Sprint(parsed), "Ten years.\n")
+		})
+	}
+}
+
+// A value whose first line starts with spaces gets an indentation indicator,
+// which counts from the indent of the parent, so YAML keeps the spaces.
+func TestBlockScalarKeepsLeadingSpacesWithAnIndicator(t *testing.T) {
+	for _, test := range []struct {
+		name, source, path, value, want string
+	}{
+		{
+			name: "root key", source: "prompt: |\n  text\n", path: "prompt",
+			value: "  indented\nplain\n", want: "|2\n    indented\n  plain",
+		},
+		{
+			name: "nested key without a trailing newline", source: "agent:\n  prompt: |\n    text\n", path: "agent.prompt",
+			value: "  indented\n  more", want: "|2-\n      indented\n      more",
+		},
+		{
+			name: "list item", source: "steps:\n  - |\n    text\n", path: "steps[0]",
+			value: "  indented\n", want: "|2\n      indented",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			data := []byte(test.source)
+			var document yaml.Node
+			require.NoError(t, yaml.Unmarshal(data, &document))
+			root, err := Build(data, document.Content[0], 0, false)
+			require.NoError(t, err)
+			node, err := root.Resolve(test.path)
+			require.NoError(t, err)
+
+			encoded, err := node.Encode(test.value)
+			require.NoError(t, err)
+			assert.Equal(t, test.want, string(encoded))
+
+			updated := []byte(string(data[:node.Start]) + string(encoded) + string(data[node.End:]))
+			var parsed yaml.Node
+			require.NoError(t, yaml.Unmarshal(updated, &parsed))
+			reread, err := Build(updated, parsed.Content[0], 0, false)
+			require.NoError(t, err)
+			node, err = reread.Resolve(test.path)
+			require.NoError(t, err)
+			assert.Equal(t, test.value, node.Value, "the written value reads back")
+		})
+	}
+}
+
+// A document that is one block scalar is read-only: its text can start at
+// column zero, where the span cannot follow it.
+func TestRootBlockScalarIsReadOnly(t *testing.T) {
+	for _, source := range []string{"|\ntext at column zero\nmore\n", "|\n  indented text\n", ">\n  folded\n"} {
+		data := []byte(source)
+		var document yaml.Node
+		require.NoError(t, yaml.Unmarshal(data, &document))
+		root, err := Build(data, document.Content[0], 0, false)
+		require.NoError(t, err)
+		assert.Equal(t, adapter.CapabilityReadOnly, root.Capability, source)
+		assert.Equal(t, "a YAML document that is one block scalar is read-only", root.Reason, source)
+		assert.Nil(t, root.Encode, source)
+	}
+}
+
+// A block scalar refuses the control characters that a quoted scalar
+// refuses. A tab and a line break are text.
+func TestBlockScalarRefusesControlCharacters(t *testing.T) {
+	_, err := EncodeBlockScalar("bad\x01", "|\n  old", 0, 2)
+	require.EqualError(t, err, "YAML string contains unsupported character U+0001")
+	_, err = EncodeBlockScalar("bad\x7f", "|\n  old", 0, 2)
+	require.EqualError(t, err, "YAML string contains unsupported character U+007F")
+	_, err = EncodeBlockScalar("one\r\ntwo", "|\n  old", 0, 2)
+	require.EqualError(t, err, "a YAML block scalar cannot hold a carriage return")
+
+	encoded, err := EncodeBlockScalar("tab\there\nnext\n", "|\n  old", 0, 2)
+	require.NoError(t, err)
+	assert.Equal(t, "|\n  tab\there\n  next", string(encoded))
+}
+
+// A block scalar in a file with CRLF line endings writes back with CRLF
+// line endings, so the file keeps one line ending.
+func TestBlockScalarKeepsCRLFLineEndings(t *testing.T) {
+	data := []byte("prompt: | # notes\r\n  one\r\n  two\r\nnext: value\r\n")
+	var document yaml.Node
+	require.NoError(t, yaml.Unmarshal(data, &document))
+	root, err := Build(data, document.Content[0], 0, false)
+	require.NoError(t, err)
+	prompt := root.Fields["prompt"]
+	assert.Equal(t, "one\ntwo\n", prompt.Value)
+	assert.Equal(t, "| # notes\r\n  one\r\n  two", string(data[prompt.Start:prompt.End]))
+
+	encoded, err := prompt.Encode("first\nsecond\n")
+	require.NoError(t, err)
+	assert.Equal(t, "| # notes\r\n  first\r\n  second", string(encoded))
+	updated := string(data[:prompt.Start]) + string(encoded) + string(data[prompt.End:])
+	assert.Equal(t, "prompt: | # notes\r\n  first\r\n  second\r\nnext: value\r\n", updated)
+	var parsed map[string]string
+	require.NoError(t, yaml.Unmarshal([]byte(updated), &parsed))
+	assert.Equal(t, "first\nsecond\n", parsed["prompt"])
 }

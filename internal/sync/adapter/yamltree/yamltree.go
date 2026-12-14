@@ -62,12 +62,15 @@ func ScalarSpan(region Region, node *yaml.Node, flow bool) (start, end int, raw 
 // yamlBlockScalar returns the raw text of a block scalar: its header, such
 // as "|" or ">-", and every content line up to the last line that has text.
 // The content lines are the lines after the header that are blank or that
-// are indented at least as far as the first line with text. The blank lines
-// after the last text belong to the chomping, not to the span. A header with
-// an indentation indicator or with keep chomping (+) is not exact, so the
-// scalar stays read-only.
+// are indented at least as far as the first line with text. A line that is
+// not deeper than the parent of the scalar, such as the next key, ends the
+// content. The blank lines after the last text belong to the chomping, not
+// to the span. A header with an indentation indicator or with keep chomping
+// (+) is not exact, so the scalar stays read-only.
 func yamlBlockScalar(lines [][]byte, headerLine, headerStart int) (raw string, exact bool) {
-	header := bytes.TrimRight(lines[headerLine], "\r\n")[headerStart:]
+	headerText := bytes.TrimRight(lines[headerLine], "\r\n")
+	header := headerText[headerStart:]
+	parent := yamlParentIndent(headerText[:headerStart])
 	indicators := header
 	if comment := bytes.IndexByte(indicators, '#'); comment >= 0 {
 		indicators = indicators[:comment]
@@ -88,10 +91,12 @@ func yamlBlockScalar(lines [][]byte, headerLine, headerStart int) (raw string, e
 			continue
 		}
 		indent := len(text) - len(trimmed)
+		// The yaml library reads a root block scalar with text at column
+		// zero as empty, so a line at column zero is never content.
+		if indent == 0 || indent <= parent {
+			break
+		}
 		if contentIndent < 0 {
-			if indent == 0 {
-				break
-			}
 			contentIndent = indent
 		}
 		if indent < contentIndent {
@@ -109,18 +114,70 @@ func yamlBlockScalar(lines [][]byte, headerLine, headerStart int) (raw string, e
 	return buffer.String(), exact
 }
 
+// yamlParentIndent returns the indent of the node that holds a block
+// scalar, from the text of its line before the header: the column of the
+// key, or of the last "- " item marker. The content of the scalar must be
+// deeper than that indent, and an indentation indicator counts from it. A
+// header alone on its line has no parent on the line, so the result is one
+// less than its column, which is -1 for the root of a document.
+func yamlParentIndent(prefix []byte) int {
+	column, marker := 0, -1
+	for column < len(prefix) {
+		switch {
+		case prefix[column] == ' ':
+			column++
+		case prefix[column] == '-' && (column+1 == len(prefix) || prefix[column+1] == ' '):
+			marker = column
+			column++
+		default:
+			return column
+		}
+	}
+	if marker < 0 {
+		return column - 1
+	}
+	return marker
+}
+
+// yamlIndentStep returns the indent step of a document: the smallest indent
+// of a line with text, or two for a document with no indented line.
+func yamlIndentStep(data []byte) int {
+	step := 0
+	for _, line := range bytes.Split(data, []byte("\n")) {
+		trimmed := bytes.TrimLeft(line, " ")
+		if len(bytes.TrimSpace(trimmed)) == 0 || trimmed[0] == '#' {
+			continue
+		}
+		indent := len(line) - len(trimmed)
+		if indent > 0 && (step == 0 || indent < step) {
+			step = indent
+		}
+	}
+	if step == 0 {
+		return 2
+	}
+	return step
+}
+
 // EncodeBlockScalar writes a value as a literal block scalar with the indent
-// of the block scalar that it replaces. The chomping indicator follows the
-// trailing newline of the value: none gives "-", one gives the default. A
-// value with blank lines at its end has no block form here. A comment on
-// the header stays.
-func EncodeBlockScalar(value, previous string) ([]byte, error) {
+// of the block scalar that it replaces. A block with no content line gets
+// the indent of its parent plus the step of the document. The chomping
+// indicator follows the trailing newline of the value: none gives "-", one
+// gives the default. A value with blank lines at its end has no block form
+// here. A value whose first line starts with spaces gets an indentation
+// indicator, so that YAML keeps those spaces. A comment on the header stays,
+// and the line ending of the replaced block stays.
+func EncodeBlockScalar(value, previous string, parent, step int) ([]byte, error) {
+	newline := "\n"
+	if strings.Contains(previous, "\r\n") {
+		newline = "\r\n"
+	}
 	header, body, _ := strings.Cut(previous, "\n")
 	comment := ""
 	if at := strings.Index(header, "#"); at >= 0 {
 		comment = " " + strings.TrimSpace(header[at:])
 	}
-	indent := "  "
+	indent := strings.Repeat(" ", parent+step)
 	for _, line := range strings.Split(body, "\n") {
 		if strings.TrimSpace(line) != "" {
 			indent = line[:len(line)-len(strings.TrimLeft(line, " "))]
@@ -139,13 +196,30 @@ func EncodeBlockScalar(value, previous string) ([]byte, error) {
 	if strings.ContainsAny(text, "\r") {
 		return nil, fmt.Errorf("a YAML block scalar cannot hold a carriage return")
 	}
+	if err := yamlTextError(text); err != nil {
+		return nil, err
+	}
 	lines := strings.Split(text, "\n")
+	indicator := ""
+	for _, line := range lines {
+		if line == "" {
+			continue
+		}
+		if line[0] == ' ' {
+			width := len(indent) - parent
+			if width < 1 || width > 9 {
+				return nil, fmt.Errorf("a YAML block scalar at this depth cannot start with spaces")
+			}
+			indicator = strconv.Itoa(width)
+		}
+		break
+	}
 	for index, line := range lines {
 		if line != "" {
 			lines[index] = indent + line
 		}
 	}
-	return []byte("|" + chomp + comment + "\n" + strings.Join(lines, "\n")), nil
+	return []byte("|" + indicator + chomp + comment + newline + strings.Join(lines, newline)), nil
 }
 
 func byteOffsetForColumn(line []byte, column int) int {
@@ -227,22 +301,43 @@ func quotedYAML(value string) string {
 // EncodeString writes a string in the quoting style of the scalar that it
 // replaces. It rejects characters that YAML cannot hold.
 func EncodeString(value, previous string) ([]byte, error) {
+	if err := yamlTextError(value); err != nil {
+		return nil, err
+	}
+	return []byte(quoteYAML(value, previous)), nil
+}
+
+// yamlTextError reports the first character of value that YAML cannot hold.
+// A line break and a tab are text.
+func yamlTextError(value string) error {
 	for _, character := range value {
 		valid := character == '\n' || character == '\r' || character == '\t' ||
 			character >= 0x20 && character <= 0xd7ff ||
 			character >= 0xe000 && character <= 0xfffd ||
 			character >= 0x10000 && character <= utf8.MaxRune
 		if !valid || unicode.IsControl(character) && character != '\n' && character != '\r' && character != '\t' {
-			return nil, fmt.Errorf("YAML string contains unsupported character U+%04X", character)
+			return fmt.Errorf("YAML string contains unsupported character U+%04X", character)
 		}
 	}
-	return []byte(quoteYAML(value, previous)), nil
+	return nil
 }
 
 // Build builds the logical node of one YAML node. flow is true
 // inside a flow sequence or a flow mapping.
 func Build(data []byte, node *yaml.Node, offset int, flow bool) (*adapter.Node, error) {
-	return build(data, node, offset, flow, map[*yaml.Node]bool{})
+	result, err := build(data, node, offset, flow, map[*yaml.Node]bool{})
+	// A document that is one block scalar has no key to indent from, and
+	// its text can start at column zero, so it has no exact span.
+	if err == nil && node.Kind == yaml.ScalarNode && yamlBlockStyle(node) {
+		result.MarkReadOnly("a YAML document that is one block scalar is read-only")
+	}
+	return result, err
+}
+
+// yamlBlockStyle reports whether a scalar is a literal (|) or a folded (>)
+// block scalar.
+func yamlBlockStyle(node *yaml.Node) bool {
+	return node.Style == yaml.LiteralStyle || node.Style == yaml.FoldedStyle
 }
 
 // build is Build with the set of anchored nodes that are still being built.
@@ -381,7 +476,7 @@ func yamlValueNode(data []byte, node *yaml.Node, offset int, flow bool) (*adapte
 	}
 	// A block scalar (| or >) reads and writes back as a literal block. Its
 	// header can still make it read-only, through exact.
-	block := node.Style == yaml.LiteralStyle || node.Style == yaml.FoldedStyle
+	block := yamlBlockStyle(node)
 	readOnly := !exact || node.Anchor != "" || customYAMLTag(node.Tag)
 	reason := "YAML anchors, tags, block scalars with indicators, and multi-line plain scalars are read-only"
 	var result *adapter.Node
@@ -389,7 +484,13 @@ func yamlValueNode(data []byte, node *yaml.Node, offset int, flow bool) (*adapte
 	case "!!str":
 		encode := EncodeString
 		if block {
-			encode = EncodeBlockScalar
+			encode = func(text, previous string) ([]byte, error) {
+				// The parent indent comes from the line of the header:
+				// the key, or the item marker, before the header.
+				local := start - offset
+				lineStart := bytes.LastIndexByte(data[:local], '\n') + 1
+				return EncodeBlockScalar(text, previous, yamlParentIndent(data[lineStart:local]), yamlIndentStep(data))
+			}
 		}
 		result = adapter.String(node.Value, start, end, func(text string) ([]byte, error) {
 			return encode(text, raw)
