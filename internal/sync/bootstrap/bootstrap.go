@@ -319,7 +319,7 @@ func finishSelection(options Options, files []synclocal.VariationFile) error {
 		return errors.Join(err, options.Store.RollbackCreation(creation))
 	}
 
-	writeSummary(options.Output, options.Initial, len(creation.VariationPaths), "variation")
+	writeSummary(options.Output, len(creation.VariationPaths), "variation")
 	return nil
 }
 
@@ -371,17 +371,14 @@ func writeNoChangeSummary(output io.Writer, dryRun bool) {
 	_ = syncconsole.New(output).Line(message)
 }
 
-// writeSummary reports how many files of kind the add created.
-func writeSummary(output io.Writer, initial bool, count int, kind string) {
-	verb := "Added"
-	if initial {
-		verb = "Bootstrapped"
-	}
+// writeSummary reports how many files of kind the add created. The first
+// add of a repository says the same as every later add.
+func writeSummary(output io.Writer, count int, kind string) {
 	noun := kind + " file"
 	if count != 1 {
 		noun += "s"
 	}
-	_ = syncconsole.New(output).Printf("%s %d %s in %s.\n", verb, count, noun, syncdomain.RootDir)
+	_ = syncconsole.New(output).Printf("Added %d %s in %s.\n", count, noun, syncdomain.RootDir)
 }
 
 // writePreviews lists each file that the add creates, with its number of

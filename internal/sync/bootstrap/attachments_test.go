@@ -22,7 +22,7 @@ func TestRunAddsToolsAndSkillsFromLaunchDarkly(t *testing.T) {
 		initial    bool
 		wantOutput string
 	}{
-		{kind: syncdomain.KindTool, initial: true, wantOutput: "Bootstrapped 1 tool file in .launchdarkly.\n"},
+		{kind: syncdomain.KindTool, initial: true, wantOutput: "Added 1 tool file in .launchdarkly.\n"},
 		{kind: syncdomain.KindSkill, wantOutput: "Added 1 skill file in .launchdarkly.\n"},
 	} {
 		t.Run(string(test.kind), func(t *testing.T) {

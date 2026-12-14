@@ -31,4 +31,4 @@ Global Flags:
       --base-uri string       LaunchDarkly base URI (default "https://app.launchdarkly.com")
       --fields strings        Comma-separated list of top-level fields to include in JSON output (e.g., --fields key,name,kind)
       --json                  Output JSON format (shorthand for --output json)
-  -o, --output string         Output format: json, plaintext, or markdown (default: plaintext in a terminal, json otherwise) (default "plaintext")
+  -o, --output string         Output format: json, plaintext, or markdown (default "plaintext")

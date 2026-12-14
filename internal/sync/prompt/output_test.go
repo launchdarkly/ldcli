@@ -339,6 +339,7 @@ func TestPlanSummaryCountsRepinsSeparately(t *testing.T) {
 
 func TestWriteOutcomeOutputMirrorsThePlan(t *testing.T) {
 	plan := reviewTestPlan()
+	plan.Resources[1].Diff["tools"] = variationFieldDiff{}
 	outcomes := []ResourceOutcome{
 		{ID: plan.Resources[0].ID, Action: ActionUpdateManifest, Status: OutcomeSucceeded},
 		{
@@ -361,6 +362,22 @@ Failed: variation production/support/second: write failed
 2 applied, 1 failed. 1 in sync.
 `, output.String())
 	assert.Equal(t, "version 4", resultReason(PlannedResource{Action: ActionUpdateServer}, ResourceOutcome{Version: 4}))
+}
+
+// A push returns the pins of the variation, but the result names them only
+// when the plan moved them. A message edit says what changed.
+func TestResultReasonNamesTheChangeWhenThePinsDidNotMove(t *testing.T) {
+	pins := []syncdomain.AttachmentRef{{Key: "search", Version: 4}}
+	edited := reviewTestPlan().Resources[1]
+
+	assert.Equal(t, "instructions changed", resultReason(edited, ResourceOutcome{pins: pins}))
+
+	edited.ServerHasStaleAttachmentPins = true
+	assert.Equal(t, "pins search v4", resultReason(edited, ResourceOutcome{pins: pins}))
+
+	attached := reviewTestPlan().Resources[1]
+	attached.Diff["tools"] = variationFieldDiff{}
+	assert.Equal(t, "pins search v4", resultReason(attached, ResourceOutcome{pins: pins}))
 }
 
 func TestWritePlanDescribesMissingLaunchDarklyVariation(t *testing.T) {
