@@ -389,6 +389,7 @@ func yamlMappingNode(data []byte, node *yaml.Node, offset int, flow bool, open m
 	reason := "YAML anchors and tags are read-only"
 	var merges []*adapter.Node
 	merged := false
+	indent := yamlCollectionIndent(data, node)
 	for index := 0; index+1 < len(node.Content); index += 2 {
 		keyNode, valueNode := node.Content[index], node.Content[index+1]
 		if keyNode.Kind != yaml.ScalarNode || keyNode.Tag != "!!str" && keyNode.Tag != "!!merge" {
@@ -406,11 +407,9 @@ func yamlMappingNode(data []byte, node *yaml.Node, offset int, flow bool, open m
 				"Remove the duplicate key.",
 			)
 		}
-		// The mapping holds the value, so its column is the indent that
-		// the content of a block scalar value must exceed. The column of
-		// the key is the same in a plain entry, but it sits past the "?"
-		// indicator in an explicit entry.
-		child, err := build(data, valueNode, offset, flow, node.Column-1, open)
+		// The mapping holds the value, so its indent is the indent that
+		// the content of a block scalar value must exceed.
+		child, err := build(data, valueNode, offset, flow, indent, open)
 		if err != nil {
 			return nil, err
 		}
@@ -462,9 +461,9 @@ func invalidMerge() error {
 func yamlSequenceNode(data []byte, node *yaml.Node, offset int, flow bool, open map[*yaml.Node]bool) (*adapter.Node, error) {
 	items := make([]*adapter.Node, 0, len(node.Content))
 	values := make([]any, 0, len(node.Content))
+	indent := yamlCollectionIndent(data, node)
 	for _, childNode := range node.Content {
-		// The column of the sequence is the column of its "-" markers.
-		child, err := build(data, childNode, offset, flow, node.Column-1, open)
+		child, err := build(data, childNode, offset, flow, indent, open)
 		if err != nil {
 			return nil, err
 		}
@@ -478,6 +477,27 @@ func yamlSequenceNode(data []byte, node *yaml.Node, offset int, flow bool, open 
 		result.MarkReadOnly("YAML anchors and tags are read-only")
 	}
 	return result, nil
+}
+
+// yamlCollectionIndent returns the indent of a block mapping or sequence:
+// the column of its first key, "?" indicator, or "-" marker. The column of
+// a plain collection is that column. A tag or an anchor, such as "!!map" or
+// "&shared", takes the column of the node, and the entries start on a later
+// line, so the indent is then the indent of the first line with text after
+// the line of the tag.
+func yamlCollectionIndent(data []byte, node *yaml.Node) int {
+	if node.Style&yaml.TaggedStyle == 0 && node.Anchor == "" {
+		return node.Column - 1
+	}
+	lines := bytes.Split(data, []byte("\n"))
+	for index := node.Line; index < len(lines); index++ {
+		trimmed := bytes.TrimLeft(lines[index], " ")
+		if len(bytes.TrimSpace(trimmed)) == 0 || trimmed[0] == '#' {
+			continue
+		}
+		return len(lines[index]) - len(trimmed)
+	}
+	return node.Column - 1
 }
 
 func yamlValueNode(data []byte, node *yaml.Node, offset int, flow bool, parent int) (*adapter.Node, error) {

@@ -450,3 +450,36 @@ func TestBlockScalarUnderAnExplicitKeyUsesTheMappingIndent(t *testing.T) {
 	updated = writeYAML(t, []byte("outer:\n  ? key\n  : |\n    text\n  next: x\n"), "outer.key", "new\n")
 	assert.Equal(t, "outer:\n  ? key\n  : |\n    new\n  next: x\n", string(updated), "nested explicit key")
 }
+
+// A tagged mapping or sequence, such as "!!map" or "!!seq", has its column
+// on the tag, which can sit to the right of its entries. The indent of the
+// collection comes from its first entry line instead, so content indented
+// just past the key or the "-" marker is inside the span and a write
+// replaces all of it.
+func TestBlockScalarUnderATaggedCollectionUsesTheEntryIndent(t *testing.T) {
+	data := []byte("!!map\nkey: |\n  text\nnext: x\n")
+	node := buildYAML(t, data, "key")
+	assert.Equal(t, "|\n  text", string(data[node.Start:node.End]))
+	updated := writeYAML(t, data, "key", "new\n")
+	assert.Equal(t, "!!map\nkey: |\n  new\nnext: x\n", string(updated), "tagged root mapping")
+
+	data = []byte("a: !!map\n  key: |\n   text\n  next: x\n")
+	node = buildYAML(t, data, "a.key")
+	assert.Equal(t, "|\n   text", string(data[node.Start:node.End]), "content one space past the key")
+	updated = writeYAML(t, data, "a.key", "new\n")
+	assert.Equal(t, "a: !!map\n  key: |\n   new\n  next: x\n", string(updated), "tagged nested mapping")
+	updated = writeYAML(t, data, "a.key", "  indented\nplain\n")
+	assert.Equal(t, "a: !!map\n  key: |1\n     indented\n   plain\n  next: x\n", string(updated), "indicator from the key indent")
+
+	updated = writeYAML(t, []byte("a: !!map # note\n\n  # comment\n  key: |\n   text\n  next: x\n"), "a.key", "new\n")
+	assert.Equal(t, "a: !!map # note\n\n  # comment\n  key: |\n   new\n  next: x\n", string(updated), "comment lines under the tag")
+
+	updated = writeYAML(t, []byte("items:\n  - !!map\n    key: |\n      text\n  - next\n"), "items[0].key", "new\n")
+	assert.Equal(t, "items:\n  - !!map\n    key: |\n      new\n  - next\n", string(updated), "tagged mapping in a list")
+
+	data = []byte("a: !!seq\n  - |\n   text\n  - next\n")
+	node = buildYAML(t, data, "a[0]")
+	assert.Equal(t, "|\n   text", string(data[node.Start:node.End]), "content one space past the marker")
+	updated = writeYAML(t, data, "a[0]", "new\n")
+	assert.Equal(t, "a: !!seq\n  - |\n   new\n  - next\n", string(updated), "tagged sequence")
+}
