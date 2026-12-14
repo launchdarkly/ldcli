@@ -286,7 +286,7 @@ func TestPromptCommandsRegisterTargetFlags(t *testing.T) {
 		"add":         {path: []string{"add"}, help: questionFlagHelp},
 		"detach":      {path: []string{"detach"}, help: questionFlagHelp},
 		"attach tool": {path: []string{"attach", "tool"}, help: targetFlagHelp{project: questionFlagHelp.project, projectDefault: true}},
-		"link":        {path: []string{"link"}, help: questionFlagHelp},
+		"link":        {path: []string{"link"}, help: linkFlagHelp(syncdomain.KindVariation)},
 	}
 
 	for name, test := range tests {

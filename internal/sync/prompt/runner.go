@@ -99,6 +99,16 @@ func (runner Runner) Run(options Options) error {
 }
 
 func (runner Runner) runSourceLink(options Options, workspace syncWorkspace, action SourceLinkAction) error {
+	if action.ID == (syncdomain.ResourceID{}) {
+		// The flags left out a part of the target, so ask for it, or name
+		// every missing flag at once.
+		id, canceled, err := runner.linkTarget(options, runner.api(options), action)
+		if err != nil || canceled {
+			return err
+		}
+		action.ID = id
+		options.Action = action
+	}
 	prepared, err := synclink.Prepare(synclink.Options{
 		Store:            workspace.local,
 		RepositoryRoot:   workspace.root,
