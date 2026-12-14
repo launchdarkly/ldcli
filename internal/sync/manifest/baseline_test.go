@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"errors"
 	"io/fs"
 	"testing"
 
@@ -328,4 +329,64 @@ func TestAdoptRemoteMakesTheSaveWriteAnUnchangedLockEntry(t *testing.T) {
 	assert.Equal(t, fingerprint("a"), sent.Resources[0].Fingerprint, "the save sends this copy's entry")
 	assert.Equal(t, 2, sent.Resources[0].Version, "with the version of the remote entry")
 	assert.Equal(t, fingerprint("a"), baseline.Lock.Resources[0].Fingerprint, "the baseline itself does not change")
+}
+
+// A save writes the projects in order and stops at the first failure. Its
+// error lists the projects that it wrote, so that the caller can tell which
+// entries the remote manifest has. A failed sync.lock write lists them all.
+func TestSaveReportsTheProjectsThatItWroteBeforeAFailure(t *testing.T) {
+	entry := func(projectKey string) Resource {
+		return Resource{
+			ResourceKind: syncdomain.KindVariation, ProjectKey: projectKey, LookupKey: "support/default",
+			Fingerprint: fingerprint("a"), Version: 1,
+		}
+	}
+	content, err := encodeLock(Manifest{Resources: []Resource{entry("alpha"), entry("beta")}})
+	require.NoError(t, err)
+	newClient := func() *manifestClient {
+		return &manifestClient{
+			manifests:      map[string]syncapi.SyncManifest{"alpha": remoteManifest(fingerprint("a"), 1), "beta": remoteManifest(fingerprint("a"), 1)},
+			patchResponses: []syncapi.SyncManifest{remoteManifest(fingerprint("b"), 2), remoteManifest(fingerprint("b"), 2)},
+		}
+	}
+	changeBoth := func(baseline Baseline) Manifest {
+		next := baseline.Lock.Clone()
+		next.SetFingerprint(syncdomain.VariationID("alpha", "support", "default"), fingerprint("b"))
+		next.SetFingerprint(syncdomain.VariationID("beta", "support", "default"), fingerprint("b"))
+		return next
+	}
+
+	client := newClient()
+	client.patchErr, client.patchErrProject = errors.New("beta write failed"), "beta"
+	lock := &memoryLock{content: content}
+	store := NewBaselineStore(NewStore(client, testSource), lock)
+	baseline, err := store.Load([]string{"alpha", "beta"})
+	require.NoError(t, err)
+	_, err = store.Save(baseline, changeBoth(baseline))
+	var saveErr *SaveError
+	require.ErrorAs(t, err, &saveErr)
+	assert.Equal(t, []string{"alpha"}, saveErr.Written, "alpha was written before beta failed")
+	assert.EqualError(t, err, "beta write failed")
+	assert.Equal(t, content, lock.content, "the lock file does not change")
+
+	client = newClient()
+	failing := &failingLock{memoryLock: memoryLock{content: content}, err: errors.New("disk full")}
+	store = NewBaselineStore(NewStore(client, testSource), failing)
+	baseline, err = store.Load([]string{"alpha", "beta"})
+	require.NoError(t, err)
+	_, err = store.Save(baseline, changeBoth(baseline))
+	require.ErrorAs(t, err, &saveErr)
+	assert.Equal(t, []string{"alpha", "beta"}, saveErr.Written, "every remote write succeeded")
+	assert.EqualError(t, err, "write sync.lock: disk full")
+	assert.Len(t, client.patches, 2)
+}
+
+// failingLock refuses each write of the lock file.
+type failingLock struct {
+	memoryLock
+	err error
+}
+
+func (lock *failingLock) WriteLock([]byte) error {
+	return lock.err
 }

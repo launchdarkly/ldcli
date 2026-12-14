@@ -2,6 +2,7 @@ package prompt
 
 import (
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 	syncapi "github.com/launchdarkly/ldcli/internal/sync/api"
+	syncmanifest "github.com/launchdarkly/ldcli/internal/sync/manifest"
 )
 
 // forbiddenProjectClient refuses each manifest write of one project with a
@@ -96,4 +98,43 @@ func TestFailUnrecordedRowsFailsOnlyTheStaleInSyncRows(t *testing.T) {
 	assert.Equal(t, "manifest entry not recorded: manifest write failed", outcomes[0].Error)
 	assert.Equal(t, OutcomeSucceeded, outcomes[1].Status, "the push happened")
 	assert.Equal(t, OutcomeSucceeded, outcomes[2].Status, "a row that no other copy synced has no manifest write")
+}
+
+// The save writes the projects in order and stops at the first failure. Only
+// the stale row of a project that the save did not write fails. When every
+// remote write succeeded and the sync.lock write failed, no stale row fails,
+// because the remote manifest has each entry.
+func TestFailUnrecordedRowsKeepsTheRowsOfTheWrittenProjects(t *testing.T) {
+	first := PlannedResource{
+		ID:              ResourceID{Kind: syncdomain.KindVariation, ProjectKey: "production", LookupKey: "support/default"},
+		Action:          ActionInSync,
+		SyncedElsewhere: true,
+	}
+	second := PlannedResource{
+		ID:              ResourceID{Kind: syncdomain.KindVariation, ProjectKey: "staging", LookupKey: "support/default"},
+		Action:          ActionInSync,
+		SyncedElsewhere: true,
+	}
+	plan := Plan{Resources: []PlannedResource{first, second}}
+	outcomes := func() []ResourceOutcome {
+		return []ResourceOutcome{
+			{ID: first.ID, Action: ActionInSync, Status: OutcomeSucceeded},
+			{ID: second.ID, Action: ActionInSync, Status: OutcomeSucceeded},
+		}
+	}
+
+	partial := outcomes()
+	failUnrecordedRows(plan, partial, fmt.Errorf("save: %w", &syncmanifest.SaveError{
+		Written: []string{"production"}, Err: errors.New("staging manifest write failed"),
+	}))
+	assert.Equal(t, OutcomeSucceeded, partial[0].Status, "the first project was written")
+	assert.Equal(t, OutcomeFailed, partial[1].Status, "the second project was not written")
+	assert.Equal(t, "manifest entry not recorded: save: staging manifest write failed", partial[1].Error)
+
+	lockOnly := outcomes()
+	failUnrecordedRows(plan, lockOnly, &syncmanifest.SaveError{
+		Written: []string{"production", "staging"}, Err: errors.New("write sync.lock: disk full"),
+	})
+	assert.Equal(t, OutcomeSucceeded, lockOnly[0].Status, "the remote manifest has the entry")
+	assert.Equal(t, OutcomeSucceeded, lockOnly[1].Status, "the remote manifest has the entry")
 }
