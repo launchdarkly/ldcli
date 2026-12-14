@@ -1801,3 +1801,109 @@ func TestCheckSourcesRefusesAPullThatChangesAnUnlinkedAgent(t *testing.T) {
 	}})
 	require.NoError(t, err, "a constant that only the linked agent uses pulls")
 }
+
+// A selector that is not agents[id="..."] still names the linked agent. The
+// check resolves each selector against the parsed file, so an index, a name
+// filter, or a field path below the agent marks that agent as the target.
+func TestCheckSourcesResolvesTheSelectorOfTheLinkedAgent(t *testing.T) {
+	for name, reference := range map[string]Reference{
+		"index": {
+			File: "agents/triage.py", Format: "python", Select: `agents[0]`,
+			Map: map[string]string{"prompt": "instructions"},
+		},
+		"name filter": {
+			File: "agents/triage.py", Format: "python", Select: `agents[name="A"]`,
+			Map: map[string]string{"prompt": "instructions"},
+		},
+		"field path": {
+			File: "agents/triage.py", Format: "python", Select: `agents[id="triage_a"].instructions`,
+			Map: map[string]string{"prompt": "$"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			writeTestFile(t, root, "agents/triage.py",
+				"from agents import Agent\n"+
+					"TRIAGE_PROMPT = \"Sort the request.\"\n"+
+					"triage_a = Agent(name=\"A\", instructions=TRIAGE_PROMPT)\n"+
+					"triage_b = Agent(name=\"B\", instructions=\"Answer billing questions.\")\n")
+			linked := syncdomain.VariationID("project", "triage", "a")
+			writeDescriptorForTest(t, root, linked, reference)
+
+			err := NewStore(root).CheckSources([]SourceReplacement{{
+				ID: linked, Reference: reference,
+				Projection: syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: stringPointer("Sort the request into billing or returns.")},
+			}})
+
+			require.NoError(t, err, "the selector names the agent that changes")
+		})
+	}
+}
+
+// A constant that two agents import from another module is shared as a
+// constant of their own file is. The check parses the importing file with its
+// imports, so the pull is refused and names the agent that nobody linked.
+func TestCheckSourcesRefusesAPullThatChangesAnUnlinkedAgentThroughAnImport(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "agents/prompts.py", "TRIAGE_PROMPT = \"Sort the request.\"\n")
+	writeTestFile(t, root, "agents/triage.py",
+		"from agents import Agent\n"+
+			"from .prompts import TRIAGE_PROMPT\n"+
+			"triage_a = Agent(name=\"A\", instructions=TRIAGE_PROMPT)\n"+
+			"triage_b = Agent(name=\"B\", instructions=TRIAGE_PROMPT)\n")
+	reference := Reference{
+		File: "agents/triage.py", Format: "python", Select: `agents[id="triage_a"]`,
+		Map: map[string]string{"prompt": "instructions"},
+	}
+	linked := syncdomain.VariationID("project", "triage", "a")
+	writeDescriptorForTest(t, root, linked, reference)
+
+	err := NewStore(root).CheckSources([]SourceReplacement{{
+		ID: linked, Reference: reference,
+		Projection: syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: stringPointer("Sort the request into billing or returns.")},
+	}})
+
+	require.Error(t, err)
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, syncdomain.ErrorSourceShared, problem.Code)
+	assert.Equal(t, "agents/triage.py", problem.File)
+	assert.Equal(t, `agents[id="triage_b"] in agents/triage.py also reads the edited value, so this change would change it too`, problem.Message)
+	prompts, readErr := os.ReadFile(filepath.Join(root, "agents", "prompts.py"))
+	require.NoError(t, readErr)
+	assert.Equal(t, "TRIAGE_PROMPT = \"Sort the request.\"\n", string(prompts))
+}
+
+// When a pull edits a constant in its own module, the check also reads each
+// file that a descriptor links and that imports the module. An unlinked agent
+// in such a file that reads the constant stops the pull.
+func TestCheckSourcesRefusesAPullIntoAConstantThatAnotherLinkedFileImports(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "app/prompts.py", "PROMPT = \"Original\"\n")
+	writeTestFile(t, root, "app/other.py",
+		"from agents import Agent\n"+
+			"from .prompts import PROMPT\n"+
+			"own = Agent(name=\"Own\", instructions=\"Answer billing questions.\")\n"+
+			"reader = Agent(name=\"Reader\", instructions=PROMPT)\n")
+	ownID := syncdomain.VariationID("project", "support", "own")
+	writeDescriptorForTest(t, root, ownID, Reference{
+		File: "app/other.py", Format: "python", Select: `agents[id="own"]`, Map: map[string]string{"prompt": "instructions"},
+	})
+	edited := syncdomain.VariationID("project", "support", "edited")
+	editedReference := Reference{
+		File: "app/prompts.py", Format: "python", Select: `constants[id="PROMPT"]`, Map: map[string]string{"prompt": "$"},
+	}
+	writeDescriptorForTest(t, root, edited, editedReference)
+
+	err := NewStore(root).CheckSources([]SourceReplacement{{
+		ID: edited, Reference: editedReference,
+		Projection: syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: stringPointer("Updated")},
+	}})
+
+	require.Error(t, err)
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, syncdomain.ErrorSourceShared, problem.Code)
+	assert.Equal(t, "app/other.py", problem.File)
+	assert.Equal(t, `agents[id="reader"] in app/other.py also reads the edited value, so this change would change it too`, problem.Message)
+}

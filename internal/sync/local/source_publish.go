@@ -107,10 +107,14 @@ func (store Store) prepareSourceReplacements(replacements []SourceReplacement) (
 	if err := verifyTargetProjections(after, replacements); err != nil {
 		return nil, err
 	}
-	if err := store.verifyOtherBindings(before, after, updated, replacements); err != nil {
+	bindings, err := store.sourceBindings()
+	if err != nil {
 		return nil, err
 	}
-	if err := verifyUnlinkedResources(before, updated, replacements); err != nil {
+	if err := verifyOtherBindings(before, after, updated, replacements, bindings); err != nil {
+		return nil, err
+	}
+	if err := verifyUnlinkedResources(before, after, updated, replacements, bindings); err != nil {
 		return nil, err
 	}
 
@@ -307,18 +311,15 @@ func withSortedRelationships(projection syncdomain.Projection) syncdomain.Projec
 
 // verifyOtherBindings proves that no other descriptor that reads an edited
 // file sees a different projection after the edits.
-func (store Store) verifyOtherBindings(
+func verifyOtherBindings(
 	before, after *sourceSnapshot,
 	updated map[string]syncadapter.Document,
 	replacements []SourceReplacement,
+	bindings []sourceBinding,
 ) error {
 	targets := make(map[syncdomain.ResourceID]struct{}, len(replacements))
 	for _, replacement := range replacements {
 		targets[replacement.ID] = struct{}{}
-	}
-	bindings, err := store.sourceBindings()
-	if err != nil {
-		return err
 	}
 	for _, binding := range bindings {
 		if _, target := targets[binding.id]; target {
@@ -355,63 +356,164 @@ func (store Store) verifyOtherBindings(
 	return nil
 }
 
-// verifyUnlinkedResources proves that no agent, prompt, or tool of an edited
-// code file changes with the edit unless it is a target of the write. A pull
-// into a module constant that two agents share would change the agent that
-// nobody linked, and no descriptor would catch that, so the write stops and
-// names the agent.
-func verifyUnlinkedResources(before *sourceSnapshot, updated map[string]syncadapter.Document, replacements []SourceReplacement) error {
-	targets := make(map[string]map[string]bool, len(replacements))
-	for _, replacement := range replacements {
-		key, err := before.key(replacement.Reference.File)
-		if err != nil {
-			continue
+// verifyUnlinkedResources proves that no agent, prompt, or tool that reads
+// an edited code file changes with the edit unless a replacement targets it.
+// A pull into a module constant that two agents share would change the agent
+// that nobody linked, and no descriptor would catch that, so the write stops
+// and names the agent. The check reads each edited file, and each file of a
+// replacement or a descriptor that imports an edited file, with its imports,
+// so that a constant in an edited module reaches the agents that import it.
+func verifyUnlinkedResources(
+	before, after *sourceSnapshot,
+	updated map[string]syncadapter.Document,
+	replacements []SourceReplacement,
+	bindings []sourceBinding,
+) error {
+	checks := make(map[string]Reference, len(updated))
+	for key, document := range updated {
+		if reference, ok := codeReference(document.Path, ""); ok {
+			checks[key] = reference
 		}
-		if targets[key] == nil {
-			targets[key] = make(map[string]bool)
-		}
-		targets[key][replacement.Reference.Select] = true
 	}
-	for _, key := range slices.Sorted(maps.Keys(updated)) {
-		document := updated[key]
-		format, err := syncadapter.InferFormat(syncdomain.ResourceID{}, document.Path)
-		if err != nil || !codeResourceFormat(format) {
+	importers := make([]Reference, 0, len(replacements)+len(bindings))
+	for _, replacement := range replacements {
+		importers = append(importers, replacement.Reference)
+	}
+	for _, binding := range bindings {
+		importers = append(importers, binding.reference)
+	}
+	for _, importer := range importers {
+		reference, ok := codeReference(importer.File, importer.Format)
+		if !ok {
 			continue
 		}
-		previous, err := syncadapter.ParseDocument(before.documents[key], format)
+		key, err := before.key(reference.File)
 		if err != nil {
 			continue
 		}
-		next, err := syncadapter.ParseDocument(document, format)
+		if _, checked := checks[key]; checked {
+			continue
+		}
+		bundle, err := before.bundle(reference)
 		if err != nil {
 			continue
 		}
+		if _, touches := before.touchedFile(bundle, updated); touches {
+			checks[key] = reference
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(checks)) {
+		reference := checks[key]
+		previous, err := parseSourceFile(before, reference)
+		if err != nil {
+			continue
+		}
+		next, err := parseSourceFile(after, reference)
+		if err != nil {
+			continue
+		}
+		targets := targetResources(before, previous, key, replacements)
 		for _, collection := range slices.Sorted(maps.Keys(previous.Fields)) {
 			if collection == "constants" || next.Fields[collection] == nil {
 				continue
 			}
 			for _, item := range previous.Fields[collection].Items {
 				id, ok := resourceIDOf(item)
-				if !ok {
-					continue
-				}
-				selector := fmt.Sprintf("%s[id=%q]", collection, id)
-				if targets[key][selector] {
+				if !ok || targets[item] {
 					continue
 				}
 				after := itemWithID(next.Fields[collection], id)
 				if after == nil || resourceSnapshot(item) == resourceSnapshot(after) {
 					continue
 				}
+				selector := fmt.Sprintf("%s[id=%q]", collection, id)
 				return syncdomain.NewProblem(
 					syncdomain.ErrorSourceShared,
-					fmt.Sprintf("%s in %s also reads the edited value, so this change would change it too", selector, document.Path),
+					fmt.Sprintf("%s in %s also reads the edited value, so this change would change it too", selector, reference.File),
 					fmt.Sprintf("Give the linked resource its own constant, or link %s too, so that both sync.", selector),
-				).WithFile(document.Path, 0, 0)
+				).WithFile(reference.File, 0, 0)
 			}
 		}
 	}
 	return nil
+}
+
+// codeReference returns a reference to a file of a code format. An empty
+// format comes from the extension of the file.
+func codeReference(file, format string) (Reference, bool) {
+	if format == "" {
+		inferred, err := syncadapter.InferFormat(syncdomain.ResourceID{}, file)
+		if err != nil {
+			return Reference{}, false
+		}
+		format = inferred
+	}
+	if !codeResourceFormat(format) {
+		return Reference{}, false
+	}
+	return Reference{File: file, Format: format}, true
+}
+
+// parseSourceFile parses a file of a snapshot with the imports that its
+// format reports, so that an imported constant has its value.
+func parseSourceFile(snapshot *sourceSnapshot, reference Reference) (*syncadapter.Node, error) {
+	bundle, err := snapshot.bundle(reference)
+	if err != nil {
+		return nil, err
+	}
+	return syncadapter.Parse(bundle, reference.Format)
+}
+
+// targetResources returns the resources of a parsed file that the
+// replacements write. A selector such as agents[0], agents[name="A"], or
+// agents[id="a"].instructions resolves to a node of a resource, so the check
+// resolves each selector against the tree instead of comparing its text.
+func targetResources(before *sourceSnapshot, root *syncadapter.Node, key string, replacements []SourceReplacement) map[*syncadapter.Node]bool {
+	targets := make(map[*syncadapter.Node]bool)
+	for _, replacement := range replacements {
+		fileKey, err := before.key(replacement.Reference.File)
+		if err != nil || fileKey != key {
+			continue
+		}
+		selected, err := root.Resolve(replacement.Reference.Select)
+		if err != nil {
+			continue
+		}
+		for _, collection := range root.Fields {
+			for _, item := range collection.Items {
+				if containsNode(item, selected) {
+					targets[item] = true
+				}
+			}
+		}
+	}
+	return targets
+}
+
+// containsNode reports whether node is root or a node below it.
+func containsNode(root, node *syncadapter.Node) bool {
+	return containsNodeFrom(root, node, map[*syncadapter.Node]bool{})
+}
+
+func containsNodeFrom(root, node *syncadapter.Node, visited map[*syncadapter.Node]bool) bool {
+	if root == nil || visited[root] {
+		return false
+	}
+	if root == node {
+		return true
+	}
+	visited[root] = true
+	for _, child := range root.Fields {
+		if containsNodeFrom(child, node, visited) {
+			return true
+		}
+	}
+	for _, child := range root.Items {
+		if containsNodeFrom(child, node, visited) {
+			return true
+		}
+	}
+	return false
 }
 
 // codeResourceFormat reports whether a format has agents, prompts, and tools
