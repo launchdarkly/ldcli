@@ -518,6 +518,17 @@ func Constant(id string, value *adapter.Node) *adapter.Node {
 	}
 }
 
+// ConstantAt returns a constant that records the byte span of its declaration
+// on its id field, so that a list of the file can name the line of the
+// declaration. The resource itself keeps the span of the value, because a
+// write replaces the value. An alias, `COPY = BASE`, binds the literal of
+// BASE, so only the id field knows where COPY is declared.
+func ConstantAt(id string, value *adapter.Node, start, end int) *adapter.Node {
+	resource := Constant(id, value)
+	resource.Fields["id"].Start, resource.Fields["id"].End = start, end
+	return resource
+}
+
 // Receiver finds the instance that a dotted callable is called on, and the
 // method after it. A receiver can be a name or an attribute chain, such as
 // self.client or this.client, so the longest prefix that names an instance
@@ -604,7 +615,10 @@ func (ids *FallbackIDs) Distinguish(resource *adapter.Node, fallback string) {
 	if count := ids.seen[fallback]; count > 1 {
 		id = fmt.Sprintf("%s#%d", fallback, count)
 	}
+	// The positional id keeps the declaration span of a constant.
+	previous := resource.Fields["id"]
 	resource.Fields["id"] = adapter.PositionalID(id)
+	resource.Fields["id"].Start, resource.Fields["id"].End = previous.Start, previous.End
 }
 
 // DistinguishDuplicates gives each of the resources that share an id an

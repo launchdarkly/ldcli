@@ -540,8 +540,9 @@ func configuredProjectYields(cmd *cobra.Command, args []string, fromCommandLine 
 		return fromCommandLine[toFlag]
 	}
 	// A link with --list names no target, so the configuration does not
-	// fill --project.
-	if fromCommandLine[listFlag] {
+	// fill --project. The flag must be true on the command line: a link with
+	// --list=false links as usual.
+	if list, _ := cmd.Flags().GetBool(listFlag); list && fromCommandLine[listFlag] {
 		return true
 	}
 	return len(args) != 0

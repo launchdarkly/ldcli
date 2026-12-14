@@ -174,3 +174,73 @@ func TestListReportsAParseError(t *testing.T) {
 	_, err := adapter.List(adaptertest.Bundle("prompt.json", []byte(`{"name": `)), "json", syncdomain.KindVariation)
 	require.Error(t, err)
 }
+
+// A prompt that an assignment names records the line of the assignment, as
+// an agent and an unassigned prompt do.
+func TestListNamesTheLineOfAnAssignedPythonPrompt(t *testing.T) {
+	source := `from langchain_core.prompts import PromptTemplate
+
+INTRO = "Be brief."
+
+greeting = PromptTemplate.from_template("Say hello to {name}.")
+`
+	items, err := adapter.List(adaptertest.Bundle("app/prompts.py", []byte(source)), "python", syncdomain.KindVariation)
+	require.NoError(t, err)
+	require.Len(t, items, 2)
+	assert.Equal(t, "prompt", items[0].Kind)
+	assert.Equal(t, "greeting", items[0].ID)
+	assert.Equal(t, 5, items[0].Line, "the prompt is on the line of its assignment")
+	assert.Equal(t, map[string]string{"prompt": "template"}, items[0].Map)
+	assert.True(t, items[0].CanSync())
+	assert.Equal(t, "INTRO", items[1].ID)
+	assert.Equal(t, 3, items[1].Line)
+}
+
+// An alias of a constant is listed on the line that binds the alias, not on
+// the line of the literal that it binds. An alias of an imported string is a
+// constant of the listed file, so it has a line too.
+func TestListNamesTheLineOfAnAliasedConstant(t *testing.T) {
+	tests := map[string]struct {
+		format, primary, dependency, source, imported string
+	}{
+		"python": {
+			format: "python", primary: "app/agents.py", dependency: "app/texts.py",
+			source: `from .texts import REMOTE
+
+BASE = "Be brief."
+COPY = BASE
+ALSO = REMOTE
+`,
+			imported: "REMOTE = \"Say hello.\"\n",
+		},
+		"typescript": {
+			format: "typescript", primary: "src/agents.ts", dependency: "src/texts.ts",
+			source: `import { REMOTE } from "./texts";
+
+const BASE = "Be brief.";
+const COPY = BASE;
+export const ALSO = REMOTE;
+`,
+			imported: "export const REMOTE = \"Say hello.\";\n",
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			bundle := adapter.SourceBundle{
+				Primary: adapter.Document{Path: test.primary, Data: []byte(test.source)},
+				Dependencies: map[string]adapter.Document{
+					test.dependency: {Path: test.dependency, Data: []byte(test.imported)},
+				},
+			}
+			items, err := adapter.List(bundle, test.format, syncdomain.KindVariation)
+			require.NoError(t, err)
+			lines := map[string]int{}
+			for _, item := range items {
+				assert.Equal(t, "string constant", item.Kind, item.ID)
+				assert.True(t, item.CanSync(), item.ID)
+				lines[item.ID] = item.Line
+			}
+			assert.Equal(t, map[string]int{"BASE": 3, "COPY": 4, "ALSO": 5}, lines)
+		})
+	}
+}

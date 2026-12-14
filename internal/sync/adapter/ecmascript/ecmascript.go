@@ -262,8 +262,10 @@ func typeScriptAssignedCall(call *sitter.Node) bool {
 // value or a constant of the same file that is declared before it.
 func typeScriptConstants(root *sitter.Node, source []byte, imported map[string]*adapter.Node) (map[string]*adapter.Node, []*adapter.Node) {
 	type declaration struct {
-		id    string
-		value *sitter.Node
+		id string
+		// node is the declaration, whose span a list of the file names.
+		// value is the value of the declaration.
+		node, value *sitter.Node
 	}
 	var declarations []declaration
 	counts := map[string]int{}
@@ -274,7 +276,7 @@ func typeScriptConstants(root *sitter.Node, source []byte, imported map[string]*
 		for _, export := range typeScriptModuleExports(node, source) {
 			if export.value != nil {
 				id := typeScriptQualifiedID(node, export.local, source)
-				declarations = append(declarations, declaration{id: id, value: export.value})
+				declarations = append(declarations, declaration{id: id, node: export.value, value: export.value})
 				counts[id]++
 			}
 		}
@@ -282,7 +284,7 @@ func typeScriptConstants(root *sitter.Node, source []byte, imported map[string]*
 		// constant that a default import binds.
 		if node.Kind() == "export_statement" {
 			if valueNode := typeScriptDefaultExport(node, source); valueNode != nil {
-				declarations = append(declarations, declaration{id: "default", value: valueNode})
+				declarations = append(declarations, declaration{id: "default", node: node, value: valueNode})
 				counts["default"]++
 			}
 			return
@@ -336,7 +338,7 @@ func typeScriptConstants(root *sitter.Node, source []byte, imported map[string]*
 			return
 		}
 		id := typeScriptBindingID(node, code.Text(name, source), source)
-		declarations = append(declarations, declaration{id: id, value: valueNode})
+		declarations = append(declarations, declaration{id: id, node: node, value: valueNode})
 		counts[id]++
 	})
 	declared := func(id string) bool { return counts[id] != 0 }
@@ -453,7 +455,7 @@ func typeScriptConstants(root *sitter.Node, source []byte, imported map[string]*
 		}
 		values[item.id] = value
 		code.RecordDeclaration(values, item.id, int(item.value.EndByte()))
-		resource := code.Constant(item.id, value)
+		resource := code.ConstantAt(item.id, value, int(item.node.StartByte()), int(item.node.EndByte()))
 		// A binding of a nested block resolves the uses in its block, and
 		// is not a constant of the file.
 		if !typeScriptBlockScoped(item.id) {

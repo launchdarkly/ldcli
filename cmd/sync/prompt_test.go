@@ -606,4 +606,10 @@ func TestLinkListIgnoresTheConfiguredProject(t *testing.T) {
 	require.NoError(t, link.ParseFlags([]string{"--file", "agents.py"}))
 	require.NoError(t, link.Args(link, nil))
 	assert.Equal(t, "from-config", mustString(link, "project"), "a link without --list takes the configured project")
+
+	link, _, err = NewSyncCmd(nil, nil).Find([]string{"prompts", "link"})
+	require.NoError(t, err)
+	require.NoError(t, link.ParseFlags([]string{"--file", "agents.py", "--list=false"}))
+	require.NoError(t, link.Args(link, nil))
+	assert.Equal(t, "from-config", mustString(link, "project"), "a link with --list=false takes the configured project")
 }

@@ -117,7 +117,7 @@ func parsePython(document adapter.Document, imported map[string]*adapter.Node) (
 		calls := pythonPromptCalls(value, aliases, document.Data)
 		for index, call := range calls {
 			fields := pythonPromptFields(call, aliases, document.Data, constants)
-			resource := adapter.Resource(id, fields)
+			resource := adapter.ResourceAt(id, fields, int(node.StartByte()), int(node.EndByte()))
 			switch {
 			case len(calls) > 1:
 				// The ordinal is the position of the prompt in the chain.
@@ -1149,7 +1149,7 @@ func pythonConstants(root *sitter.Node, source []byte, imported map[string]*adap
 		}
 		values[item.id] = value
 		code.RecordDeclaration(values, item.id, int(item.node.EndByte()))
-		resource := code.Constant(item.id, value)
+		resource := code.ConstantAt(item.id, value, int(item.node.StartByte()), int(item.node.EndByte()))
 		resources = append(resources, resource)
 		// A name that is assigned more than once has no one value, so each
 		// of its assignments is a read-only constant with an id of its own.

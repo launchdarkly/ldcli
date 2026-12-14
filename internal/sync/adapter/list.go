@@ -231,9 +231,15 @@ func (lister lister) fieldMap(name string, field *Node) (map[string]string, stri
 	return fieldMap, ""
 }
 
-// line returns the first line of a node in the primary file, from 1, or 0
-// when the node is in another file or has no span.
-func (lister lister) line(node *Node) int {
+// line returns the first line of a resource in the primary file, from 1, or
+// 0 when the resource is in another file or has no span. A constant records
+// the span of its declaration on its id field, because the resource itself
+// spans the value, and the value of an alias is the literal of its origin.
+func (lister lister) line(resource *Node) int {
+	node := resource
+	if id := resource.Fields["id"]; id != nil && (id.Start > 0 || id.End > 0) {
+		node = id
+	}
 	if node.File != "" && node.File != lister.primary.Path {
 		return 0
 	}
