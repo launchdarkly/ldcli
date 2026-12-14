@@ -146,29 +146,34 @@ func MessageList(collection *adapter.Node) *adapter.Node {
 	return result
 }
 
-// PlainStringFix tells the user what makes a computed value syncable. Every
-// read-only reason for a value that the code builds at run time ends with it.
+// PlainStringFix tells the user what makes a computed string syncable. A
+// read-only reason for a construct that is a string for sure, such as an
+// f-string or a template literal, ends with it.
 const PlainStringFix = "Use a plain string literal, or a module constant that holds one."
 
 // DynamicReason names a value that the code computes at run time, by the
 // kind of its syntax node, and tells the user the fix. kind is the
 // tree-sitter kind, such as "binary_operator" or "conditional_expression".
+// The adapter does not know the type of the value, so the fix asks for a
+// plain literal of any kind.
 func DynamicReason(kind string) string {
 	name := strings.ReplaceAll(kind, "_", " ")
 	article := "a"
 	if strings.ContainsAny(name[:1], "aeiou") {
 		article = "an"
 	}
-	return fmt.Sprintf("%s %s is computed at run time. %s", article, name, PlainStringFix)
+	return fmt.Sprintf("%s %s is computed at run time. %s", article, name, PlainLiteralFix)
 }
 
-// CallReason names a call whose result the code uses as a value.
+// CallReason names a call whose result the code uses as a value. The
+// adapter does not know what the call returns.
 func CallReason(callee string) string {
-	return fmt.Sprintf("the result of %s() is computed at run time. %s", callee, PlainStringFix)
+	return fmt.Sprintf("the result of %s() is computed at run time. %s", callee, PlainLiteralFix)
 }
 
 // PlainLiteralFix tells the user what makes a computed value syncable when
-// the adapter does not know its type, such as a sum or a joined list.
+// the adapter does not know its type, such as the result of a call, an
+// identifier without a literal value, or a sum.
 const PlainLiteralFix = "Use a plain literal value, or a module constant that holds one."
 
 // AdditionReason names a value that + builds at run time. An addition with

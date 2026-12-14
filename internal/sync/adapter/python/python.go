@@ -1939,7 +1939,7 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 			if pythonLocalBinding(node, string(source[start:end]), source) {
 				return adapter.ReadOnly(start, end, fmt.Sprintf(
 					"%s is a parameter or a loop variable, so its value is known at run time only. %s",
-					code.Text(node, source), code.PlainStringFix,
+					code.Text(node, source), code.PlainLiteralFix,
 				))
 			}
 			if value := pythonConstant(node, string(source[start:end]), start, source, constants); value != nil {
@@ -1952,7 +1952,7 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 			if scoped := pythonScopedName(node, string(source[start:end]), source, declared); declared(scoped) && constants[scoped] == nil {
 				return adapter.ReadOnly(start, end, fmt.Sprintf(
 					"%s is not a constant with a literal value, so its value is known at run time only. %s",
-					code.Text(node, source), code.PlainStringFix,
+					code.Text(node, source), code.PlainLiteralFix,
 				))
 			}
 			if wildcard := constants[pythonScopedName(node, "*", source, declared)]; wildcard != nil {

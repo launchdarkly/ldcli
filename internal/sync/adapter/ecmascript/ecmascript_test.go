@@ -106,6 +106,11 @@ const SUM = count + 1;
 	joined := code.FindNode(tree.RootNode(), document.Data, "binary_expression", `"Help " + name`)
 	require.NotNil(t, joined)
 	assert.Equal(t, "a string built with + is computed at run time. "+code.PlainStringFix, typeScriptValue(joined, document.Data, nil).Reason)
+	unresolved := code.FindNode(tree.RootNode(), document.Data, "identifier", "name")
+	require.NotNil(t, unresolved)
+	assert.Equal(t, "name is not a constant with a literal value, so its value is known at run time only. "+code.PlainLiteralFix,
+		typeScriptValue(unresolved, document.Data, map[string]*adapter.Node{}).Reason,
+		"the adapter does not know the type of an unresolved name, so the fix does not ask for a string")
 	sum := code.FindNode(tree.RootNode(), document.Data, "binary_expression", `count + 1`)
 	require.NotNil(t, sum)
 	assert.Equal(t, "a value built with + is computed at run time. "+code.PlainLiteralFix, typeScriptValue(sum, document.Data, nil).Reason,

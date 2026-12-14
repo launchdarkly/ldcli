@@ -2169,7 +2169,7 @@ func typeScriptValue(node *sitter.Node, source []byte, constants map[string]*ada
 		}
 		return adapter.ReadOnly(start, end, fmt.Sprintf(
 			"%s is not a constant with a literal value, so its value is known at run time only. %s",
-			code.Text(node, source), code.PlainStringFix,
+			code.Text(node, source), code.PlainLiteralFix,
 		))
 	case "binary_expression":
 		if operator := node.ChildByFieldName("operator"); operator != nil && code.Text(operator, source) == "+" {

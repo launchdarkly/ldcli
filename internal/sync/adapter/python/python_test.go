@@ -2361,7 +2361,7 @@ def build(TEXT, items):
 		instructions := agents[id].Fields["instructions"]
 		assert.Equal(t, adapter.CapabilityReadOnly, instructions.Capability, id)
 		assert.Contains(t, instructions.Reason, "known at run time only", "a local is dynamic, not a name of the star import")
-		assert.Contains(t, instructions.Reason, code.PlainStringFix, id)
+		assert.Contains(t, instructions.Reason, code.PlainLiteralFix, id)
 		assert.Empty(t, instructions.Code, id)
 	}
 	assert.Contains(t, agents["build.third"].Fields["instructions"].Reason, "star import cannot resolve OTHER statically")
@@ -2709,6 +2709,7 @@ joined = Agent(instructions="Help" + " in " + REGION)
 summed = Agent(instructions=COUNT + 1)
 called = Agent(instructions=textwrap.dedent("""Help."""))
 chosen = Agent(instructions="Help" if REGION else "Hilfe")
+named = Agent(instructions=unknown_name)
 `)},
 	})
 	require.NoError(t, err)
@@ -2723,8 +2724,12 @@ chosen = Agent(instructions="Help" if REGION else "Hilfe")
 	assert.Equal(t, "a string built with + is computed at run time. "+code.PlainStringFix, reasons["joined"])
 	assert.Equal(t, "a value built with + is computed at run time. "+code.PlainLiteralFix, reasons["summed"],
 		"an addition without a string literal operand is not called a string")
-	assert.Equal(t, "the result of textwrap.dedent() is computed at run time. "+code.PlainStringFix, reasons["called"])
-	assert.Equal(t, "a conditional expression is computed at run time. "+code.PlainStringFix, reasons["chosen"])
+	// The adapter does not know the type of a call result, a conditional
+	// expression, or a name without a literal value, so the fix does not
+	// ask for a string.
+	assert.Equal(t, "the result of textwrap.dedent() is computed at run time. "+code.PlainLiteralFix, reasons["called"])
+	assert.Equal(t, "a conditional expression is computed at run time. "+code.PlainLiteralFix, reasons["chosen"])
+	assert.Equal(t, "an identifier is computed at run time. "+code.PlainLiteralFix, reasons["named"])
 }
 
 // A selector that misses in an empty framework collection says that the
