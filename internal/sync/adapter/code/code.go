@@ -807,3 +807,48 @@ func StaticString(node *adapter.Node) string {
 	value, _ := node.Value.(string)
 	return value
 }
+
+// Dedent removes the common leading whitespace of every line that has text,
+// as Python textwrap.dedent does, and turns a line of whitespace only into
+// an empty line. It returns the text and the margin that it removed.
+func Dedent(text string) (string, string) {
+	lines := strings.Split(text, "\n")
+	margin, found := "", false
+	for index, line := range lines {
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" {
+			lines[index] = ""
+			continue
+		}
+		indent := line[:len(line)-len(trimmed)]
+		switch {
+		case !found:
+			margin, found = indent, true
+		case strings.HasPrefix(indent, margin):
+		case strings.HasPrefix(margin, indent):
+			margin = indent
+		default:
+			common := 0
+			for common < len(margin) && common < len(indent) && margin[common] == indent[common] {
+				common++
+			}
+			margin = margin[:common]
+		}
+	}
+	for index, line := range lines {
+		lines[index] = strings.TrimPrefix(line, margin)
+	}
+	return strings.Join(lines, "\n"), margin
+}
+
+// Indent puts margin in front of every line of text that has text, which
+// reverses Dedent for a value that the user edited.
+func Indent(text, margin string) string {
+	lines := strings.Split(text, "\n")
+	for index, line := range lines {
+		if line != "" {
+			lines[index] = margin + line
+		}
+	}
+	return strings.Join(lines, "\n")
+}

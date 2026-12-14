@@ -63,7 +63,9 @@ func TestMarkdownAndAgentSkillSafetyForms(t *testing.T) {
 
 	root, err := parseAgentSkill(adapter.Document{Path: "SKILL.md", Data: []byte("---\ndescription: |\n  long text\n---\nBody\n")})
 	require.NoError(t, err)
-	assert.Equal(t, adapter.CapabilityReadOnly, root.Fields["frontmatter"].Fields["description"].Capability)
+	description := root.Fields["frontmatter"].Fields["description"]
+	assert.Equal(t, adapter.CapabilityDirect, description.Capability, "a block scalar description syncs")
+	assert.Equal(t, "long text\n", description.Value)
 
 	headings := sections([]byte("    # indented\n````\n# hidden\n````\n## Visible ##\nbody\n"), 0)
 	require.Len(t, headings, 1)

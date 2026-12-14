@@ -2707,7 +2707,7 @@ COUNT = 1
 formatted = Agent(instructions=f"Help in {REGION}.")
 joined = Agent(instructions="Help" + " in " + REGION)
 summed = Agent(instructions=COUNT + 1)
-called = Agent(instructions=textwrap.dedent("""Help."""))
+called = Agent(instructions=load_prompt("help.txt"))
 chosen = Agent(instructions="Help" if REGION else "Hilfe")
 named = Agent(instructions=unknown_name)
 `)},
@@ -2727,7 +2727,7 @@ named = Agent(instructions=unknown_name)
 	// The adapter does not know the type of a call result, a conditional
 	// expression, or a name without a literal value, so the fix does not
 	// ask for a string.
-	assert.Equal(t, "the result of textwrap.dedent() is computed at run time. "+code.PlainLiteralFix, reasons["called"])
+	assert.Equal(t, "the result of load_prompt() is computed at run time. "+code.PlainLiteralFix, reasons["called"])
 	assert.Equal(t, "a conditional expression is computed at run time. "+code.PlainLiteralFix, reasons["chosen"])
 	assert.Equal(t, "an identifier is computed at run time. "+code.PlainLiteralFix, reasons["named"])
 }
@@ -2758,4 +2758,132 @@ agent = create_agent(model, prompt=PROMPT)
 	problem, ok = syncdomain.ProblemFrom(err)
 	require.True(t, ok)
 	assert.Equal(t, `Update the selector or restore the source value. Paths at this level: constants[id="PROMPT"].`, problem.Suggestion)
+}
+
+// textwrap.dedent around a literal reads as the dedented text, which is what
+// the program sends, and a write puts the margin back and keeps the indent of
+// the closing quotes.
+func TestPythonDedentReadsAndWritesBack(t *testing.T) {
+	source := []byte(`import textwrap
+from agents import Agent
+
+policy = Agent(
+    instructions=textwrap.dedent(
+        """
+        You answer questions about returns.
+        Returns are accepted within 30 days.
+        """
+    ),
+)
+`)
+	root, err := parsePythonBundle(adapter.SourceBundle{Primary: adapter.Document{Path: "agents.py", Data: source}})
+	require.NoError(t, err)
+	instructions := root.Fields["agents"].Items[0].Fields["instructions"]
+
+	assert.Equal(t, adapter.CapabilityDirect, instructions.Capability)
+	assert.Equal(t, "\nYou answer questions about returns.\nReturns are accepted within 30 days.\n", instructions.Value)
+
+	encoded, err := instructions.Encode("\nYou answer questions about returns.\nRefunds go back to the card.\n")
+	require.NoError(t, err)
+	updated := string(source[:instructions.Start]) + string(encoded) + string(source[instructions.End:])
+	assert.Equal(t, `import textwrap
+from agents import Agent
+
+policy = Agent(
+    instructions=textwrap.dedent(
+        """
+        You answer questions about returns.
+        Refunds go back to the card.
+        """
+    ),
+)
+`, updated)
+}
+
+// Only a dedent that the imports of the file bind to textwrap reads as the
+// dedented literal. A function of the program with the same name can return
+// other text, so it stays a call that runs at run time.
+func TestPythonDedentFollowsTheImports(t *testing.T) {
+	for _, test := range []struct {
+		name, source string
+		reason       string
+	}{
+		{
+			name: "from textwrap import dedent",
+			source: "from textwrap import dedent\nfrom agents import Agent\n\n" +
+				"a = Agent(instructions=dedent(\"\"\"\n    Help.\n    \"\"\"))\n",
+		},
+		{
+			name: "from textwrap import dedent as dd",
+			source: "from textwrap import dedent as dd\nfrom agents import Agent\n\n" +
+				"a = Agent(instructions=dd(\"\"\"\n    Help.\n    \"\"\"))\n",
+		},
+		{
+			name: "import textwrap as tw",
+			source: "import textwrap as tw\nfrom agents import Agent\n\n" +
+				"a = Agent(instructions=tw.dedent(\"\"\"\n    Help.\n    \"\"\"))\n",
+		},
+		{
+			name: "local def dedent",
+			source: "from agents import Agent\n\ndef dedent(text):\n    return text.upper()\n\n" +
+				"a = Agent(instructions=dedent(\"\"\"\n    Help.\n    \"\"\"))\n",
+			reason: "the result of dedent() is computed at run time. " + code.PlainLiteralFix,
+		},
+		{
+			name: "textwrap.dedent without an import",
+			source: "from agents import Agent\n\n" +
+				"a = Agent(instructions=textwrap.dedent(\"\"\"\n    Help.\n    \"\"\"))\n",
+			reason: "the result of textwrap.dedent() is computed at run time. " + code.PlainLiteralFix,
+		},
+		{
+			name: "dedent of another module",
+			source: "from mytext import dedent\nfrom agents import Agent\n\n" +
+				"a = Agent(instructions=dedent(\"\"\"\n    Help.\n    \"\"\"))\n",
+			reason: "the result of dedent() is computed at run time. " + code.PlainLiteralFix,
+		},
+		{
+			name: "textwrap bound to another name",
+			source: "import textwrap as tw\nfrom agents import Agent\n\n" +
+				"a = Agent(instructions=textwrap.dedent(\"\"\"\n    Help.\n    \"\"\"))\n",
+			reason: "the result of textwrap.dedent() is computed at run time. " + code.PlainLiteralFix,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root, err := parsePythonBundle(adapter.SourceBundle{Primary: adapter.Document{Path: "agents.py", Data: []byte(test.source)}})
+			require.NoError(t, err)
+			instructions := root.Fields["agents"].Items[0].Fields["instructions"]
+			if test.reason != "" {
+				assert.Equal(t, adapter.CapabilityReadOnly, instructions.Capability)
+				assert.Equal(t, test.reason, instructions.Reason)
+				return
+			}
+			assert.Equal(t, adapter.CapabilityDirect, instructions.Capability)
+			assert.Equal(t, "\nHelp.\n", instructions.Value)
+		})
+	}
+}
+
+// A write through textwrap.dedent must read back as the same value. A line
+// of spaces only, and a value whose every line starts with spaces, do not,
+// so the write is refused with the reason.
+func TestPythonDedentRefusesValuesThatDoNotReadBack(t *testing.T) {
+	source := []byte("import textwrap\nfrom agents import Agent\n\n" +
+		"a = Agent(instructions=textwrap.dedent(\"\"\"\n    Help.\n    \"\"\"))\n")
+	root, err := parsePythonBundle(adapter.SourceBundle{Primary: adapter.Document{Path: "agents.py", Data: source}})
+	require.NoError(t, err)
+	instructions := root.Fields["agents"].Items[0].Fields["instructions"]
+	require.Equal(t, adapter.CapabilityDirect, instructions.Capability)
+
+	_, err = instructions.Encode("\nHelp.\n  \nMore.\n")
+	require.EqualError(t, err, "textwrap.dedent() turns line 3, which has only spaces, into an empty line, so sync cannot write the value back. Remove the spaces from that line, or use a plain string literal.")
+
+	_, err = instructions.Encode("\n  Help.\n  More.\n")
+	require.EqualError(t, err, "every line of the value starts with spaces, which textwrap.dedent() removes, so sync cannot write the value back. "+code.PlainStringFix)
+
+	// A value with one plain line and one indented line reads back.
+	encoded, err := instructions.Encode("\nHelp.\n  Indented.\n")
+	require.NoError(t, err)
+	assert.Equal(t, "textwrap.dedent(\"\"\"\n    Help.\n      Indented.\n    \"\"\")", string(encoded))
+	value, _ := code.Dedent("\n    Help.\n      Indented.\n    ")
+	assert.Equal(t, "\nHelp.\n  Indented.\n", value)
 }
