@@ -1905,7 +1905,7 @@ func TestPromptAddsVariationsNamedByTargetFlags(t *testing.T) {
 	stdout, _, err := runPrompt(t, root, api, "add", "--project", "production", "--config-key", "support", "--key", "default", "--no-input")
 
 	require.NoError(t, err)
-	assert.Contains(t, stdout, "Bootstrapped 1 variation file")
+	assert.Contains(t, stdout, "Added 1 variation file")
 	assertManifestFingerprint(t, root, variation("Remote"))
 }
 
@@ -1920,7 +1920,7 @@ func TestPromptTakesTheProjectFromTheConfiguration(t *testing.T) {
 	stdout, _, err := runPrompt(t, root, api, "add", "--config-key", "support", "--key", "default", "--no-input")
 
 	require.NoError(t, err)
-	assert.Contains(t, stdout, "Bootstrapped 1 variation file")
+	assert.Contains(t, stdout, "Added 1 variation file")
 	assertManifestFingerprint(t, root, variation("Remote"))
 }
 
@@ -1961,7 +1961,7 @@ func TestPromptSelectorsWinOverTheConfiguredProject(t *testing.T) {
 			stdout, _, err := runPrompt(t, root, api, "add", "production/support/default", "--no-input")
 
 			require.NoError(t, err)
-			assert.Contains(t, stdout, "Bootstrapped 1 variation file")
+			assert.Contains(t, stdout, "Added 1 variation file")
 		})
 		t.Run("detach with LD_PROJECT="+configured, func(t *testing.T) {
 			root := initRepository(t)
@@ -2404,7 +2404,7 @@ func TestScopesStartFromARepositoryWithoutSyncFiles(t *testing.T) {
 	filter := syncdomain.Filter{Project: "production", Keys: []string{"lookup"}}
 	stdout, err := runSyncAction(t, root, api, syncdomain.ScopeTools, syncprompt.SyncAction{Filter: filter}, true)
 	require.NoError(t, err)
-	assert.Equal(t, "Bootstrapped 1 tool file in .launchdarkly.\n", stdout)
+	assert.Equal(t, "Added 1 tool file in .launchdarkly.\n", stdout)
 	assert.Equal(t, []syncdomain.ResourceID{{Kind: syncdomain.KindTool, ProjectKey: "production", LookupKey: "lookup"}},
 		lockResourceIDs(readLock(t, root)))
 }

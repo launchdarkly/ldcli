@@ -227,11 +227,13 @@ func newWatchCmd(client resources.Client, scope syncdomain.Scope, help targetFla
 		Use:   "watch",
 		Short: "Synchronize when managed files change",
 		Long: "Synchronize each time a managed file changes. " +
+			"Watch applies each save without a question. " +
+			"A change that deletes a local file asks first, and a conflict asks for a side. " +
 			"Watch creates a resource from a file with upsert when the file is saved.",
-		Example: fmt.Sprintf(`  # Watch files and confirm each set of changes
+		Example: fmt.Sprintf(`  # Watch files and apply each save
   ldcli sync %s watch
 
-  # Apply watched changes without prompting and report unresolved conflicts
+  # Watch without a terminal: apply every change and report unresolved conflicts
   ldcli sync %s watch --yes --no-input`, scope, scope),
 		Args: validatedArgs(cobra.NoArgs),
 		RunE: runCommand(client, scope, func(cmd *cobra.Command, _ []string) (syncprompt.CommandAction, error) {

@@ -203,6 +203,31 @@ hi
 	require.ErrorContains(t, err, "unexpected text outside message tags")
 }
 
+func TestParseVariation_NamesAnUnknownMessageRole(t *testing.T) {
+	file := localFile{
+		ProjectKey: "proj",
+		RelPath:    "cfg/bad.prompt.md",
+		Data: []byte(`---
+formatVersion: 1
+mode: completion
+key: bad
+name: Bad
+---
+
+<system>
+Help the customer.
+</system>
+
+<human>
+hi
+</human>
+`),
+	}
+
+	_, err := parseVariation(file)
+	require.EqualError(t, err, "unknown message role <human>: use <system>, <user>, or <assistant>")
+}
+
 func TestParseVariation_RequiresFormatVersion(t *testing.T) {
 	file := localFile{
 		ProjectKey: "proj",

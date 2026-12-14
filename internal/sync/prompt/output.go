@@ -480,13 +480,14 @@ func planReason(resource PlannedResource) string {
 }
 
 // resultReason gives the short reason of a result row. A write names the new
-// version of a tool or a skill, or the versions that a variation pins.
-// Otherwise the result has the reason of its plan row.
+// version of a tool or a skill. A variation write names the versions that it
+// pins when the plan moved the pins. Otherwise the result has the reason of
+// its plan row, for example "messages changed".
 func resultReason(resource PlannedResource, outcome ResourceOutcome) string {
 	if outcome.Version != 0 {
 		return fmt.Sprintf("version %d", outcome.Version)
 	}
-	if len(outcome.pins) == 0 {
+	if len(outcome.pins) == 0 || !movesPins(resource) {
 		return planReason(resource)
 	}
 	pins := make([]string, 0, len(outcome.pins))
@@ -494,6 +495,30 @@ func resultReason(resource PlannedResource, outcome ResourceOutcome) string {
 		pins = append(pins, fmt.Sprintf("%s v%d", pin.Key, pin.Version))
 	}
 	return "pins " + strings.Join(pins, ", ")
+}
+
+// movesPins reports whether the plan row moves the tool or skill pins of a
+// variation: LaunchDarkly pinned stale versions, or the attachments changed.
+// A linked variation keeps its tools and skills inside the "projection" part,
+// so a change to those keys counts too. A linked create has no server
+// projection, so every key of its projection counts as changed.
+func movesPins(resource PlannedResource) bool {
+	if resource.ServerHasStaleAttachmentPins {
+		return true
+	}
+	for _, field := range []string{"attachment versions", "tools", "skills"} {
+		if _, ok := resource.Diff[field]; ok {
+			return true
+		}
+	}
+	if part, ok := resource.Diff["projection"]; ok {
+		for _, field := range changedKeys(part.Before, part.After) {
+			if field == "tools" || field == "skills" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // changedFieldsReason names the fields that the diff of a row changes, for

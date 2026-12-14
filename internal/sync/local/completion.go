@@ -3,6 +3,7 @@ package local
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
@@ -25,8 +26,8 @@ func parseCompletionMessages(body string) ([]syncdomain.Message, error) {
 		if !found {
 			start = len(body)
 		}
-		if strings.TrimSpace(body[cursor:start]) != "" {
-			return nil, errors.New("unexpected text outside message tags")
+		if outside := body[cursor:start]; strings.TrimSpace(outside) != "" {
+			return nil, outsideTextError(outside)
 		}
 		if !found {
 			break
@@ -41,6 +42,33 @@ func parseCompletionMessages(body string) ([]syncdomain.Message, error) {
 		cursor = closeEnd
 	}
 	return messages, nil
+}
+
+// outsideTextError explains text that is not inside a role block. When the
+// text holds a tag pair of its own, such as <human>...</human>, the tag is an
+// unknown role, and the error names it and the allowed roles.
+func outsideTextError(outside string) error {
+	for _, match := range unknownTagPattern.FindAllStringSubmatch(outside, -1) {
+		name := match[1]
+		if syncdomain.ValidMessageRole(name) || !strings.Contains(outside, "</"+name+">") {
+			continue
+		}
+		return fmt.Errorf("unknown message role <%s>: use %s", name, allowedRoleTags())
+	}
+	return errors.New("unexpected text outside message tags")
+}
+
+// unknownTagPattern matches an opening tag, such as <human>.
+var unknownTagPattern = regexp.MustCompile(`<([A-Za-z][A-Za-z0-9_-]*)>`)
+
+// allowedRoleTags lists the role tags, for example "<system>, <user>, or
+// <assistant>".
+func allowedRoleTags() string {
+	tags := make([]string, len(syncdomain.MessageRoles))
+	for index, role := range syncdomain.MessageRoles {
+		tags[index] = "<" + role + ">"
+	}
+	return strings.Join(tags[:len(tags)-1], ", ") + ", or " + tags[len(tags)-1]
 }
 
 // escapeMessageContent escapes the role tags and backslashes in a message,
