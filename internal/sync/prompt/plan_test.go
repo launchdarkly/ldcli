@@ -109,29 +109,31 @@ func TestIndexedSelectionBaselineBlocksReorderedItems(t *testing.T) {
 
 // A hand edit to the select or the map of a descriptor is a valid change.
 // The row keeps its action against the old baseline, and the sync records
-// the new digest. The indexed selections of the old select do not count.
+// the new digests. The indexed selections of the old select do not count,
+// and the adapter check still runs.
 func TestChangedDescriptorMappingIsPlannedNotBlocked(t *testing.T) {
 	reference := syncdomain.Reference{
-		File: "agents.py", Format: "python", Select: `agents[id="support"]`,
-		Map: map[string]string{"prompt": "instructions"},
+		File: "agents.py", Format: "python", Select: "agents[0]",
+		Map: map[string]string{"prompt": "messages[1]"},
 	}
-	digest, err := syncdomain.ReferenceDigest(reference)
-	require.NoError(t, err)
-	baseline := syncmanifest.Resource{
-		ResourceKind: syncdomain.KindVariation, ProjectKey: "project", LookupKey: "config/default",
-		Fingerprint: "sha256:" + strings.Repeat("b", 64), FingerprintSchema: syncdomain.ProjectionFingerprintSchema,
-		ReferenceDigest: digest, AdapterBehavior: "python/1",
-		IndexedSelections: []syncdomain.IndexedSelection{{Path: "select#0", CollectionLength: 1}},
-	}
+	baseline := sourceBaseline(t, reference, "python/1", []syncdomain.IndexedSelection{
+		{Path: "map.prompt#0", CollectionLength: 2, Fingerprint: "sha256:" + strings.Repeat("a", 64)},
+		{Path: "select#0", CollectionLength: 1, Fingerprint: "sha256:" + strings.Repeat("b", 64)},
+	})
 	edited := reference
-	edited.Select = `agents[id="escalation"]`
+	edited.Select = "agents[1]"
+	moved := []syncdomain.IndexedSelection{
+		{Path: "map.prompt#0", CollectionLength: 2, Fingerprint: "sha256:" + strings.Repeat("c", 64)},
+		{Path: "select#0", CollectionLength: 1, Fingerprint: "sha256:" + strings.Repeat("d", 64)},
+	}
 	resource := PlannedResource{
-		ID: syncdomain.VariationID("project", "config", "default"), Action: ActionUpdateServer, Source: &edited,
+		ID: syncdomain.VariationID("project", "config", "default"), Action: ActionUpdateServer,
+		Source: &edited, IndexedSelections: moved,
 	}
 
 	checkSourceBaseline(&resource, baseline, true)
 
-	assert.Nil(t, resource.Problem)
+	assert.Nil(t, resource.Problem, "the selections of the old select do not count")
 	assert.Equal(t, ActionUpdateServer, resource.Action)
 
 	// A lock from an older fingerprint schema still needs a new link.
@@ -140,6 +142,119 @@ func TestChangedDescriptorMappingIsPlannedNotBlocked(t *testing.T) {
 	checkSourceBaseline(&resource, older, true)
 	require.NotNil(t, resource.Problem)
 	assert.Equal(t, syncdomain.ErrorBindingStale, resource.Problem.Code)
+
+	// A new adapter behavior needs a review, with or without a descriptor edit.
+	upgraded := baseline
+	upgraded.AdapterBehavior = "python/0"
+	resource = PlannedResource{
+		ID: syncdomain.VariationID("project", "config", "default"), Action: ActionUpdateServer,
+		Source: &edited, IndexedSelections: moved,
+	}
+	checkSourceBaseline(&resource, upgraded, true)
+	require.NotNil(t, resource.Problem)
+	assert.Equal(t, syncdomain.ErrorBindingStale, resource.Problem.Code)
+	assert.Equal(t, "adapter behavior changed", resource.Problem.Message)
+}
+
+// A hand edit to the map alone keeps the select, so a reordered item at the
+// indexed select still blocks the row. The selections of the map paths can
+// belong to the edited map entry, so they do not count.
+func TestChangedDescriptorMapKeepsTheIndexedSelectCheck(t *testing.T) {
+	reference := syncdomain.Reference{
+		File: "agents.py", Format: "python", Select: "agents[0]",
+		Map: map[string]string{"prompt": "messages[1]"},
+	}
+	selected := syncdomain.IndexedSelection{Path: "select#0", CollectionLength: 2, Fingerprint: "sha256:" + strings.Repeat("a", 64)}
+	mapped := syncdomain.IndexedSelection{Path: "map.prompt#0", CollectionLength: 2, Fingerprint: "sha256:" + strings.Repeat("b", 64)}
+	baseline := sourceBaseline(t, reference, "python/1", []syncdomain.IndexedSelection{mapped, selected})
+	edited := reference
+	edited.Map = map[string]string{"prompt": "messages[0]"}
+	id := syncdomain.VariationID("project", "config", "default")
+
+	reordered := selected
+	reordered.Fingerprint = "sha256:" + strings.Repeat("c", 64)
+	resource := PlannedResource{
+		ID: id, Action: ActionUpdateServer, Source: &edited,
+		IndexedSelections: []syncdomain.IndexedSelection{mapped, reordered},
+	}
+	checkSourceBaseline(&resource, baseline, true)
+	require.NotNil(t, resource.Problem, "a reorder at the indexed select blocks a map edit")
+	assert.Equal(t, syncdomain.ErrorIndexedSelectionChanged, resource.Problem.Code)
+
+	remapped := mapped
+	remapped.Fingerprint = "sha256:" + strings.Repeat("d", 64)
+	resource = PlannedResource{
+		ID: id, Action: ActionUpdateServer, Source: &edited,
+		IndexedSelections: []syncdomain.IndexedSelection{remapped, selected},
+	}
+	checkSourceBaseline(&resource, baseline, true)
+	assert.Nil(t, resource.Problem, "the edited map entry selects a new item")
+	assert.Equal(t, ActionUpdateServer, resource.Action)
+
+	// A lock from an older ldcli has no selection digest, so it cannot tell
+	// a select edit from a map edit. It compares the selections of the
+	// select, and a select edit with an indexed item needs a new link.
+	older := baseline
+	older.SelectionDigest = ""
+	reselected := reference
+	reselected.Select = "agents[1]"
+	resource = PlannedResource{
+		ID: id, Action: ActionUpdateServer, Source: &reselected,
+		IndexedSelections: []syncdomain.IndexedSelection{mapped, reordered},
+	}
+	checkSourceBaseline(&resource, older, true)
+	require.NotNil(t, resource.Problem)
+	assert.Equal(t, syncdomain.ErrorIndexedSelectionChanged, resource.Problem.Code)
+}
+
+// sourceBaseline is the lock entry of a linked resource that a sync recorded
+// from reference.
+func sourceBaseline(
+	t *testing.T,
+	reference syncdomain.Reference,
+	behavior string,
+	selections []syncdomain.IndexedSelection,
+) syncmanifest.Resource {
+	t.Helper()
+	digest, err := syncdomain.ReferenceDigest(reference)
+	require.NoError(t, err)
+	selection, err := syncdomain.SelectionDigest(reference)
+	require.NoError(t, err)
+	return syncmanifest.Resource{
+		ResourceKind: syncdomain.KindVariation, ProjectKey: "project", LookupKey: "config/default",
+		Fingerprint: "sha256:" + strings.Repeat("b", 64), FingerprintSchema: syncdomain.ProjectionFingerprintSchema,
+		ReferenceDigest: digest, SelectionDigest: selection, AdapterBehavior: behavior,
+		IndexedSelections: selections,
+	}
+}
+
+// A descriptor that gained a tools list counts LaunchDarkly as unchanged
+// only when the list keeps every tool that the variation has there. An
+// attach seeds the list from LaunchDarkly, so its push keeps those tools. A
+// list without one of them is a real difference, so the row is a conflict.
+func TestServerUnchangedBeforeRelationshipsKeepsLaunchDarklyAttachments(t *testing.T) {
+	id := syncdomain.VariationID("project", "config", "default")
+	reference := syncdomain.Reference{File: "prompt.md", Format: "markdown", Map: map[string]string{"prompt": "$"}}
+	server := testVariation("server")
+	bare, err := syncdomain.ProjectVariation(server, reference)
+	require.NoError(t, err)
+	baseline, err := syncdomain.FingerprintProjection(id, bare)
+	require.NoError(t, err)
+	tools := []syncdomain.AttachmentRef{{Key: "existing"}, {Key: "search"}}
+	reference.Tools = &tools
+
+	server.Tools = []syncdomain.AttachmentRef{{Key: "existing", Version: 2}}
+	assert.True(t, serverUnchangedBeforeRelationships(id, server, reference, baseline), "the list keeps the tool")
+
+	server.Tools = nil
+	assert.True(t, serverUnchangedBeforeRelationships(id, server, reference, baseline), "an empty list is no list")
+
+	server.Tools = []syncdomain.AttachmentRef{{Key: "existing", Version: 2}, {Key: "other", Version: 1}}
+	assert.False(t, serverUnchangedBeforeRelationships(id, server, reference, baseline), "the list drops a tool")
+
+	server.Tools = []syncdomain.AttachmentRef{{Key: "existing", Version: 2}}
+	server.Instructions = "Changed"
+	assert.False(t, serverUnchangedBeforeRelationships(id, server, reference, baseline), "another field changed")
 }
 
 func TestBuildPlanFirstSync(t *testing.T) {

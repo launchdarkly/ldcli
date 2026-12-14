@@ -81,3 +81,17 @@ func TestParseDescriptorNamesAnUnknownKey(t *testing.T) {
 	_, err = ParseDescriptor([]byte("formatVersion: 1\nfile: tools.py\nformat: python\nselect: tools[id=\"search\"]\nmpa: {}\n"), tool)
 	require.EqualError(t, err, `decode descriptor: line 5: unknown key "mpa". The keys of a descriptor are formatVersion, file, format, select, and map.`)
 }
+
+// An unknown key in a tools or skills entry names the one key of an entry,
+// not the top-level keys of the descriptor. One error lists each level.
+func TestParseDescriptorNamesAnUnknownNestedKey(t *testing.T) {
+	id := syncdomain.VariationID("project", "config", "default")
+
+	_, err := ParseDescriptor([]byte("formatVersion: 1\nfile: prompt.md\nformat: markdown\ntools:\n  - key: search\n    version: 2\n"), id)
+
+	require.EqualError(t, err, `decode descriptor: line 6: unknown key "version". The only key of a tools or skills entry is key.`)
+
+	_, err = ParseDescriptor([]byte("formatVersion: 1\nfile: prompt.md\nformat: markdown\nselct: x\nskills:\n  - key: review\n    name: Review\n"), id)
+	require.EqualError(t, err, `decode descriptor: line 4: unknown key "selct". The keys of a descriptor are formatVersion, file, format, select, map, tools, and skills.; `+
+		`line 7: unknown key "name". The only key of a tools or skills entry is key.`)
+}

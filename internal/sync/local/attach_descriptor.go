@@ -15,7 +15,17 @@ import (
 // variation, and writes the file of the attachment. The descriptor keeps
 // its comments when the list can be edited in place. It returns the paths
 // that changed. The next sync pushes the new list to LaunchDarkly.
-func (store Store) AttachToDescriptor(id syncdomain.ResourceID, attachment syncdomain.Attachment) ([]string, error) {
+//
+// existing holds the attachments of the same kind that the variation has
+// in LaunchDarkly. A descriptor without the list does not project that
+// list, so the new list starts from existing, and each of them gets its
+// local file too. The push then keeps the attachments that the variation
+// already had.
+func (store Store) AttachToDescriptor(
+	id syncdomain.ResourceID,
+	attachment syncdomain.Attachment,
+	existing []syncdomain.Attachment,
+) ([]string, error) {
 	descriptorPath, err := ReferencePath(id)
 	if err != nil {
 		return nil, err
@@ -38,8 +48,16 @@ func (store Store) AttachToDescriptor(id syncdomain.ResourceID, attachment syncd
 		refs = current.Skills
 	}
 	var list []syncdomain.AttachmentRef
+	files := []syncdomain.Attachment{attachment}
 	if refs != nil {
 		list = slices.Clone(*refs)
+	} else {
+		for _, item := range existing {
+			if item.Kind == attachment.Kind && item.Key() != attachment.Key() {
+				list = append(list, syncdomain.AttachmentRef{Key: item.Key()})
+				files = append(files, item)
+			}
+		}
 	}
 	if !slices.ContainsFunc(list, func(ref syncdomain.AttachmentRef) bool { return ref.Key == attachment.Key() }) {
 		list = append(list, syncdomain.AttachmentRef{Key: attachment.Key()})
@@ -70,9 +88,10 @@ func (store Store) AttachToDescriptor(id syncdomain.ResourceID, attachment syncd
 		})
 	}
 	// The attachment gets its local file, as an attach to a managed
-	// variation gives it, unless a descriptor of its own defines it.
+	// variation gives it, unless a descriptor of its own defines it. An
+	// attachment that seeds the list gets its file the same way.
 	rendered, err := renderAttachmentFiles([]VariationFile{{
-		ProjectKey: id.ProjectKey, Variation: syncdomain.Variation{Attachments: []syncdomain.Attachment{attachment}},
+		ProjectKey: id.ProjectKey, Variation: syncdomain.Variation{Attachments: files},
 	}})
 	if err != nil {
 		return nil, err

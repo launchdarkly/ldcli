@@ -103,26 +103,35 @@ func ParseDescriptor(data []byte, id syncdomain.ResourceID) (Reference, error) {
 	return decodeDescriptor(data, id)
 }
 
-// unknownFieldPattern matches the yaml.v3 report of a key that the descriptor
-// does not have, which names the Go type of the descriptor.
-var unknownFieldPattern = regexp.MustCompile(`^line (\d+): field (\S+) not found in type \S+$`)
+// unknownFieldPattern matches the yaml.v3 report of a key that a descriptor
+// does not have. The report names the Go type that the key was not found in.
+var unknownFieldPattern = regexp.MustCompile(`^line (\d+): field (\S+) not found in type (\S+)$`)
 
 // describeDecodeError rewrites the report of an unknown key, so that it
-// names the key and the keys that a descriptor of this kind has. Any other
-// decode error is returned as it is.
+// names the key and the keys that are valid at that level: the keys of a
+// descriptor of this kind for a top-level key, or the one key of a tools or
+// skills entry. A key at a level that the report does not identify keeps
+// only the line and the key. Any other decode error is returned as it is.
 func describeDecodeError(err error, id syncdomain.ResourceID) error {
 	var typeErr *yaml.TypeError
 	if !errors.As(err, &typeErr) {
 		return err
 	}
-	keys := "formatVersion, file, format, select, and map"
+	descriptorKeys := "formatVersion, file, format, select, and map"
 	if id.Kind == syncdomain.KindVariation {
-		keys = "formatVersion, file, format, select, map, tools, and skills"
+		descriptorKeys = "formatVersion, file, format, select, map, tools, and skills"
 	}
 	messages := make([]string, 0, len(typeErr.Errors))
 	for _, message := range typeErr.Errors {
-		if match := unknownFieldPattern.FindStringSubmatch(message); match != nil {
-			message = fmt.Sprintf("line %s: unknown key %q. The keys of a descriptor are %s.", match[1], match[2], keys)
+		match := unknownFieldPattern.FindStringSubmatch(message)
+		switch {
+		case match == nil:
+		case strings.HasSuffix(match[3], ".referenceDescriptor"):
+			message = fmt.Sprintf("line %s: unknown key %q. The keys of a descriptor are %s.", match[1], match[2], descriptorKeys)
+		case strings.HasSuffix(match[3], ".AttachmentRef"):
+			message = fmt.Sprintf("line %s: unknown key %q. The only key of a tools or skills entry is key.", match[1], match[2])
+		default:
+			message = fmt.Sprintf("line %s: unknown key %q.", match[1], match[2])
 		}
 		messages = append(messages, message)
 	}

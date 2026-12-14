@@ -5541,3 +5541,42 @@ support = Agent(instructions="Local instructions.")
 	require.NoError(t, err)
 	assert.Equal(t, source, actual, "the source file does not change")
 }
+
+// An attach to a linked variation whose descriptor has no tools list starts
+// the list from the tools that the variation has in LaunchDarkly. The sync
+// after the attach pushes both tools and keeps the one that LaunchDarkly had.
+func TestPromptAttachToLinkedVariationKeepsLaunchDarklyTools(t *testing.T) {
+	root := initRepository(t)
+	source := []byte("from agents import Agent\nsupport = Agent(instructions=\"Local instructions.\")\n")
+	require.NoError(t, os.WriteFile(filepath.Join(root, "agents.py"), source, 0o644))
+	server := variation("Server")
+	server.Instructions = "Local instructions."
+	server.Tools = []syncdomain.AttachmentRef{{Key: "existing", Version: 2}}
+	existing := syncdomain.Tool{Key: "existing", Description: pointer("Existing"), Schema: map[string]any{"type": "object"}}
+	tool := syncdomain.Tool{Key: "search", Description: pointer("Search documentation"), Schema: map[string]any{"type": "object"}}
+	api := &directAPI{
+		variation:  &server,
+		directions: map[string]syncdomain.SyncDirection{"variation:support/default": syncdomain.SyncDirectionBoth},
+		tools:      map[string]versionedTool{"search": {Tool: tool, Version: 4}, "existing": {Tool: existing, Version: 2}},
+	}
+	id := syncdomain.VariationID("production", "support", "default")
+	_, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "agents.py", Select: `agents[id="support"]`,
+			Map: map[string]string{"prompt": "instructions"},
+		},
+		Yes: true,
+	})
+	require.NoError(t, err)
+
+	_, _, err = runPrompt(t, root, api, "attach", "tool", "search", "--to=production/support/default", "--yes")
+
+	require.NoError(t, err)
+	descriptor := filepath.Join(root, ".launchdarkly", "production", "configs", "support", "default.ref.yaml")
+	content, err := os.ReadFile(descriptor)
+	require.NoError(t, err)
+	assert.Contains(t, string(content), "tools:\n  - key: existing\n  - key: search\n", "the descriptor lists both tools")
+	assert.Equal(t, []syncdomain.AttachmentRef{{Key: "existing", Version: 2}, {Key: "search", Version: 4}},
+		api.variation.Tools, "the push keeps the tool that LaunchDarkly had")
+}

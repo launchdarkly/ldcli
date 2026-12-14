@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 	syncadapter "github.com/launchdarkly/ldcli/internal/sync/adapter"
@@ -314,9 +315,11 @@ func BuildPlan(baseline syncmanifest.Manifest, local []syncdomain.SyncedResource
 
 // serverUnchangedBeforeRelationships reports whether the server variation
 // still matches the baseline when the projection leaves out each
-// relationship list that the descriptor has and LaunchDarkly has empty. Such
-// a list is new in the descriptor, and an empty list on the server is the
-// same as no list. A list that LaunchDarkly filled is a real difference.
+// relationship list that the descriptor has and the descriptor keeps in
+// full. Such a list is new in the descriptor, for example from an attach,
+// which seeds it from the list in LaunchDarkly. An empty list on the server
+// is the same as no list. A list in LaunchDarkly with an item that the
+// descriptor does not have is a real difference, so a push does not drop it.
 func serverUnchangedBeforeRelationships(
 	id ResourceID,
 	server syncdomain.Variation,
@@ -324,10 +327,10 @@ func serverUnchangedBeforeRelationships(
 	baseline string,
 ) bool {
 	bare, dropped := reference, false
-	if reference.Tools != nil && len(server.Tools) == 0 {
+	if reference.Tools != nil && keepsAttachments(*reference.Tools, server.Tools) {
 		bare.Tools, dropped = nil, true
 	}
-	if reference.Skills != nil && len(server.Skills) == 0 {
+	if reference.Skills != nil && keepsAttachments(*reference.Skills, server.Skills) {
 		bare.Skills, dropped = nil, true
 	}
 	if !dropped {
@@ -339,6 +342,17 @@ func serverUnchangedBeforeRelationships(
 	}
 	fingerprint, err := syncdomain.FingerprintProjection(id, projection)
 	return err == nil && fingerprint == baseline
+}
+
+// keepsAttachments reports whether the list of a descriptor has every
+// attachment of the list in LaunchDarkly.
+func keepsAttachments(local, server []syncdomain.AttachmentRef) bool {
+	for _, ref := range server {
+		if !slices.ContainsFunc(local, func(candidate syncdomain.AttachmentRef) bool { return candidate.Key == ref.Key }) {
+			return false
+		}
+	}
+	return true
 }
 
 // planResource fingerprints both sides of one resource and chooses its action.
@@ -567,20 +581,16 @@ func checkSourceBaseline(resource *PlannedResource, baseline syncmanifest.Resour
 		return
 	}
 	digest, err := syncdomain.ReferenceDigest(*resource.Source)
+	selection, selectionErr := syncdomain.SelectionDigest(*resource.Source)
 	behavior, behaviorErr := syncadapter.Behavior(resource.Source.Format)
 	schemaChanged := baseline.FingerprintSchema != "" &&
 		baseline.FingerprintSchema != syncdomain.ProjectionFingerprintSchema
-	// A hand edit to the select or the map of a descriptor is a valid
-	// change: the plan compares the new projection with the old baseline,
-	// so it pushes the newly selected value, or reports a conflict when
-	// LaunchDarkly changed too, and the sync records the new digest. The
-	// indexed selections belong to the old select, so they do not count
-	// as a change of their own.
-	referenceChanged := baseline.ReferenceDigest != "" && baseline.ReferenceDigest != digest
 	adapterChanged := baseline.AdapterBehavior != "" && baseline.AdapterBehavior != behavior
 	switch {
 	case err != nil:
 		resource.Action, resource.Error = ActionError, err.Error()
+	case selectionErr != nil:
+		resource.Action, resource.Error = ActionError, selectionErr.Error()
 	case behaviorErr != nil:
 		resource.Action, resource.Error = ActionError, behaviorErr.Error()
 	case schemaChanged:
@@ -589,21 +599,58 @@ func checkSourceBaseline(resource *PlannedResource, baseline syncmanifest.Resour
 			"the source descriptor changed",
 			"Run link again to review the mapping.",
 		).WithResource(resource.ID))
-	case referenceChanged:
-		return
 	case adapterChanged:
 		setProblem(resource, syncdomain.NewProblem(
 			syncdomain.ErrorBindingStale,
 			"adapter behavior changed",
 			"Review the descriptor, then run link again.",
 		).WithResource(resource.ID))
-	case baseline.IndexedSelections != nil && !slices.Equal(baseline.IndexedSelections, resource.IndexedSelections):
+	case indexedSelectionsChanged(baseline, *resource, digest, selection):
 		setProblem(resource, syncdomain.NewProblem(
 			syncdomain.ErrorIndexedSelectionChanged,
 			"an indexed source selection changed",
 			"Review the descriptor and run link again. Use a keyed selector when the item has a stable key.",
 		).WithResource(resource.ID).WithFile(resource.Source.File, 0, 0))
 	}
+}
+
+// indexedSelectionsChanged reports whether an indexed item of the source is
+// not the item that the lock recorded. A hand edit to the select or the map
+// of a descriptor is a valid change: the plan compares the new projection
+// with the old baseline, so it pushes the newly selected value, or reports a
+// conflict when LaunchDarkly changed too, and the sync records the new
+// digests. The recorded selections belong to the old selection, so an edit
+// to the file, the format, or the select makes them stale, and they do not
+// count. An edit to the map alone keeps the selection, so the selections of
+// the select still compare. The selections of a map path can belong to the
+// edited map entry, so they do not count then. A lock without a selection
+// digest compares the selections of the select too.
+func indexedSelectionsChanged(baseline syncmanifest.Resource, resource PlannedResource, digest, selection string) bool {
+	if baseline.IndexedSelections == nil {
+		return false
+	}
+	selectionChanged := baseline.SelectionDigest != "" && baseline.SelectionDigest != selection
+	referenceChanged := baseline.ReferenceDigest != "" && baseline.ReferenceDigest != digest
+	switch {
+	case selectionChanged:
+		return false
+	case referenceChanged:
+		return !slices.Equal(selectionsOfSelect(baseline.IndexedSelections), selectionsOfSelect(resource.IndexedSelections))
+	default:
+		return !slices.Equal(baseline.IndexedSelections, resource.IndexedSelections)
+	}
+}
+
+// selectionsOfSelect returns the indexed selections on the select path of a
+// descriptor, without those on its map paths.
+func selectionsOfSelect(selections []syncdomain.IndexedSelection) []syncdomain.IndexedSelection {
+	var result []syncdomain.IndexedSelection
+	for _, selection := range selections {
+		if strings.HasPrefix(selection.Path, "select#") {
+			result = append(result, selection)
+		}
+	}
+	return result
 }
 
 // planAttachment fingerprints both sides of one tool or skill and chooses its
