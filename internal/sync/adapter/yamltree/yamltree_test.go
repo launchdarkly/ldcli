@@ -13,7 +13,7 @@ import (
 )
 
 func TestScalarSpanHelpers(t *testing.T) {
-	_, _, _, _, err := ScalarSpan(Region{}, &yaml.Node{}, false)
+	_, _, _, _, err := ScalarSpan(Region{}, &yaml.Node{}, false, -1)
 	require.Error(t, err)
 	assert.Equal(t, `"line\nnext"`, quoteYAML("line\nnext", "'old'"))
 	assert.Equal(t, "'it''s'", quoteYAML("it's", "'old'"))
@@ -178,14 +178,107 @@ func TestBlockScalarsReadAndWriteBack(t *testing.T) {
 }
 
 func TestBlockScalarsWithIndicatorsStayReadOnly(t *testing.T) {
-	data := []byte("keep: |+\n  text\n\nexplicit: |2\n    text\n")
+	data := []byte("keep: |+\n  text\n\nnext: value\n")
 	var document yaml.Node
 	require.NoError(t, yaml.Unmarshal(data, &document))
 	root, err := Build(data, document.Content[0], 0, false)
 	require.NoError(t, err)
 
 	assert.Equal(t, adapter.CapabilityReadOnly, root.Fields["keep"].Capability)
-	assert.Equal(t, adapter.CapabilityReadOnly, root.Fields["explicit"].Capability)
+	assert.Equal(t, "YAML anchors, tags, block scalars with keep chomping, and multi-line plain scalars are read-only", root.Fields["keep"].Reason)
+}
+
+// buildYAML builds the tree of a document and resolves one path.
+func buildYAML(t *testing.T, data []byte, path string) *adapter.Node {
+	t.Helper()
+	var document yaml.Node
+	require.NoError(t, yaml.Unmarshal(data, &document))
+	root, err := Build(data, document.Content[0], 0, false)
+	require.NoError(t, err)
+	node, err := root.Resolve(path)
+	require.NoError(t, err)
+	return node
+}
+
+// writeYAML writes value into the node at path and returns the document.
+// The written document parses, and the value reads back unchanged.
+func writeYAML(t *testing.T, data []byte, path, value string) []byte {
+	t.Helper()
+	node := buildYAML(t, data, path)
+	require.Equal(t, adapter.CapabilityDirect, node.Capability, node.Reason)
+	encoded, err := node.Encode(value)
+	require.NoError(t, err)
+	updated := append(append(append([]byte{}, data[:node.Start]...), encoded...), data[node.End:]...)
+	reread := buildYAML(t, updated, path)
+	assert.Equal(t, value, reread.Value, "the written value reads back from %q", updated)
+	return updated
+}
+
+// A header alone on the line after its key takes the parent indent from the
+// key, so a value that starts with spaces gets the right indentation
+// indicator.
+func TestBlockScalarHeaderAloneOnItsLineUsesTheKeyIndent(t *testing.T) {
+	updated := writeYAML(t, []byte("key:\n  |\n    text\nnext: x\n"), "key", "  indented\nplain\n")
+	assert.Equal(t, "key:\n  |4\n      indented\n    plain\nnext: x\n", string(updated))
+
+	updated = writeYAML(t, []byte("outer:\n  key:\n    |\n      text\n  next: x\n"), "outer.key", "  indented\nplain\n")
+	assert.Equal(t, "outer:\n  key:\n    |4\n        indented\n      plain\n  next: x\n", string(updated))
+}
+
+// A block scalar with a tag in the source, such as "!!str |", starts at the
+// tag, so it is read-only and never written.
+func TestTaggedBlockScalarsAreReadOnly(t *testing.T) {
+	for _, test := range []struct{ source, path string }{
+		{source: "items:\n  - !!str |\n    text\n  - next\n", path: "items[0]"},
+		{source: "a: !!str |\n  text\nb: x\n", path: "a"},
+	} {
+		node := buildYAML(t, []byte(test.source), test.path)
+		assert.Equal(t, "text\n", node.Value)
+		assert.Equal(t, adapter.CapabilityReadOnly, node.Capability, test.source)
+		assert.Contains(t, node.Reason, "tags")
+		assert.Nil(t, node.Encode, test.source)
+	}
+}
+
+// A written indentation indicator stays writable: the next read takes the
+// content indent from the indicator, and a second write replaces the block.
+func TestBlockScalarWithAnIndicatorStaysWritable(t *testing.T) {
+	first := writeYAML(t, []byte("agent:\n  prompt: |\n    text\n  next: x\n"), "agent.prompt", "  indented\nplain\n")
+	assert.Equal(t, "agent:\n  prompt: |2\n      indented\n    plain\n  next: x\n", string(first))
+
+	second := writeYAML(t, first, "agent.prompt", "plain\n  indented\n")
+	assert.Equal(t, "agent:\n  prompt: |\n    plain\n      indented\n  next: x\n", string(second))
+
+	// An indicator from the file, with content deeper than the indicator.
+	updated := writeYAML(t, []byte("a: |2\n    indented\n  plain\nb: x\n"), "a", "other\n")
+	assert.Equal(t, "a: |\n  other\nb: x\n", string(updated))
+	updated = writeYAML(t, []byte("a: |2-\n    only\nb: x\n"), "a", "  still")
+	assert.Equal(t, "a: |2-\n    still\nb: x\n", string(updated))
+}
+
+// An empty block scalar in a CRLF document has no line break in its span,
+// so the line ending comes from the document.
+func TestEmptyBlockScalarKeepsCRLFLineEndings(t *testing.T) {
+	data := []byte("a: |\r\nb: x\r\n")
+	node := buildYAML(t, data, "a")
+	assert.Equal(t, "", node.Value)
+	assert.Equal(t, "|", string(data[node.Start:node.End]))
+
+	updated := writeYAML(t, data, "a", "one\ntwo\n")
+	assert.Equal(t, "a: |\r\n  one\r\n  two\r\nb: x\r\n", string(updated))
+}
+
+// A value of line breaks only has no block form that reads back, because
+// an empty block reads as "", so the write is refused.
+func TestBlockScalarRefusesLineBreaksOnly(t *testing.T) {
+	node := buildYAML(t, []byte("a: |\n  text\nb: x\n"), "a")
+	for _, value := range []string{"\n", "\n\n"} {
+		_, err := node.Encode(value)
+		require.EqualError(t, err, "a YAML block scalar cannot hold line breaks only", "%q", value)
+	}
+	_, err := node.Encode("")
+	require.NoError(t, err, "an empty value reads back as an empty block")
+	writeYAML(t, []byte("a: |\n  text\nb: x\n"), "a", "")
 }
 
 // An empty block scalar under an indented key has no content line to copy
@@ -302,14 +395,14 @@ func TestRootBlockScalarIsReadOnly(t *testing.T) {
 // A block scalar refuses the control characters that a quoted scalar
 // refuses. A tab and a line break are text.
 func TestBlockScalarRefusesControlCharacters(t *testing.T) {
-	_, err := EncodeBlockScalar("bad\x01", "|\n  old", 0, 2)
+	_, err := EncodeBlockScalar("bad\x01", "|\n  old", 0, nil)
 	require.EqualError(t, err, "YAML string contains unsupported character U+0001")
-	_, err = EncodeBlockScalar("bad\x7f", "|\n  old", 0, 2)
+	_, err = EncodeBlockScalar("bad\x7f", "|\n  old", 0, nil)
 	require.EqualError(t, err, "YAML string contains unsupported character U+007F")
-	_, err = EncodeBlockScalar("one\r\ntwo", "|\n  old", 0, 2)
+	_, err = EncodeBlockScalar("one\r\ntwo", "|\n  old", 0, nil)
 	require.EqualError(t, err, "a YAML block scalar cannot hold a carriage return")
 
-	encoded, err := EncodeBlockScalar("tab\there\nnext\n", "|\n  old", 0, 2)
+	encoded, err := EncodeBlockScalar("tab\there\nnext\n", "|\n  old", 0, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "|\n  tab\there\n  next", string(encoded))
 }

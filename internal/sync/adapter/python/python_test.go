@@ -2827,25 +2827,25 @@ func TestPythonDedentFollowsTheImports(t *testing.T) {
 			name: "local def dedent",
 			source: "from agents import Agent\n\ndef dedent(text):\n    return text.upper()\n\n" +
 				"a = Agent(instructions=dedent(\"\"\"\n    Help.\n    \"\"\"))\n",
-			reason: "the result of dedent() is computed at run time. " + code.PlainStringFix,
+			reason: "the result of dedent() is computed at run time. " + code.PlainLiteralFix,
 		},
 		{
 			name: "textwrap.dedent without an import",
 			source: "from agents import Agent\n\n" +
 				"a = Agent(instructions=textwrap.dedent(\"\"\"\n    Help.\n    \"\"\"))\n",
-			reason: "the result of textwrap.dedent() is computed at run time. " + code.PlainStringFix,
+			reason: "the result of textwrap.dedent() is computed at run time. " + code.PlainLiteralFix,
 		},
 		{
 			name: "dedent of another module",
 			source: "from mytext import dedent\nfrom agents import Agent\n\n" +
 				"a = Agent(instructions=dedent(\"\"\"\n    Help.\n    \"\"\"))\n",
-			reason: "the result of dedent() is computed at run time. " + code.PlainStringFix,
+			reason: "the result of dedent() is computed at run time. " + code.PlainLiteralFix,
 		},
 		{
 			name: "textwrap bound to another name",
 			source: "import textwrap as tw\nfrom agents import Agent\n\n" +
 				"a = Agent(instructions=textwrap.dedent(\"\"\"\n    Help.\n    \"\"\"))\n",
-			reason: "the result of textwrap.dedent() is computed at run time. " + code.PlainStringFix,
+			reason: "the result of textwrap.dedent() is computed at run time. " + code.PlainLiteralFix,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
