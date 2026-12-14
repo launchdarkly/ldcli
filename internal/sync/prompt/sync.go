@@ -229,7 +229,8 @@ func (runner Runner) applyPlan(
 	outcomes, next, err := executePlan(workspace.root, workspace.local, client, current.baseline.Lock, plan, current.localFiles)
 
 	failures := []error{err}
-	if _, err := workspace.baselines.Save(current.baseline, next); err != nil {
+	baseline := current.baseline.AdoptRemote(settledStaleResources(plan, outcomes))
+	if _, err := workspace.baselines.Save(baseline, next); err != nil {
 		failures = append(failures, err)
 	}
 	if err := workspace.local.RemoveEmptyDirectories(); err != nil {
@@ -240,4 +241,23 @@ func (runner Runner) applyPlan(
 	}
 	writeRepinNotes(options.ErrorOutput, plan, outcomes)
 	return outcomes, errors.Join(failures...)
+}
+
+// settledStaleResources returns the resources that another working copy
+// synced after this copy wrote its lock and that this sync settled, so that
+// the save writes their lock entries to the remote manifest.
+func settledStaleResources(plan Plan, outcomes []ResourceOutcome) []syncdomain.ResourceID {
+	succeeded := make(map[syncdomain.ResourceID]bool, len(outcomes))
+	for _, outcome := range outcomes {
+		if outcome.Status == OutcomeSucceeded {
+			succeeded[outcome.ID] = true
+		}
+	}
+	var ids []syncdomain.ResourceID
+	for _, resource := range plan.Resources {
+		if resource.SyncedElsewhere && succeeded[resource.ID] {
+			ids = append(ids, resource.ID)
+		}
+	}
+	return ids
 }

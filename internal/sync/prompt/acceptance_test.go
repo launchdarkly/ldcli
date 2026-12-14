@@ -1746,12 +1746,18 @@ func TestPromptPullPreservesLocalModelOverridesAcrossVersions(t *testing.T) {
 
 // A working copy that is behind another working copy must pull the newer
 // LaunchDarkly state. It must not write its older file back to LaunchDarkly.
+// A synced variation is code-owned, so LaunchDarkly reports code_canonical.
+// When another working copy synced after this copy's lock, that ownership
+// must not turn the pull into a push of the older file.
 func TestPromptStaleWorkingCopyPullsInsteadOfReverting(t *testing.T) {
 	root := initRepository(t)
 	baseline := variation("Baseline")
 	writeVariation(t, root, baseline, false)
 	writeManifest(t, root, baseline)
-	api := &directAPI{variation: pointer(baseline)}
+	api := &directAPI{
+		variation:  pointer(baseline),
+		directions: map[string]syncdomain.SyncDirection{"variation:support/default": syncdomain.SyncDirectionCodeCanonical},
+	}
 	_, _, err := runPrompt(t, root, api, "--yes")
 	require.NoError(t, err)
 
@@ -1768,11 +1774,67 @@ func TestPromptStaleWorkingCopyPullsInsteadOfReverting(t *testing.T) {
 	assert.False(t, slices.ContainsFunc(api.requests, func(request string) bool {
 		return strings.HasPrefix(request, "PATCH ") && strings.Contains(request, "/variations/")
 	}), "sync wrote the older local file back to LaunchDarkly")
-	assert.Contains(t, review, "Note: Another working copy synced variation production/support/default after your sync.lock.")
+	assert.Contains(t, review, "Note: Another working copy synced variation production/support/default after your sync.lock. "+
+		"LaunchDarkly holds that change, so this sync pulls it.")
 	resources, err := synclocal.CompileWorkspace(root)
 	require.NoError(t, err)
 	require.Len(t, resources, 1)
 	assert.Equal(t, other.Name, resources[0].Variation.Name)
+
+	// The lock and the remote manifest agree again, so the note is gone.
+	_, review, err = runPrompt(t, root, api, "--dry-run")
+	require.NoError(t, err)
+	assert.NotContains(t, review, "Another working copy synced")
+}
+
+// When this copy edited the file too, the stale row is a conflict, and the
+// user may choose either side, LaunchDarkly included, although code owns
+// the variation.
+func TestPromptStaleWorkingCopyWithALocalEditIsAConflict(t *testing.T) {
+	for _, choice := range []string{"launchdarkly", "local"} {
+		t.Run(choice, func(t *testing.T) {
+			root := initRepository(t)
+			baseline := variation("Baseline")
+			writeVariation(t, root, baseline, false)
+			writeManifest(t, root, baseline)
+			api := &directAPI{
+				variation:  pointer(baseline),
+				directions: map[string]syncdomain.SyncDirection{"variation:support/default": syncdomain.SyncDirectionCodeCanonical},
+			}
+			_, _, err := runPrompt(t, root, api, "--yes")
+			require.NoError(t, err)
+
+			other := variation("Other working copy")
+			api.variation = pointer(other)
+			writeRemoteManifest(t, root, other)
+			manifestsByRoot[root].Items[0].Version = 2
+			edited := variation("Local edit")
+			_, err = synclocal.NewStore(root).ReplaceVariations([]synclocal.VariationReplacement{{
+				ProjectKey: "production", ConfigKey: "support", Variation: edited,
+			}})
+			require.NoError(t, err)
+
+			_, review, err := runPrompt(t, root, api, "--dry-run")
+			require.Error(t, err, "a dry run reports the conflict")
+			assert.Contains(t, review, "Your file changed too. Choose a side with --conflict or --resolve")
+
+			_, _, err = runPrompt(t, root, api, "--yes", "--no-input")
+			require.ErrorContains(t, err, "conflict resolution requires --conflict or --resolve")
+			assert.Equal(t, other.Name, api.variation.Name, "nothing was pushed")
+
+			_, _, err = runPrompt(t, root, api, "--yes", "--no-input", "--conflict", choice)
+			require.NoError(t, err)
+			resources, err := synclocal.CompileWorkspace(root)
+			require.NoError(t, err)
+			require.Len(t, resources, 1)
+			if choice == "launchdarkly" {
+				assert.Equal(t, other.Name, resources[0].Variation.Name, "the LaunchDarkly side can win")
+				assert.Equal(t, other.Name, api.variation.Name)
+			} else {
+				assert.Equal(t, edited.Name, api.variation.Name, "the local side can win")
+			}
+		})
+	}
 }
 
 func TestPromptDetachArchive(t *testing.T) {

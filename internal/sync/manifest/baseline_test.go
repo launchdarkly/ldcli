@@ -305,3 +305,27 @@ func (lock *memoryLock) WriteLock(content []byte) error {
 	lock.content = content
 	return nil
 }
+
+// After a sync of a stale resource whose lock entry did not change, a plain
+// save would send nothing and the remote manifest would keep the other
+// copy's fingerprint. With the remote entry adopted into the lock, the save
+// sends this copy's entry.
+func TestAdoptRemoteMakesTheSaveWriteAnUnchangedLockEntry(t *testing.T) {
+	id := syncdomain.ResourceID{Kind: syncdomain.KindVariation, ProjectKey: "production", LookupKey: "support/default"}
+	entry := Resource{ResourceKind: id.Kind, ProjectKey: id.ProjectKey, LookupKey: id.LookupKey}
+	lock := Manifest{Resources: []Resource{entry}}
+	lock.Resources[0].Fingerprint = fingerprint("a")
+	remote := Manifest{Resources: []Resource{entry}}
+	remote.Resources[0].Fingerprint, remote.Resources[0].Version = fingerprint("b"), 2
+	baseline := Baseline{Lock: lock, remote: remote}
+	require.True(t, baseline.Stale(id))
+
+	unchanged := remote.WithChanges(baseline.Lock, lock)
+	assert.Equal(t, fingerprint("b"), unchanged.Resources[0].Fingerprint, "a plain save keeps the other copy's entry")
+
+	adopted := baseline.AdoptRemote([]syncdomain.ResourceID{id})
+	sent := remote.WithChanges(adopted.Lock, lock)
+	assert.Equal(t, fingerprint("a"), sent.Resources[0].Fingerprint, "the save sends this copy's entry")
+	assert.Equal(t, 2, sent.Resources[0].Version, "with the version of the remote entry")
+	assert.Equal(t, fingerprint("a"), baseline.Lock.Resources[0].Fingerprint, "the baseline itself does not change")
+}

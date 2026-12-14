@@ -727,11 +727,11 @@ func staleSuggestion(resource PlannedResource) string {
 	case !resource.SyncedElsewhere:
 		return ""
 	case resource.Action == ActionUpdateLocal:
-		return "If the other working copy pushed its change to Git, run git pull before you sync. " +
-			"Then your sync.lock does not get a merge conflict."
+		return "LaunchDarkly holds that change, so this sync pulls it. " +
+			"Run git pull afterwards, so that your sync.lock and theirs agree."
 	case resource.Action == ActionConflict:
-		return "Run git pull to get the other change, and then run sync again. " +
-			"If the conflict remains, choose a side with --conflict or --resolve."
+		return "Your file changed too. Choose a side with --conflict or --resolve, " +
+			"or run git pull to get the other change first and then run sync again."
 	default:
 		return "Run git pull to get the latest .launchdarkly files and sync.lock, and then run sync again."
 	}

@@ -159,7 +159,9 @@ func loadWorkspacePlan(
 	// a pull over a changed tool into a conflict, before anything looks at
 	// the actions: the rows for the tools and skills that a push or a
 	// conflict can publish, and the publication checks, all see the final
-	// side.
+	// side. The stale check runs first, because a row that another working
+	// copy synced keeps its pull or its conflict under code ownership.
+	markSyncedElsewhere(plan.Resources, baseline)
 	if link != nil {
 		allowRelink(plan.Resources, link.id)
 	}
@@ -169,7 +171,7 @@ func loadWorkspacePlan(
 	if err := checkAttachmentBaselines(repositoryRoot, plan.Resources, baseline.Lock); err != nil {
 		return Plan{}, nil, err
 	}
-	referenced, err := planReferencedAttachments(repositoryRoot, client, baseline.Lock, attachments, plan.Resources, proposal)
+	referenced, err := planReferencedAttachments(repositoryRoot, client, baseline, attachments, plan.Resources, proposal)
 	if err != nil {
 		return Plan{}, nil, err
 	}
@@ -182,7 +184,6 @@ func loadWorkspacePlan(
 	checkSourcePublications(repositoryRoot, plan.Resources)
 	for index := range plan.Resources {
 		resource := &plan.Resources[index]
-		resource.SyncedElsewhere = baseline.Stale(resource.ID)
 		if resource.ID.Kind != syncdomain.KindVariation {
 			resource.usedBy = usersOf(variations, resource.ID)
 		}
@@ -193,6 +194,14 @@ func loadWorkspacePlan(
 		}
 	}
 	return plan, localFiles, nil
+}
+
+// markSyncedElsewhere flags each row whose resource another working copy
+// synced after this working copy wrote its lock.
+func markSyncedElsewhere(resources []PlannedResource, baseline syncmanifest.Baseline) {
+	for index := range resources {
+		resources[index].SyncedElsewhere = baseline.Stale(resources[index].ID)
+	}
 }
 
 func checkSourcePublications(repositoryRoot string, resources []PlannedResource) {
@@ -388,6 +397,14 @@ func enforceDirection(resource *PlannedResource, direction syncdomain.SyncDirect
 	case syncdomain.SyncDirectionCodeCanonical:
 		switch resource.Action {
 		case ActionUpdateLocal, ActionConflict:
+			if resource.SyncedElsewhere && resource.hasLocal() && resource.hasServer() {
+				// Another working copy synced the resource after this copy
+				// wrote its lock, so LaunchDarkly holds that copy's change
+				// and this copy's file is the older one. Code owns the
+				// resource, but the newest code is in LaunchDarkly, so the
+				// row pulls, or asks, instead of pushing the old file over it.
+				return
+			}
 			switch {
 			case resource.hasLocal() && resource.hasServer():
 				resource.Action, resource.directionOverride = ActionUpdateServer, true
@@ -639,7 +656,7 @@ func planAttachmentRows(
 func planReferencedAttachments(
 	repositoryRoot string,
 	client syncapi.Client,
-	lock syncmanifest.Manifest,
+	baseline syncmanifest.Baseline,
 	attachments *attachmentCache,
 	resources []PlannedResource,
 	proposal *synclocal.SourceDefinition,
@@ -694,12 +711,13 @@ func planReferencedAttachments(
 			!slices.ContainsFunc(resources, func(resource PlannedResource) bool { return resource.ID == id })
 	}
 
-	rows, err := planAttachmentRows(repositoryRoot, lock, attachments, referenced, proposal, nil)
+	rows, err := planAttachmentRows(repositoryRoot, baseline.Lock, attachments, referenced, proposal, nil)
 	if err != nil {
 		return nil, err
 	}
 	// The sync settings decide the side of each row before the unchanged
 	// rows go, so that a row that a setting blocks stays.
+	markSyncedElsewhere(rows, baseline)
 	if err := applySourceDirections(client, rows); err != nil {
 		return nil, err
 	}

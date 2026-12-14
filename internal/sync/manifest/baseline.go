@@ -31,6 +31,22 @@ func (baseline Baseline) Stale(id syncdomain.ResourceID) bool {
 	return baseline.Lock.Resources[lockIndex].Fingerprint != baseline.remote.Resources[remoteIndex].Fingerprint
 }
 
+// AdoptRemote returns a baseline whose lock holds the remote entry of each
+// resource in ids. A save compares the lock with the new manifest and sends
+// only the entries that changed, so after a sync of a stale resource whose
+// entry did not change, nothing would reach the remote manifest, and the
+// resource would look stale forever. With the remote entry in the lock, the
+// save sends this working copy's entry and the two agree again.
+func (baseline Baseline) AdoptRemote(ids []syncdomain.ResourceID) Baseline {
+	lock := baseline.Lock.Clone()
+	for _, id := range ids {
+		if index := baseline.remote.index(id); index >= 0 {
+			lock.put(baseline.remote.Resources[index])
+		}
+	}
+	return Baseline{Lock: lock, remote: baseline.remote}
+}
+
 // Baselines loads and saves the baseline of a working copy. BaselineStore
 // implements it.
 type Baselines interface {

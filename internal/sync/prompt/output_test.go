@@ -76,7 +76,7 @@ func TestPlanAndOutcomeJSONIsStable(t *testing.T) {
       "lookupKey": "support/stale",
       "action": "update_local",
       "syncedElsewhere": true,
-      "suggestion": "If the other working copy pushed its change to Git, run git pull before you sync. Then your sync.lock does not get a merge conflict."
+      "suggestion": "LaunchDarkly holds that change, so this sync pulls it. Run git pull afterwards, so that your sync.lock and theirs agree."
     },
     {
       "resourceKind": "variation",
@@ -431,15 +431,15 @@ func TestWritePlanNotesResourceSyncedByAnotherWorkingCopy(t *testing.T) {
 	require.NoError(t, writePlanOutput(&data, "json", plan, false))
 
 	assert.Equal(t, "Note: Another working copy synced variation production/support/default after your sync.lock. "+
-		"If the other working copy pushed its change to Git, run git pull before you sync. "+
-		"Then your sync.lock does not get a merge conflict.\n", notes.String())
+		"LaunchDarkly holds that change, so this sync pulls it. "+
+		"Run git pull afterwards, so that your sync.lock and theirs agree.\n", notes.String())
 	assert.Contains(t, data.String(), `"syncedElsewhere": true`)
-	assert.Contains(t, data.String(), `"suggestion": "If the other working copy pushed its change to Git`)
+	assert.Contains(t, data.String(), `"suggestion": "LaunchDarkly holds that change, so this sync pulls it.`)
 }
 
 func TestStaleSuggestionMatchesTheAction(t *testing.T) {
 	assert.Empty(t, staleSuggestion(PlannedResource{Action: ActionUpdateLocal}))
-	assert.Contains(t, staleSuggestion(PlannedResource{Action: ActionUpdateLocal, SyncedElsewhere: true}), "run git pull before you sync")
+	assert.Contains(t, staleSuggestion(PlannedResource{Action: ActionUpdateLocal, SyncedElsewhere: true}), "this sync pulls it")
 	assert.Contains(t, staleSuggestion(PlannedResource{Action: ActionConflict, SyncedElsewhere: true}), "--conflict or --resolve")
 	assert.Contains(t, staleSuggestion(PlannedResource{Action: ActionInSync, SyncedElsewhere: true}), "run sync again")
 }
