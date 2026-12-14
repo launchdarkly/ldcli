@@ -17,6 +17,7 @@ import (
 	"github.com/launchdarkly/ldcli/internal/output"
 	"github.com/launchdarkly/ldcli/internal/resources"
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
+	syncapi "github.com/launchdarkly/ldcli/internal/sync/api"
 	syncprompt "github.com/launchdarkly/ldcli/internal/sync/prompt"
 )
 
@@ -139,6 +140,7 @@ func syncCommandOutputError(err error, outputKind string) error {
 	var report any
 	switch {
 	case len(problems) == 0:
+		report = apiErrorReport(err)
 	case len(problems) == 1 && len(leafErrors(err)) == 1:
 		report = problems[0]
 		if outputKind != "json" {
@@ -163,6 +165,38 @@ func syncCommandOutputError(err error, outputKind string) error {
 		}
 	}
 	return output.NewCmdOutputError(err, outputKind)
+}
+
+// apiErrorReport builds the report of a sync error that holds a LaunchDarkly
+// API response and no problem, so that the output shows the code, the
+// message, and the suggestion of the response instead of "unknown error
+// occurred". A failure names its resource before the response, and that
+// name stays in front of the message. Every other leaf of the error keeps
+// its text, in order, so that the report names every failure. It returns nil
+// when no leaf holds an API response.
+func apiErrorReport(err error) any {
+	var messages []string
+	code, suggestion := "", ""
+	hasResponse := false
+	for _, leaf := range leafErrors(err) {
+		leafCode, message, leafSuggestion, ok := syncapi.ResponseDetails(leaf)
+		if !ok {
+			messages = append(messages, leaf.Error())
+			continue
+		}
+		hasResponse = true
+		if prefix, _, found := strings.Cut(leaf.Error(), "{"); found && strings.TrimSpace(prefix) != "" {
+			message = strings.TrimSuffix(strings.TrimSpace(prefix), ":") + ": " + message
+		}
+		messages = append(messages, message)
+		if code == "" {
+			code, suggestion = leafCode, leafSuggestion
+		}
+	}
+	if !hasResponse {
+		return nil
+	}
+	return syncdomain.NewProblem(syncdomain.ErrorCode(code), strings.Join(messages, "; "), suggestion)
 }
 
 // plaintextProblem puts the resource and the source location of a problem

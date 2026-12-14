@@ -1316,3 +1316,28 @@ func TestLinkedAttachmentPushKeepsItsProjection(t *testing.T) {
 	assert.Equal(t, []string{"kept"}, local.Tool.Tags, "an unowned field comes from LaunchDarkly")
 	assert.Equal(t, projection, local.Projection, "the publish merges the projection onto the latest copy")
 }
+
+// A linked tool whose schema comes from type hints or from a zod object has
+// no schema to send, so its create is refused at plan time with the command
+// that creates the tool with a schema.
+func TestRejectSchemalessToolCreateNamesTheAddCommand(t *testing.T) {
+	id := syncdomain.ResourceID{Kind: syncdomain.KindTool, ProjectKey: "production", LookupKey: "cancel_order"}
+	resource := PlannedResource{ID: id, Action: ActionCreateServer, Source: &syncdomain.Reference{File: "tools.py"}}
+
+	rejectSchemalessToolCreate(&resource, syncdomain.Attachment{
+		Kind: syncdomain.AttachmentTool, Tool: &syncdomain.Tool{Key: "cancel_order", Description: pointerTo("Cancel an order.")},
+	})
+
+	require.NotNil(t, resource.Problem)
+	assert.Equal(t, ActionError, resource.Action)
+	assert.Equal(t, syncdomain.ErrorSchemaRequired, resource.Problem.Code)
+	assert.Equal(t, `LaunchDarkly needs a JSON schema to create tool "cancel_order", and the schema in the code is read-only`, resource.Problem.Message)
+	assert.Contains(t, resource.Problem.Suggestion, "ldcli sync tools add --project production --key cancel_order --json-schema '<schema>'")
+
+	withSchema := PlannedResource{ID: id, Action: ActionCreateServer, Source: &syncdomain.Reference{File: "tools.json"}}
+	rejectSchemalessToolCreate(&withSchema, syncdomain.Attachment{
+		Kind: syncdomain.AttachmentTool, Tool: &syncdomain.Tool{Key: "cancel_order", Schema: map[string]any{"type": "object"}},
+	})
+	assert.Nil(t, withSchema.Problem)
+	assert.Equal(t, ActionCreateServer, withSchema.Action)
+}
