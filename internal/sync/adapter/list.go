@@ -53,13 +53,12 @@ func (item ListItem) Whole() bool {
 }
 
 // textCandidates are the fields that hold the text of a resource, by kind,
-// in the order that List tries them.
+// in the order that List tries them. A variation takes the fields that the
+// adapters treat as prompt text, so that the list and the sync agree.
 var textCandidates = map[syncdomain.Kind][]string{
-	syncdomain.KindVariation: {
-		"instructions", "instruction", "prompt", "system_prompt", "system", "system_message", "messages", "template",
-	},
-	syncdomain.KindTool:  {"description"},
-	syncdomain.KindSkill: {"description", "markdown", "body", "instructions"},
+	syncdomain.KindVariation: variationTextFields,
+	syncdomain.KindTool:      {"description"},
+	syncdomain.KindSkill:     {"description", "markdown", "body", "instructions"},
 }
 
 // textCandidateNames names the text fields of a kind in a reason.
@@ -205,13 +204,30 @@ func (lister lister) hasCandidate(object *Node) bool {
 	return false
 }
 
+// candidates returns the text fields of an item, in the order that List
+// tries them. An agent and a prompt have fields of their own. A constant or
+// a whole file can hold either, so it takes every field.
+func (lister lister) candidates(item ListItem) []string {
+	if lister.kind != syncdomain.KindVariation {
+		return textCandidates[lister.kind]
+	}
+	switch item.Kind {
+	case "agent":
+		return AgentTextFields
+	case "prompt":
+		return PromptTextFields
+	default:
+		return variationTextFields
+	}
+}
+
 // object fills the map of an item from the first text field of an object. A
 // skill maps its description and its body.
 func (lister lister) object(item ListItem, object *Node) ListItem {
 	if lister.kind == syncdomain.KindSkill {
 		return lister.skill(item, object)
 	}
-	for _, name := range textCandidates[lister.kind] {
+	for _, name := range lister.candidates(item) {
 		field := object.Fields[name]
 		if field == nil {
 			continue

@@ -272,15 +272,9 @@ func pythonFrameworkCall(
 	if rule.placeholders != "" {
 		switch rule.collection {
 		case "agents":
-			fields = code.TranslateFields(
-				fields, rule.placeholders,
-				"instructions", "instruction", "prompt", "system_prompt", "system_message", "goal", "backstory",
-			)
+			fields = code.TranslateFields(fields, rule.placeholders, adapter.AgentTextFields...)
 		case "prompts":
-			fields = code.TranslateFields(
-				fields, rule.placeholders,
-				"instructions", "prompt", "system", "system_prompt", "description", "expected_output", "messages",
-			)
+			fields = code.TranslateFields(fields, rule.placeholders, adapter.PromptTextFields...)
 		}
 	}
 	for _, field := range append([]string{"name", "tool_name"}, rule.identity...) {

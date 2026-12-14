@@ -381,3 +381,47 @@ NUMBERS = {"retries": 3, "model": pick_model()}
 	assert.Equal(t, map[string]string{"prompt": "prompt"}, items[1].Map)
 	assert.Contains(t, items[1].Reason, "the result of build_prompt() is computed at run time")
 }
+
+// The list maps the fields that the adapters treat as prompt text. A CrewAI
+// agent holds its text in goal and backstory, and a CrewAI task in
+// description and expected_output, so each is listed with a map that
+// ParseSource accepts. A YAML agent with the same fields at its root is one
+// whole-file item with the same map.
+func TestListMapsTheTextFieldsThatTheAdaptersTranslate(t *testing.T) {
+	id := syncdomain.VariationID("project", "config", "default")
+	accepted := func(t *testing.T, bundle adapter.SourceBundle, format string, item adapter.ListItem) string {
+		t.Helper()
+		reference := syncdomain.Reference{File: bundle.Primary.Path, Format: format, Select: item.Select, Map: item.Map}
+		projection, err := adapter.ParseSource(bundle, id, reference)
+		require.NoError(t, err, "ParseSource accepts the listed map of %s", item.ID)
+		return *projection.(syncdomain.VariationProjection).Instructions
+	}
+
+	agent := adaptertest.Bundle("agents.yaml", []byte("role: Researcher\ngoal: Find the relevant support policy.\nbackstory: You know every policy.\n"))
+	items, err := adapter.List(agent, "yaml", syncdomain.KindVariation)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, map[string]string{"prompt": "goal"}, items[0].Map)
+	assert.True(t, items[0].CanSync(), "the goal of a CrewAI agent is its prompt text")
+	assert.Equal(t, "Find the relevant support policy.", accepted(t, agent, "yaml", items[0]))
+
+	source := `from crewai import Agent, Task
+
+researcher = Agent(role="Researcher", goal="Find the relevant support policy.", backstory="You know every policy.")
+research = Task(description="Research the refund request.", expected_output="A short summary.", agent=researcher)
+`
+	crew := adaptertest.Bundle("app/crew.py", []byte(source))
+	items, err = adapter.List(crew, "python", syncdomain.KindVariation)
+	require.NoError(t, err)
+	require.Len(t, items, 2)
+	assert.Equal(t, "agent", items[0].Kind)
+	assert.Equal(t, "researcher", items[0].ID)
+	assert.Equal(t, map[string]string{"prompt": "goal"}, items[0].Map)
+	assert.True(t, items[0].CanSync())
+	assert.Equal(t, "Find the relevant support policy.", accepted(t, crew, "python", items[0]))
+	assert.Equal(t, "prompt", items[1].Kind)
+	assert.Equal(t, "research", items[1].ID)
+	assert.Equal(t, map[string]string{"prompt": "description"}, items[1].Map)
+	assert.True(t, items[1].CanSync())
+	assert.Equal(t, "Research the refund request.", accepted(t, crew, "python", items[1]))
+}

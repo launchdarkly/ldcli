@@ -251,13 +251,9 @@ func typeScriptFrameworkCall(
 	if rule.placeholders != "" {
 		switch rule.collection {
 		case "agents":
-			fields = code.TranslateFields(
-				fields, rule.placeholders, "instructions", "prompt", "system",
-			)
+			fields = code.TranslateFields(fields, rule.placeholders, adapter.AgentTextFields...)
 		case "prompts":
-			fields = code.TranslateFields(
-				fields, rule.placeholders, "instructions", "prompt", "system", "messages",
-			)
+			fields = code.TranslateFields(fields, rule.placeholders, adapter.PromptTextFields...)
 		}
 	}
 	if id == "" {
