@@ -164,7 +164,7 @@ func (lister lister) resource(collection string, resource *Node) (ListItem, bool
 		Kind:   strings.TrimSuffix(collection, "s"),
 		ID:     id,
 		Line:   lister.line(resource),
-		Select: fmt.Sprintf("%s[id=%q]", collection, id),
+		Select: keyedSelector(collection, id),
 	}
 	if collection != "constants" {
 		return lister.object(item, resource), true
@@ -185,6 +185,15 @@ func (lister lister) resource(collection string, resource *Node) (ListItem, bool
 		item.Reason = resource.Reason
 	}
 	return item, true
+}
+
+// keyedSelector returns the select path of a resource by id. The id is a
+// JSON string, because the path parser reads a quoted key as JSON. A Go
+// quote would write escapes, such as \x01, that the parser rejects.
+func keyedSelector(collection, id string) string {
+	// A string always encodes.
+	encoded, _ := EncodeJSON(id, "", "")
+	return fmt.Sprintf("%s[id=%s]", collection, encoded)
 }
 
 // hasCandidate reports whether an object has a field that holds text.
