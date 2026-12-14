@@ -39,7 +39,7 @@ Without --never-expires, the token's expiration follows your organization's sett
 
 func run(client resources.UnauthenticatedClient, openURL func(string) error) func(*cobra.Command, []string) error {
 	return func(cmd *cobra.Command, args []string) error {
-		if ok, err := config.AccessTokenIsSet(viper.GetViper().ConfigFileUsed()); !ok {
+		if err := config.CheckNoTokenExists(viper.GetViper().ConfigFileUsed()); err != nil {
 			return err
 		}
 
