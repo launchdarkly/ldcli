@@ -2887,3 +2887,18 @@ func TestPythonDedentRefusesValuesThatDoNotReadBack(t *testing.T) {
 	value, _ := code.Dedent("\n    Help.\n      Indented.\n    ")
 	assert.Equal(t, "\nHelp.\n  Indented.\n", value)
 }
+
+// A multi-line value pulled into a single-quoted string becomes a
+// triple-quoted string, so each line stays a line in the source.
+func TestPythonMultiLinePullWritesATripleQuotedString(t *testing.T) {
+	source := []byte("from agents import Agent\nsupport = Agent(instructions=\"Ask for an order ID.\")\n")
+	root, err := parsePythonBundle(adapter.SourceBundle{Primary: adapter.Document{Path: "agents.py", Data: source}})
+	require.NoError(t, err)
+	instructions := root.Fields["agents"].Items[0].Fields["instructions"]
+
+	encoded, err := instructions.Encode("Ask for an order ID.\nKeep answers under 80 words.\nNever promise a date.")
+
+	require.NoError(t, err)
+	updated := string(source[:instructions.Start]) + string(encoded) + string(source[instructions.End:])
+	assert.Equal(t, "from agents import Agent\nsupport = Agent(instructions=\"\"\"Ask for an order ID.\nKeep answers under 80 words.\nNever promise a date.\"\"\")\n", updated)
+}

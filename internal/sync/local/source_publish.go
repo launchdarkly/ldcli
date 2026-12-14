@@ -2,6 +2,7 @@ package local
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -107,6 +108,9 @@ func (store Store) prepareSourceReplacements(replacements []SourceReplacement) (
 		return nil, err
 	}
 	if err := store.verifyOtherBindings(before, after, updated, replacements); err != nil {
+		return nil, err
+	}
+	if err := verifyUnlinkedResources(before, updated, replacements); err != nil {
 		return nil, err
 	}
 
@@ -349,6 +353,106 @@ func (store Store) verifyOtherBindings(
 		}
 	}
 	return nil
+}
+
+// verifyUnlinkedResources proves that no agent, prompt, or tool of an edited
+// code file changes with the edit unless it is a target of the write. A pull
+// into a module constant that two agents share would change the agent that
+// nobody linked, and no descriptor would catch that, so the write stops and
+// names the agent.
+func verifyUnlinkedResources(before *sourceSnapshot, updated map[string]syncadapter.Document, replacements []SourceReplacement) error {
+	targets := make(map[string]map[string]bool, len(replacements))
+	for _, replacement := range replacements {
+		key, err := before.key(replacement.Reference.File)
+		if err != nil {
+			continue
+		}
+		if targets[key] == nil {
+			targets[key] = make(map[string]bool)
+		}
+		targets[key][replacement.Reference.Select] = true
+	}
+	for _, key := range slices.Sorted(maps.Keys(updated)) {
+		document := updated[key]
+		format, err := syncadapter.InferFormat(syncdomain.ResourceID{}, document.Path)
+		if err != nil || !codeResourceFormat(format) {
+			continue
+		}
+		previous, err := syncadapter.ParseDocument(before.documents[key], format)
+		if err != nil {
+			continue
+		}
+		next, err := syncadapter.ParseDocument(document, format)
+		if err != nil {
+			continue
+		}
+		for _, collection := range slices.Sorted(maps.Keys(previous.Fields)) {
+			if collection == "constants" || next.Fields[collection] == nil {
+				continue
+			}
+			for _, item := range previous.Fields[collection].Items {
+				id, ok := resourceIDOf(item)
+				if !ok {
+					continue
+				}
+				selector := fmt.Sprintf("%s[id=%q]", collection, id)
+				if targets[key][selector] {
+					continue
+				}
+				after := itemWithID(next.Fields[collection], id)
+				if after == nil || resourceSnapshot(item) == resourceSnapshot(after) {
+					continue
+				}
+				return syncdomain.NewProblem(
+					syncdomain.ErrorSourceShared,
+					fmt.Sprintf("%s in %s also reads the edited value, so this change would change it too", selector, document.Path),
+					fmt.Sprintf("Give the linked resource its own constant, or link %s too, so that both sync.", selector),
+				).WithFile(document.Path, 0, 0)
+			}
+		}
+	}
+	return nil
+}
+
+// codeResourceFormat reports whether a format has agents, prompts, and tools
+// that a shared constant can change.
+func codeResourceFormat(format string) bool {
+	return format == "python" || format == "typescript" || format == "javascript"
+}
+
+// resourceIDOf returns the id of a resource node.
+func resourceIDOf(item *syncadapter.Node) (string, bool) {
+	if item == nil || item.Fields == nil || item.Fields["id"] == nil {
+		return "", false
+	}
+	id, ok := item.Fields["id"].Value.(string)
+	return id, ok
+}
+
+// itemWithID finds the resource with id in a collection.
+func itemWithID(collection *syncadapter.Node, id string) *syncadapter.Node {
+	for _, item := range collection.Items {
+		if itemID, ok := resourceIDOf(item); ok && itemID == id {
+			return item
+		}
+	}
+	return nil
+}
+
+// resourceSnapshot renders the readable values of a resource, so that two
+// parses of a file compare on content and not on byte positions.
+func resourceSnapshot(item *syncadapter.Node) string {
+	values := make(map[string]any, len(item.Fields))
+	for name, field := range item.Fields {
+		if field != nil && field.Value != nil {
+			values[name] = field.Value
+		}
+	}
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return fmt.Sprint(values)
+	}
+	return string(encoded)
 }
 
 // sharedSourceProblem explains that another variation reads the edited file

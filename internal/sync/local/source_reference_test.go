@@ -1755,3 +1755,49 @@ func TestReplaceSourcesKeepsABindingWithoutAMap(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "PROMPT = \"Original\"\n", string(shared))
 }
+
+// A pull into a module constant that two agents share would change the
+// agent that nobody linked. The check refuses it and names that agent. A
+// constant that only the linked agent uses pulls as before.
+func TestCheckSourcesRefusesAPullThatChangesAnUnlinkedAgent(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "agents/triage.py",
+		"from agents import Agent\n"+
+			"TRIAGE_PROMPT = \"Sort the request.\"\n"+
+			"OWN_PROMPT = \"Answer billing questions.\"\n"+
+			"triage_a = Agent(name=\"A\", instructions=TRIAGE_PROMPT)\n"+
+			"triage_b = Agent(name=\"B\", instructions=TRIAGE_PROMPT)\n"+
+			"billing = Agent(name=\"Billing\", instructions=OWN_PROMPT)\n")
+	shared := Reference{
+		File: "agents/triage.py", Format: "python", Select: `agents[id="triage_a"]`,
+		Map: map[string]string{"prompt": "instructions"},
+	}
+	linked := syncdomain.VariationID("project", "triage", "a")
+	writeDescriptorForTest(t, root, linked, shared)
+
+	err := NewStore(root).CheckSources([]SourceReplacement{{
+		ID: linked, Reference: shared,
+		Projection: syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: stringPointer("Sort the request into billing or returns.")},
+	}})
+
+	require.Error(t, err)
+	assert.Equal(t,
+		`agents[id="triage_b"] in agents/triage.py also reads the edited value, so this change would change it too. `+
+			`Give the linked resource its own constant, or link agents[id="triage_b"] too, so that both sync.`,
+		err.Error())
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, syncdomain.ErrorSourceShared, problem.Code)
+
+	own := Reference{
+		File: "agents/triage.py", Format: "python", Select: `agents[id="billing"]`,
+		Map: map[string]string{"prompt": "instructions"},
+	}
+	billing := syncdomain.VariationID("project", "billing", "default")
+	writeDescriptorForTest(t, root, billing, own)
+	err = NewStore(root).CheckSources([]SourceReplacement{{
+		ID: billing, Reference: own,
+		Projection: syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: stringPointer("Answer billing and refund questions.")},
+	}})
+	require.NoError(t, err, "a constant that only the linked agent uses pulls")
+}

@@ -257,10 +257,20 @@ func MatchLineEndings(encoded, previous []byte) []byte {
 }
 
 // EncodePythonString writes a value as a Python string with the given quote.
+// A value with a line break goes into a triple-quoted string of the same
+// quote character, so that each line stays a line in the source. Inside
+// triple quotes, only a run of three quotes and a quote right before the
+// closing quotes are escaped.
 func EncodePythonString(value, quote string) []byte {
-	body := encodeEscapes(value, quote[0], len(quote) == 3)
-	if len(quote) == 3 {
-		body = strings.ReplaceAll(body, quote, `\`+quote)
+	if len(quote) == 1 && strings.Contains(value, "\n") {
+		quote = strings.Repeat(quote, 3)
+	}
+	if len(quote) != 3 {
+		return []byte(quote + encodeEscapes(value, quote[0], false) + quote)
+	}
+	body := strings.ReplaceAll(encodeEscapes(value, 0, true), quote, `\`+quote)
+	if strings.HasSuffix(body, quote[:1]) && !strings.HasSuffix(body, `\`+quote[:1]) {
+		body = body[:len(body)-1] + `\` + quote[:1]
 	}
 	return []byte(quote + body + quote)
 }
@@ -400,10 +410,12 @@ func encodeEscapes(value string, quote byte, multiline bool) string {
 			result.WriteString(`\r`)
 		case '\t':
 			result.WriteString(`\t`)
-		case rune(quote):
-			result.WriteByte('\\')
-			result.WriteRune(character)
 		default:
+			if quote != 0 && character == rune(quote) {
+				result.WriteByte('\\')
+				result.WriteRune(character)
+				continue
+			}
 			if character < 0x20 {
 				fmt.Fprintf(&result, `\u%04x`, character)
 			} else {
