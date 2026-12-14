@@ -2360,7 +2360,8 @@ def build(TEXT, items):
 	for _, id := range []string{"build.first", "build.second"} {
 		instructions := agents[id].Fields["instructions"]
 		assert.Equal(t, adapter.CapabilityReadOnly, instructions.Capability, id)
-		assert.Equal(t, "dynamic expression has no safe inverse", instructions.Reason, "a local is dynamic, not a name of the star import")
+		assert.Contains(t, instructions.Reason, "known at run time only", "a local is dynamic, not a name of the star import")
+		assert.Contains(t, instructions.Reason, code.PlainStringFix, id)
 		assert.Empty(t, instructions.Code, id)
 	}
 	assert.Contains(t, agents["build.third"].Fields["instructions"].Reason, "star import cannot resolve OTHER statically")
@@ -2691,4 +2692,33 @@ support = Agent(instructions=NAME)
 	assert.Equal(t, adapter.CapabilityDirect, constants["ITEMS"].Capability, "a walrus inside a list is a literal item")
 	assert.Equal(t, []any{"hello", "world"}, constants["ITEMS"].Value)
 	assert.Equal(t, "text", root.Fields["agents"].Items[0].Fields["instructions"].Value)
+}
+
+// A value that the code computes at run time names its construct and the
+// fix, so that the user knows what to change.
+func TestPythonDynamicValuesNameTheConstructAndTheFix(t *testing.T) {
+	root, err := parsePythonBundle(adapter.SourceBundle{
+		Primary: adapter.Document{Path: "agents.py", Data: []byte(`
+import textwrap
+from agents import Agent
+
+REGION = "EU"
+formatted = Agent(instructions=f"Help in {REGION}.")
+joined = Agent(instructions="Help" + " in " + REGION)
+called = Agent(instructions=textwrap.dedent("""Help."""))
+chosen = Agent(instructions="Help" if REGION else "Hilfe")
+`)},
+	})
+	require.NoError(t, err)
+	reasons := map[string]string{}
+	for _, agent := range root.Fields["agents"].Items {
+		instructions := agent.Fields["instructions"]
+		assert.Equal(t, adapter.CapabilityReadOnly, instructions.Capability)
+		reasons[agent.Fields["id"].Value.(string)] = instructions.Reason
+	}
+
+	assert.Equal(t, "an f-string is built at run time. "+code.PlainStringFix, reasons["formatted"])
+	assert.Equal(t, "a string built with + is computed at run time. "+code.PlainStringFix, reasons["joined"])
+	assert.Equal(t, "the result of textwrap.dedent() is computed at run time. "+code.PlainStringFix, reasons["called"])
+	assert.Equal(t, "a conditional expression is computed at run time. "+code.PlainStringFix, reasons["chosen"])
 }

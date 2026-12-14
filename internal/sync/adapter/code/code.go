@@ -146,6 +146,27 @@ func MessageList(collection *adapter.Node) *adapter.Node {
 	return result
 }
 
+// PlainStringFix tells the user what makes a computed value syncable. Every
+// read-only reason for a value that the code builds at run time ends with it.
+const PlainStringFix = "Use a plain string literal, or a module constant that holds one."
+
+// DynamicReason names a value that the code computes at run time, by the
+// kind of its syntax node, and tells the user the fix. kind is the
+// tree-sitter kind, such as "binary_operator" or "conditional_expression".
+func DynamicReason(kind string) string {
+	name := strings.ReplaceAll(kind, "_", " ")
+	article := "a"
+	if strings.ContainsAny(name[:1], "aeiou") {
+		article = "an"
+	}
+	return fmt.Sprintf("%s %s is computed at run time. %s", article, name, PlainStringFix)
+}
+
+// CallReason names a call whose result the code uses as a value.
+func CallReason(callee string) string {
+	return fmt.Sprintf("the result of %s() is computed at run time. %s", callee, PlainStringFix)
+}
+
 // DecodePythonString decodes a Python string literal and returns its value
 // and its quote. Formatted, byte, and raw strings are read-only.
 func DecodePythonString(raw []byte) (string, string, error) {
@@ -155,8 +176,15 @@ func DecodePythonString(raw []byte) (string, string, error) {
 		return "", "", fmt.Errorf("unsupported Python string")
 	}
 	prefix := strings.ToLower(text[:quoteAt])
-	if strings.ContainsAny(prefix, "fbr") || strings.Trim(prefix, "u") != "" {
-		return "", "", fmt.Errorf("Python string prefix %q is read-only", prefix)
+	switch {
+	case strings.Contains(prefix, "f"):
+		return "", "", fmt.Errorf("an f-string is built at run time. %s", PlainStringFix)
+	case strings.Contains(prefix, "b"):
+		return "", "", fmt.Errorf("a bytes literal is not text. %s", PlainStringFix)
+	case strings.Contains(prefix, "r"):
+		return "", "", fmt.Errorf("a raw string keeps its backslashes, so sync cannot write it back. %s", PlainStringFix)
+	case strings.Trim(prefix, "u") != "":
+		return "", "", fmt.Errorf("Python string prefix %q is read-only. %s", prefix, PlainStringFix)
 	}
 	quote := text[quoteAt : quoteAt+1]
 	if strings.HasPrefix(text[quoteAt:], quote+quote+quote) {
@@ -207,7 +235,7 @@ func DecodeJSString(raw []byte) (string, byte, error) {
 	}
 	body := string(raw[1 : len(raw)-1])
 	if quote == '`' && strings.Contains(body, "${") {
-		return "", 0, fmt.Errorf("template interpolation is read-only")
+		return "", 0, fmt.Errorf("a template literal with ${} is built at run time. %s", PlainStringFix)
 	}
 	value, err := decodeEscapes(body, false)
 	return NormalizeLineEndings(value), quote, err
@@ -218,7 +246,7 @@ func DecodeJSString(raw []byte) (string, byte, error) {
 // prompt keeps its layout.
 func EncodeJSString(value string, quote byte) ([]byte, error) {
 	if quote == '`' && strings.Contains(value, "${") {
-		return nil, fmt.Errorf("template interpolation is read-only")
+		return nil, fmt.Errorf("a template literal with ${} is built at run time. %s", PlainStringFix)
 	}
 	return []byte(string(quote) + encodeEscapes(value, quote, quote == '`') + string(quote)), nil
 }

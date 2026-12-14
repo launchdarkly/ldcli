@@ -98,6 +98,8 @@ const IDENTIFIER_VALUE = STATIC_VALUE;
 	template := code.FindNode(tree.RootNode(), document.Data, "template_string", "`hello ${name}`")
 	require.NotNil(t, template)
 	assert.Equal(t, adapter.CapabilityReadOnly, typeScriptValue(template, document.Data, nil).Capability)
+	assert.Equal(t, "a template literal with ${} is built at run time. "+code.PlainStringFix, typeScriptValue(template, document.Data, nil).Reason,
+		"the reason names the construct and the fix")
 
 	object := code.FindNode(tree.RootNode(), document.Data, "object", `{ "name": "one", "name": "two", ...dynamic }`)
 	require.NotNil(t, object)
