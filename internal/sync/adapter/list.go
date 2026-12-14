@@ -169,12 +169,11 @@ func (lister lister) resource(collection string, resource *Node) (ListItem, bool
 	if collection != "constants" {
 		return lister.object(item, resource), true
 	}
-	if resource.Value == nil {
-		return ListItem{}, false
-	}
 	if _, isText := resource.Value.(string); !isText {
-		// An object constant can hold a text field. A number or a list
-		// cannot.
+		// An object constant can hold a text field. A number, a list, or a
+		// value that sync cannot read cannot. An object with a dynamic
+		// entry has no value of its own, but its other fields stay
+		// readable, so the list inspects them.
 		if len(resource.Fields) <= 1 {
 			return ListItem{}, false
 		}
@@ -281,10 +280,21 @@ func (lister lister) fieldMapTo(target syncdomain.Field, name string, field *Nod
 	case field.Capability == CapabilityReadOnly && field.Reason != "":
 		return fieldMap, field.Reason
 	case target == syncdomain.FieldMessages:
+		// ParseSource reads messages from a string or from the message list
+		// that a framework call builds. A JSON array or a dictionary list
+		// of role and content pairs is a plain list, which it rejects.
+		switch field.Value.(type) {
+		case string, []syncdomain.Message:
+			return fieldMap, ""
+		}
 		if field.Items == nil {
 			return fieldMap, fmt.Sprintf("its %s are not a list of messages", name)
 		}
-		return fieldMap, ""
+		return fieldMap, fmt.Sprintf(
+			"its %s are a plain list, and sync reads a message list only from a framework call. "+
+				"Pass --map %s=<path> to name a field that holds a string.",
+			name, syncdomain.FieldPrompt,
+		)
 	case field.Value == nil:
 		if field.Reason != "" {
 			return fieldMap, field.Reason

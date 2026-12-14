@@ -320,3 +320,64 @@ LIMITS = {"days": 30}
 	assert.Equal(t, map[string]string{"description": "description"}, items[1].Map)
 	assert.True(t, items[1].CanSync())
 }
+
+// A messages field can be synced only when ParseSource reads it: a message
+// list that a framework call builds. A JSON array of role and content
+// objects, or of strings, is a plain list, so the list says what to map.
+func TestListMarksAPlainMessageListAsNotSyncable(t *testing.T) {
+	plain := "its messages are a plain list, and sync reads a message list only from a framework call. " +
+		"Pass --map prompt=<path> to name a field that holds a string."
+	for name, source := range map[string]string{
+		"role and content objects": `{"messages": [{"role": "system", "content": "Be brief."}]}`,
+		"strings":                  `{"messages": ["Be brief."]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			items, err := adapter.List(adaptertest.Bundle("prompt.json", []byte(source)), "json", syncdomain.KindVariation)
+			require.NoError(t, err)
+			require.Len(t, items, 1)
+			assert.Equal(t, map[string]string{"messages": "messages"}, items[0].Map)
+			assert.Equal(t, plain, items[0].Reason)
+			reference := syncdomain.Reference{File: "prompt.json", Format: "json", Select: "$", Map: items[0].Map}
+			_, err = adapter.ParseSource(adaptertest.Bundle("prompt.json", []byte(source)), syncdomain.VariationID("p", "c", "v"), reference)
+			require.Error(t, err, "the list agrees with ParseSource")
+		})
+	}
+
+	source := `from langchain_core.prompts import ChatPromptTemplate
+
+chat = ChatPromptTemplate.from_messages([("system", "Be brief."), ("user", "{question}")])
+`
+	items, err := adapter.List(adaptertest.Bundle("app/prompts.py", []byte(source)), "python", syncdomain.KindVariation)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, "chat", items[0].ID)
+	assert.Equal(t, map[string]string{"messages": "messages"}, items[0].Map)
+	assert.True(t, items[0].CanSync(), "a framework call builds a message list")
+	reference := syncdomain.Reference{File: "app/prompts.py", Format: "python", Select: items[0].Select, Map: items[0].Map}
+	_, err = adapter.ParseSource(adaptertest.Bundle("app/prompts.py", []byte(source)), syncdomain.VariationID("p", "c", "v"), reference)
+	require.NoError(t, err, "the list agrees with ParseSource")
+}
+
+// A dictionary constant with a dynamic entry has no value of its own, but
+// its literal fields can still be synced, so the list keeps it. A dynamic
+// text field gives its reason.
+func TestListKeepsAnObjectConstantWithADynamicEntry(t *testing.T) {
+	source := `SUPPORT = {"prompt": "Ask for an order ID.", "model": pick_model()}
+DYNAMIC = {"prompt": build_prompt(), "model": "gpt-5"}
+NUMBERS = {"retries": 3, "model": pick_model()}
+`
+	items, err := adapter.List(adaptertest.Bundle("app/config.py", []byte(source)), "python", syncdomain.KindVariation)
+	require.NoError(t, err)
+	require.Len(t, items, 2, "an object without a text field is not listed")
+	assert.Equal(t, "SUPPORT", items[0].ID)
+	assert.Equal(t, "constant", items[0].Kind)
+	assert.Equal(t, 1, items[0].Line)
+	assert.Equal(t, map[string]string{"prompt": "prompt"}, items[0].Map)
+	assert.True(t, items[0].CanSync(), "the literal prompt beside a computed sibling can be synced")
+	reference := syncdomain.Reference{File: "app/config.py", Format: "python", Select: items[0].Select, Map: items[0].Map}
+	_, err = adapter.ParseSource(adaptertest.Bundle("app/config.py", []byte(source)), syncdomain.VariationID("p", "c", "v"), reference)
+	require.NoError(t, err, "the list agrees with ParseSource")
+	assert.Equal(t, "DYNAMIC", items[1].ID)
+	assert.Equal(t, map[string]string{"prompt": "prompt"}, items[1].Map)
+	assert.Contains(t, items[1].Reason, "the result of build_prompt() is computed at run time")
+}
