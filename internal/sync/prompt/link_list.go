@@ -98,13 +98,13 @@ func newLinkListItem(kind syncdomain.Kind, file string, item syncadapter.ListIte
 }
 
 // linkListCommand builds the link command of one value. The command leaves
-// out a select or a map that the format fills, and the map of a string.
+// out a select or a map that the format fills.
 func linkListCommand(kind syncdomain.Kind, file string, item syncadapter.ListItem, fields []string) string {
 	command := fmt.Sprintf("ldcli sync %s link --file %s", kindScope(kind), shellWord(file))
 	if !item.DefaultSelect {
 		command += " --select " + shellWord(item.Select)
 	}
-	if !item.DefaultMap && !item.Whole() {
+	if !item.DefaultMap {
 		for _, field := range fields {
 			command += " --map " + shellWord(field+"="+item.Map[field])
 		}
@@ -147,6 +147,9 @@ func listTarget(kind syncdomain.Kind, fields []string) string {
 	case syncdomain.KindSkill:
 		if len(fields) == 1 && fields[0] == string(syncdomain.FieldMarkdown) {
 			return "the body of the skill"
+		}
+		if len(fields) == 1 && fields[0] == string(syncdomain.FieldDescription) {
+			return "the description of the skill"
 		}
 		return "the skill"
 	default:

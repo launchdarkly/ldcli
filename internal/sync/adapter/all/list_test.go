@@ -51,7 +51,7 @@ func TestListNamesTheAgentsAndConstantsOfAPythonFile(t *testing.T) {
 	for _, item := range items {
 		got = append(got, summary{item.Kind, item.ID, item.Line, item.Select, item.Map, item.Reason})
 		assert.False(t, item.DefaultSelect, "%s needs --select", item.ID)
-		assert.False(t, item.DefaultMap, "%s has no default map", item.ID)
+		assert.Equal(t, item.Whole(), item.DefaultMap, "%s needs --map unless it is a string", item.ID)
 	}
 	prompt := map[string]string{"prompt": "instructions"}
 	whole := map[string]string{"prompt": "$"}
@@ -243,4 +243,80 @@ export const ALSO = REMOTE;
 			assert.Equal(t, map[string]int{"BASE": 3, "COPY": 4, "ALSO": 5}, lines)
 		})
 	}
+}
+
+// A structured document whose root is a string is the text itself. The list
+// maps the text field of the kind to the whole document, and the command
+// must say so, because a structured format has no default map for a string.
+// A block scalar root keeps the reason of the YAML adapter.
+func TestListShowsAStructuredStringRootAsTheWholeText(t *testing.T) {
+	items, err := adapter.List(adaptertest.Bundle("prompt.yaml", []byte("Be brief. Answer in one line.\n")), "yaml", syncdomain.KindVariation)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, adapter.ListItem{
+		Kind: "file", ID: "prompt.yaml", Line: 1, Select: "$",
+		Map: map[string]string{"prompt": "$"}, DefaultSelect: true,
+	}, items[0])
+	assert.True(t, items[0].Whole())
+	assert.True(t, items[0].CanSync())
+
+	items, err = adapter.List(adaptertest.Bundle("prompt.yaml", []byte("|\n  Be brief.\n  Answer in one line.\n")), "yaml", syncdomain.KindVariation)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, map[string]string{"prompt": "$"}, items[0].Map)
+	assert.Equal(t, "a YAML document that is one block scalar is read-only", items[0].Reason)
+
+	items, err = adapter.List(adaptertest.Bundle("skill.json", []byte(`"Refund within 30 days."`)), "json", syncdomain.KindSkill)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, map[string]string{"markdown": "$"}, items[0].Map)
+	assert.False(t, items[0].DefaultMap, "a JSON string needs --map")
+	assert.True(t, items[0].CanSync())
+}
+
+// A string constant of a code format needs no --map, because the format maps
+// the text field of the kind to the string itself.
+func TestListMarksTheDefaultMapOfAStringConstant(t *testing.T) {
+	items, err := adapter.List(adaptertest.Bundle("texts.py", []byte("INTRO = \"Be brief.\"\n")), "python", syncdomain.KindVariation)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, "INTRO", items[0].ID)
+	assert.True(t, items[0].Whole())
+	assert.True(t, items[0].DefaultMap, "a Python string needs no --map")
+}
+
+// A skill has two text fields. The list maps both when the object has both,
+// and maps the description alone when the object has no body.
+func TestListMapsEveryTextFieldOfASkill(t *testing.T) {
+	items, err := adapter.List(adaptertest.Bundle("skill.json", []byte(`{"description": "How to refund.", "markdown": "Refund within 30 days."}`)), "json", syncdomain.KindSkill)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, map[string]string{"description": "description", "markdown": "markdown"}, items[0].Map)
+	assert.True(t, items[0].CanSync())
+
+	items, err = adapter.List(adaptertest.Bundle("skill.json", []byte(`{"description": "How to refund."}`)), "json", syncdomain.KindSkill)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, map[string]string{"description": "description"}, items[0].Map)
+	assert.True(t, items[0].CanSync())
+
+	items, err = adapter.List(adaptertest.Bundle("skill.json", []byte(`{"name": "refunds"}`)), "json", syncdomain.KindSkill)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, "it has no description, markdown, or body field. "+
+		"Pass --map markdown=<path> to name the field that holds the text.", items[0].Reason)
+
+	source := `REFUNDS = {"description": "How to refund.", "body": "Refund within 30 days."}
+RETURNS = {"description": "How to return."}
+LIMITS = {"days": 30}
+`
+	items, err = adapter.List(adaptertest.Bundle("skills.py", []byte(source)), "python", syncdomain.KindSkill)
+	require.NoError(t, err)
+	require.Len(t, items, 2, "an object constant without text is not a skill")
+	assert.Equal(t, "REFUNDS", items[0].ID)
+	assert.Equal(t, map[string]string{"description": "description", "markdown": "body"}, items[0].Map)
+	assert.True(t, items[0].CanSync())
+	assert.Equal(t, "RETURNS", items[1].ID)
+	assert.Equal(t, map[string]string{"description": "description"}, items[1].Map)
+	assert.True(t, items[1].CanSync())
 }

@@ -145,3 +145,30 @@ func TestLinkListOfToolsAndSkills(t *testing.T) {
 	})
 	require.Error(t, err, "a tools command cannot list prompts")
 }
+
+// The command of a structured string root carries its map, because the
+// format has no default map for a string. The command of a skill with a
+// description and a body maps both.
+func TestLinkListCommandsCarryTheMapsThatAFormatDoesNotFill(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "prompt.yaml"), []byte("Be brief.\n"), 0o644))
+	skill := `{"description": "How to refund.", "markdown": "Refund within 30 days."}`
+	require.NoError(t, os.WriteFile(filepath.Join(root, "refunds.json"), []byte(skill), 0o644))
+
+	stdout, _, err := runPrompt(t, root, &directAPI{}, "link", "--file", "prompt.yaml", "--list")
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "1. prompt.yaml (file, line 1)\n")
+	assert.Contains(t, stdout, "   The whole string can be synced as the prompt.\n")
+	assert.Contains(t, stdout, "   ldcli sync prompts link --file prompt.yaml --map 'prompt=$'\n", "the shell must not expand the $")
+
+	output, _, err := runScoped(t, root, &directAPI{}, syncprompt.Options{
+		Scope:  syncdomain.ScopeSkills,
+		Action: syncprompt.ListAction{Kind: syncdomain.KindSkill, File: "refunds.json"},
+	})
+	require.NoError(t, err)
+	var items []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(output), &items))
+	require.Len(t, items, 1)
+	assert.Equal(t, []any{"description=description", "markdown=markdown"}, items[0]["map"])
+	assert.Equal(t, "ldcli sync skills link --file refunds.json --map description=description --map markdown=markdown", items[0]["command"])
+}

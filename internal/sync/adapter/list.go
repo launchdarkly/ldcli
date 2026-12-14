@@ -3,6 +3,7 @@ package adapter
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"strings"
 
@@ -58,14 +59,14 @@ var textCandidates = map[syncdomain.Kind][]string{
 		"instructions", "instruction", "prompt", "system_prompt", "system", "system_message", "messages", "template",
 	},
 	syncdomain.KindTool:  {"description"},
-	syncdomain.KindSkill: {"markdown", "body", "instructions"},
+	syncdomain.KindSkill: {"description", "markdown", "body", "instructions"},
 }
 
 // textCandidateNames names the text fields of a kind in a reason.
 var textCandidateNames = map[syncdomain.Kind]string{
 	syncdomain.KindVariation: "instructions, prompt, system, or messages",
 	syncdomain.KindTool:      "description",
-	syncdomain.KindSkill:     "markdown or body",
+	syncdomain.KindSkill:     "description, markdown, or body",
 }
 
 // listCollections are the collections of a code source that hold values of
@@ -78,8 +79,8 @@ var listCollections = map[syncdomain.Kind][]string{
 
 // List parses a source bundle and returns every value that a link of kind
 // can select, with the --select and --map of each one. A code format lists
-// the resources of its collections. A format with a default select lists the
-// whole file as one item.
+// the resources of its collections, and fills the map of a string itself. A
+// format with a default select lists the whole file as one item.
 func List(bundle SourceBundle, format string, kind syncdomain.Kind) ([]ListItem, error) {
 	registered, err := lookup(format)
 	if err != nil {
@@ -104,6 +105,11 @@ func List(bundle SourceBundle, format string, kind syncdomain.Kind) ([]ListItem,
 			if item, ok := lister.resource(name, resource); ok {
 				items = append(items, item)
 			}
+		}
+	}
+	if _, selectsStrings := registered.(stringSelector); selectsStrings {
+		for index := range items {
+			items[index].DefaultMap = items[index].Whole()
 		}
 	}
 	return items, nil
@@ -131,9 +137,14 @@ func (lister lister) wholeFile(root *Node, selectPath string, fieldMap map[strin
 	if len(fieldMap) != 0 {
 		return item
 	}
-	if body := root.Fields["body"]; body != nil {
+	if _, isText := root.Value.(string); isText {
+		// A structured document whose root is a string is the text itself.
+		item.Map, item.Reason = lister.fieldMapTo(textField(lister.kind), "$", root)
+		return item
+	}
+	if body := root.Fields["body"]; body != nil && lister.kind != syncdomain.KindSkill {
 		// A Markdown file that is not a SKILL.md file holds its text in the
-		// body.
+		// body. A skill reads the body with its description.
 		item.Map, item.Reason = lister.fieldMap("body", body)
 		return item
 	}
@@ -186,8 +197,12 @@ func (lister lister) hasCandidate(object *Node) bool {
 	return false
 }
 
-// object fills the map of an item from the first text field of an object.
+// object fills the map of an item from the first text field of an object. A
+// skill maps its description and its body.
 func (lister lister) object(item ListItem, object *Node) ListItem {
+	if lister.kind == syncdomain.KindSkill {
+		return lister.skill(item, object)
+	}
 	for _, name := range textCandidates[lister.kind] {
 		field := object.Fields[name]
 		if field == nil {
@@ -196,6 +211,41 @@ func (lister lister) object(item ListItem, object *Node) ListItem {
 		item.Map, item.Reason = lister.fieldMap(name, field)
 		return item
 	}
+	return lister.noTextField(item)
+}
+
+// skill fills the map of a skill from its description and from the first
+// body field of the object. A skill has both texts, so the command syncs
+// both when the object has both. The first field that sync cannot write
+// gives the reason.
+func (lister lister) skill(item ListItem, object *Node) ListItem {
+	item.Map = map[string]string{}
+	if description := object.Fields["description"]; description != nil {
+		fieldMap, reason := lister.fieldMapTo(syncdomain.FieldDescription, "description", description)
+		maps.Copy(item.Map, fieldMap)
+		item.Reason = reason
+	}
+	for _, name := range textCandidates[lister.kind][1:] {
+		field := object.Fields[name]
+		if field == nil {
+			continue
+		}
+		fieldMap, reason := lister.fieldMapTo(syncdomain.FieldMarkdown, name, field)
+		maps.Copy(item.Map, fieldMap)
+		if item.Reason == "" {
+			item.Reason = reason
+		}
+		break
+	}
+	if len(item.Map) == 0 {
+		item.Map = nil
+		return lister.noTextField(item)
+	}
+	return item
+}
+
+// noTextField gives an item the reason that its object has no text field.
+func (lister lister) noTextField(item ListItem) ListItem {
 	item.Reason = fmt.Sprintf(
 		"it has no %s field. Pass --map %s=<path> to name the field that holds the text.",
 		textCandidateNames[lister.kind], textField(lister.kind),
@@ -204,12 +254,19 @@ func (lister lister) object(item ListItem, object *Node) ListItem {
 }
 
 // fieldMap returns the map of one text field, and the reason when sync
-// cannot write the field.
+// cannot write the field. The field fills the text field of the kind, or
+// the messages of a variation.
 func (lister lister) fieldMap(name string, field *Node) (map[string]string, string) {
 	target := textField(lister.kind)
 	if name == "messages" && lister.kind == syncdomain.KindVariation {
 		target = syncdomain.FieldMessages
 	}
+	return lister.fieldMapTo(target, name, field)
+}
+
+// fieldMapTo returns the map of one field at name to target, and the reason
+// when sync cannot write the field.
+func (lister lister) fieldMapTo(target syncdomain.Field, name string, field *Node) (map[string]string, string) {
 	fieldMap := map[string]string{string(target): name}
 	switch {
 	case field.Capability == CapabilityReadOnly && field.Reason != "":
