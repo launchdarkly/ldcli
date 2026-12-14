@@ -5932,3 +5932,59 @@ func TestManagedPullDiffShowsTheRenderedFileText(t *testing.T) {
 	assert.NotContains(t, stdout, "Variation content")
 	assert.NotContains(t, stdout, `"instructions"`)
 }
+
+// A pull into a managed file that follows the latest model config shows the
+// file as the apply writes it: without modelConfigVersion, and without the
+// model values that the model config supplies.
+func TestManagedPullDiffKeepsTheFormOfTheLocalFile(t *testing.T) {
+	root := initRepository(t)
+	baseline := variation("Baseline")
+	baseline.ModelConfigKey = "gemini"
+	baseline.ModelConfigVersion = 4
+	baseline.Model = map[string]any{
+		"modelName":  "gemini-1",
+		"parameters": map[string]any{"temperature": 0.2},
+		"custom":     map[string]any{"tone": "friendly"},
+	}
+	local := baseline
+	local.ModelConfigVersion = 0
+	local.Model = map[string]any{"custom": map[string]any{"tone": "friendly"}}
+	writeVariation(t, root, local, false)
+	writeManifest(t, root, baseline)
+	server := baseline
+	server.Model = map[string]any{
+		"modelName":  "gemini-1",
+		"parameters": map[string]any{"temperature": 0.2},
+		"custom":     map[string]any{"tone": "formal"},
+	}
+	api := &directAPI{
+		variation: pointer(server),
+		modelConfigs: []syncapi.ModelConfig{{
+			Key: "gemini", ID: "gemini-1", Version: 4, Params: map[string]any{"temperature": 0.2},
+		}},
+	}
+
+	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--diff", "--output", "json")
+
+	require.NoError(t, err)
+	var output struct {
+		Resources []struct {
+			Action string `json:"action"`
+			Files  []struct {
+				Path  string `json:"path"`
+				After string `json:"after"`
+			} `json:"files"`
+		} `json:"resources"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(stdout), &output))
+	require.Len(t, output.Resources, 1)
+	assert.Equal(t, "update_local", output.Resources[0].Action)
+	require.Len(t, output.Resources[0].Files, 1)
+	after := output.Resources[0].Files[0].After
+	assert.Equal(t, ".launchdarkly/production/configs/support/default.prompt.md", output.Resources[0].Files[0].Path)
+	assert.Contains(t, after, "modelConfigKey: gemini\n")
+	assert.Contains(t, after, "tone: formal\n")
+	assert.NotContains(t, after, "modelConfigVersion", "the file follows the latest version")
+	assert.NotContains(t, after, "temperature", "the model config supplies the parameter")
+	assert.NotContains(t, after, "modelName", "the model config supplies the name")
+}

@@ -1080,7 +1080,7 @@ func TestPushClearCheckIsAPlanProblem(t *testing.T) {
 		},
 	}}
 
-	checkSourcePublications(t.TempDir(), resources)
+	checkSourcePublications(t.TempDir(), resources, nil)
 
 	assert.Equal(t, ActionError, resources[0].Action, "the plan shows the problem before the review")
 	require.NotNil(t, resources[0].Problem)

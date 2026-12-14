@@ -804,7 +804,7 @@ func TestExecutePlanAppliesIndependentSourceGroups(t *testing.T) {
 	resources[0].LocalFingerprint = "sha256:stale"
 
 	reviewed := append([]PlannedResource(nil), resources...)
-	checkSourcePublications(root, reviewed)
+	checkSourcePublications(root, reviewed, nil)
 	assert.Equal(t, ActionError, reviewed[0].Action)
 	assert.Equal(t, ActionUpdateLocal, reviewed[1].Action)
 
@@ -926,7 +926,7 @@ func TestPlanRefusesAPullThatSharesASourceWithAPushAndSaysHowToSplitThem(t *test
 		})
 	}
 
-	checkSourcePublications(root, resources)
+	checkSourcePublications(root, resources, nil)
 
 	require.Equal(t, ActionError, resources[pull].Action, "refusing the pull is correct")
 	require.NotNil(t, resources[pull].Problem)
@@ -940,6 +940,70 @@ func TestPlanRefusesAPullThatSharesASourceWithAPushAndSaysHowToSplitThem(t *test
 	assert.Contains(t, message, resources[push].ID.Label())
 	assert.Contains(t, message, "own constant")
 	assert.Contains(t, message, "same owner")
+}
+
+// Two linked agents read one constant, and both pull: the first pulls its
+// prompt, which edits the constant, and the second pulls a new name. The
+// group passes the check as one unit, because the second agent is a target of
+// the write. The plan previews the group the same way, so the valid group
+// does not fail a row, and each row shows the shared file.
+func TestPlanPreviewsAGroupThatSharesAnEditAsOneUnit(t *testing.T) {
+	root := t.TempDir()
+	store := synclocal.NewStore(root)
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "agents"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "agents", "triage.py"), []byte(
+		"from agents import Agent\n"+
+			"TRIAGE_PROMPT = \"Sort the request.\"\n"+
+			"triage_a = Agent(name=\"A\", instructions=TRIAGE_PROMPT)\n"+
+			"triage_b = Agent(name=\"B\", instructions=TRIAGE_PROMPT)\n",
+	), 0o644))
+	_, err := store.WriteDescriptor(syncdomain.VariationID("production", "triage", "a"), syncdomain.Reference{
+		File: "agents/triage.py", Format: "python", Select: `agents[id="triage_a"]`,
+		Map: map[string]string{"prompt": "instructions"},
+	})
+	require.NoError(t, err)
+	_, err = store.WriteDescriptor(syncdomain.VariationID("production", "triage", "b"), syncdomain.Reference{
+		File: "agents/triage.py", Format: "python", Select: `agents[id="triage_b"]`,
+		Map: map[string]string{"prompt": "instructions", "name": "name"},
+	})
+	require.NoError(t, err)
+	compiled, err := synclocal.CompileWorkspace(root)
+	require.NoError(t, err)
+	require.Len(t, compiled, 2)
+
+	var resources []PlannedResource
+	for index := range compiled {
+		local := compiled[index]
+		server := local.Variation
+		if local.LookupKey == "triage/a" {
+			server.Instructions = "Sort the request into billing or returns."
+		} else {
+			server.Name = "Triage B"
+		}
+		serverProjection, projectionErr := syncdomain.ProjectVariation(server, *local.Source)
+		require.NoError(t, projectionErr)
+		localFingerprint, fingerprintErr := syncdomain.FingerprintProjection(local.ID(), local.Projection)
+		require.NoError(t, fingerprintErr)
+		serverFingerprint, fingerprintErr := syncdomain.FingerprintProjection(local.ID(), serverProjection)
+		require.NoError(t, fingerprintErr)
+		resources = append(resources, PlannedResource{
+			ID: local.ID(), Action: ActionUpdateLocal, Source: local.Source,
+			Local: &local.Variation, Server: &server, ServerMode: syncdomain.VariationModeAgent,
+			LocalProjection: local.Projection, ServerProjection: serverProjection,
+			LocalFingerprint: localFingerprint, ServerFingerprint: serverFingerprint,
+		})
+	}
+
+	checkSourcePublications(root, resources, nil)
+
+	for _, resource := range resources {
+		assert.Equal(t, ActionUpdateLocal, resource.Action, resource.ID.Label())
+		assert.Nil(t, resource.Problem, resource.ID.Label())
+		require.Len(t, resource.Files, 1, resource.ID.Label())
+		assert.Equal(t, "agents/triage.py", resource.Files[0].Path)
+		assert.Contains(t, string(resource.Files[0].After), "TRIAGE_PROMPT = \"Sort the request into billing or returns.\"\n")
+		assert.Contains(t, string(resource.Files[0].After), "triage_b = Agent(name=\"Triage B\", instructions=TRIAGE_PROMPT)\n")
+	}
 }
 
 // notFoundAPI answers every read with a 404.

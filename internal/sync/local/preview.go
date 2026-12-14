@@ -9,17 +9,22 @@ import (
 
 // FilePreview is the content of one repository file before and after a
 // write. Path is relative to the repository root. Exists is false when the
-// write creates the file, and Before is then empty.
+// write creates the file, and Before is then empty. Resources lists the
+// resources whose replacements write the file, in the order of the
+// replacements. PreviewVariations leaves it empty.
 type FilePreview struct {
-	Path   string
-	Before []byte
-	After  []byte
-	Exists bool
+	Path      string
+	Before    []byte
+	After     []byte
+	Exists    bool
+	Resources []syncdomain.ResourceID
 }
 
 // PreviewSources returns the content of each file that ReplaceSources would
 // write for the replacements. It writes nothing, and it runs the same checks
-// as CheckSources.
+// as CheckSources. The replacements of one call are one unit, as they are in
+// ReplaceSources, so a file that two replacements edit has one preview that
+// names both resources.
 func (store Store) PreviewSources(replacements []SourceReplacement) ([]FilePreview, error) {
 	staged, err := store.prepareSourceReplacements(replacements)
 	if err != nil {
@@ -59,6 +64,7 @@ func filePreviews(staged []stagedFile, include func(stagedFile) bool) []FilePrev
 		}
 		previews = append(previews, FilePreview{
 			Path: file.displayPath, Before: file.original, After: file.replacement, Exists: file.originalExists,
+			Resources: file.resources,
 		})
 	}
 	return previews
