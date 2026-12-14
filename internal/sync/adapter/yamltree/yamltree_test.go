@@ -138,3 +138,50 @@ func TestMergeKeysLetExplicitKeysWin(t *testing.T) {
 		})
 	}
 }
+
+// A block scalar reads as its text and writes back as a literal block with
+// the indent of the file. A folded scalar writes back as a literal block
+// with the same value.
+func TestBlockScalarsReadAndWriteBack(t *testing.T) {
+	data := []byte("role: >\n  Senior Support\n  Researcher\nbackstory: | # notes\n  Line one.\n\n  Line two.\n\nnext: value\nshort: |-\n  no newline\n")
+	var document yaml.Node
+	require.NoError(t, yaml.Unmarshal(data, &document))
+	root, err := Build(data, document.Content[0], 0, false)
+	require.NoError(t, err)
+
+	role, backstory, short := root.Fields["role"], root.Fields["backstory"], root.Fields["short"]
+	assert.Equal(t, "Senior Support Researcher\n", role.Value)
+	assert.Equal(t, adapter.CapabilityDirect, role.Capability)
+	assert.Equal(t, "Line one.\n\nLine two.\n", backstory.Value)
+	assert.Equal(t, adapter.CapabilityDirect, backstory.Capability)
+	assert.Equal(t, "| # notes\n  Line one.\n\n  Line two.", string(data[backstory.Start:backstory.End]), "the span runs to the last line with text")
+	assert.Equal(t, "no newline", short.Value)
+
+	encoded, err := backstory.Encode("New one.\nNew two.\n")
+	require.NoError(t, err)
+	assert.Equal(t, "| # notes\n  New one.\n  New two.", string(encoded))
+	updated := string(data[:backstory.Start]) + string(encoded) + string(data[backstory.End:])
+	assert.Contains(t, updated, "backstory: | # notes\n  New one.\n  New two.\n\nnext: value\n")
+
+	encoded, err = role.Encode("Lead Researcher\n")
+	require.NoError(t, err)
+	assert.Equal(t, "|\n  Lead Researcher", string(encoded), "a folded scalar writes back as a literal block")
+
+	encoded, err = short.Encode("still none")
+	require.NoError(t, err)
+	assert.Equal(t, "|-\n  still none", string(encoded))
+
+	_, err = short.Encode("blank lines at the end\n\n")
+	require.Error(t, err)
+}
+
+func TestBlockScalarsWithIndicatorsStayReadOnly(t *testing.T) {
+	data := []byte("keep: |+\n  text\n\nexplicit: |2\n    text\n")
+	var document yaml.Node
+	require.NoError(t, yaml.Unmarshal(data, &document))
+	root, err := Build(data, document.Content[0], 0, false)
+	require.NoError(t, err)
+
+	assert.Equal(t, adapter.CapabilityReadOnly, root.Fields["keep"].Capability)
+	assert.Equal(t, adapter.CapabilityReadOnly, root.Fields["explicit"].Capability)
+}

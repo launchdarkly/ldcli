@@ -204,3 +204,25 @@ func TestAgentSkillRejectsInvalidFiles(t *testing.T) {
 		})
 	}
 }
+
+// A multi-line description in the front matter of a SKILL.md, written as a
+// block scalar, syncs and writes back as a block scalar.
+func TestAgentSkillDescriptionBlockScalarSyncs(t *testing.T) {
+	source := []byte("---\nname: refunds\ndescription: |\n  How to handle a refund request.\n  Use it when a customer asks for money back.\n---\n\n# Refunds\n")
+	id := syncdomain.ResourceID{Kind: syncdomain.KindSkill, ProjectKey: "project", LookupKey: "refunds"}
+	reference := syncdomain.Reference{File: "SKILL.md", Format: "agent-skill"}
+
+	projection, err := adapter.ParseSource(adaptertest.Bundle(reference.File, source), id, reference)
+	require.NoError(t, err)
+	skill := projection.(syncdomain.SkillProjection)
+	assert.Equal(t, "How to handle a refund request.\nUse it when a customer asks for money back.\n", *skill.Description)
+
+	description := "How to handle a refund request.\nUse it for returns too.\n"
+	update, err := adapter.UpdateSource(
+		adaptertest.Bundle(reference.File, source), id, reference,
+		syncdomain.SkillProjection{Description: &description},
+	)
+	require.NoError(t, err)
+	updated := adaptertest.ApplyEdits(source, update.Fields[syncdomain.FieldDescription].Edits...)
+	assert.Equal(t, "---\nname: refunds\ndescription: |\n  How to handle a refund request.\n  Use it for returns too.\n---\n\n# Refunds\n", string(updated))
+}

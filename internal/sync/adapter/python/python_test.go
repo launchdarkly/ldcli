@@ -2707,7 +2707,7 @@ COUNT = 1
 formatted = Agent(instructions=f"Help in {REGION}.")
 joined = Agent(instructions="Help" + " in " + REGION)
 summed = Agent(instructions=COUNT + 1)
-called = Agent(instructions=textwrap.dedent("""Help."""))
+called = Agent(instructions=load_prompt("help.txt"))
 chosen = Agent(instructions="Help" if REGION else "Hilfe")
 named = Agent(instructions=unknown_name)
 `)},
@@ -2727,7 +2727,7 @@ named = Agent(instructions=unknown_name)
 	// The adapter does not know the type of a call result, a conditional
 	// expression, or a name without a literal value, so the fix does not
 	// ask for a string.
-	assert.Equal(t, "the result of textwrap.dedent() is computed at run time. "+code.PlainLiteralFix, reasons["called"])
+	assert.Equal(t, "the result of load_prompt() is computed at run time. "+code.PlainLiteralFix, reasons["called"])
 	assert.Equal(t, "a conditional expression is computed at run time. "+code.PlainLiteralFix, reasons["chosen"])
 	assert.Equal(t, "an identifier is computed at run time. "+code.PlainLiteralFix, reasons["named"])
 }
@@ -2758,4 +2758,44 @@ agent = create_agent(model, prompt=PROMPT)
 	problem, ok = syncdomain.ProblemFrom(err)
 	require.True(t, ok)
 	assert.Equal(t, `Update the selector or restore the source value. Paths at this level: constants[id="PROMPT"].`, problem.Suggestion)
+}
+
+// textwrap.dedent around a literal reads as the dedented text, which is what
+// the program sends, and a write puts the margin back and keeps the indent of
+// the closing quotes.
+func TestPythonDedentReadsAndWritesBack(t *testing.T) {
+	source := []byte(`import textwrap
+from agents import Agent
+
+policy = Agent(
+    instructions=textwrap.dedent(
+        """
+        You answer questions about returns.
+        Returns are accepted within 30 days.
+        """
+    ),
+)
+`)
+	root, err := parsePythonBundle(adapter.SourceBundle{Primary: adapter.Document{Path: "agents.py", Data: source}})
+	require.NoError(t, err)
+	instructions := root.Fields["agents"].Items[0].Fields["instructions"]
+
+	assert.Equal(t, adapter.CapabilityDirect, instructions.Capability)
+	assert.Equal(t, "\nYou answer questions about returns.\nReturns are accepted within 30 days.\n", instructions.Value)
+
+	encoded, err := instructions.Encode("\nYou answer questions about returns.\nRefunds go back to the card.\n")
+	require.NoError(t, err)
+	updated := string(source[:instructions.Start]) + string(encoded) + string(source[instructions.End:])
+	assert.Equal(t, `import textwrap
+from agents import Agent
+
+policy = Agent(
+    instructions=textwrap.dedent(
+        """
+        You answer questions about returns.
+        Refunds go back to the card.
+        """
+    ),
+)
+`, updated)
 }

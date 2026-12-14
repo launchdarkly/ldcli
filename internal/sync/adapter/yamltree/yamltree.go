@@ -49,12 +49,103 @@ func ScalarSpan(region Region, node *yaml.Node, flow bool) (start, end int, raw 
 		var closed bool
 		end, closed := yamlQuotedEnd(rest)
 		raw, exact = string(rest[:end]), closed
+	case len(rest) != 0 && (rest[0] == '|' || rest[0] == '>'):
+		raw, exact = yamlBlockScalar(lines, node.Line-1, localStart)
 	default:
 		raw = string(yamlPlainScalar(rest, flow))
 		exact = raw == node.Value
 	}
 	start += localStart
 	return start, start + len(raw), raw, exact, nil
+}
+
+// yamlBlockScalar returns the raw text of a block scalar: its header, such
+// as "|" or ">-", and every content line up to the last line that has text.
+// The content lines are the lines after the header that are blank or that
+// are indented at least as far as the first line with text. The blank lines
+// after the last text belong to the chomping, not to the span. A header with
+// an indentation indicator or with keep chomping (+) is not exact, so the
+// scalar stays read-only.
+func yamlBlockScalar(lines [][]byte, headerLine, headerStart int) (raw string, exact bool) {
+	header := bytes.TrimRight(lines[headerLine], "\r\n")[headerStart:]
+	indicators := header
+	if comment := bytes.IndexByte(indicators, '#'); comment >= 0 {
+		indicators = indicators[:comment]
+	}
+	indicators = bytes.TrimSpace(indicators)
+	if bytes.ContainsAny(indicators, "0123456789+") {
+		exact = false
+	} else {
+		exact = true
+	}
+	var buffer bytes.Buffer
+	buffer.Write(header)
+	contentIndent, lastText := -1, headerLine
+	for index := headerLine + 1; index < len(lines); index++ {
+		text := bytes.TrimRight(lines[index], "\r\n")
+		trimmed := bytes.TrimLeft(text, " ")
+		if len(trimmed) == 0 {
+			continue
+		}
+		indent := len(text) - len(trimmed)
+		if contentIndent < 0 {
+			if indent == 0 {
+				break
+			}
+			contentIndent = indent
+		}
+		if indent < contentIndent {
+			break
+		}
+		lastText = index
+	}
+	for index := headerLine + 1; index <= lastText; index++ {
+		// The newline that ends the line before this one is part of the
+		// span, so the raw text has the exact bytes of the file.
+		previous := lines[index-1]
+		buffer.Write(previous[len(bytes.TrimRight(previous, "\r\n")):])
+		buffer.Write(bytes.TrimRight(lines[index], "\r\n"))
+	}
+	return buffer.String(), exact
+}
+
+// EncodeBlockScalar writes a value as a literal block scalar with the indent
+// of the block scalar that it replaces. The chomping indicator follows the
+// trailing newline of the value: none gives "-", one gives the default. A
+// value with blank lines at its end has no block form here. A comment on
+// the header stays.
+func EncodeBlockScalar(value, previous string) ([]byte, error) {
+	header, body, _ := strings.Cut(previous, "\n")
+	comment := ""
+	if at := strings.Index(header, "#"); at >= 0 {
+		comment = " " + strings.TrimSpace(header[at:])
+	}
+	indent := "  "
+	for _, line := range strings.Split(body, "\n") {
+		if strings.TrimSpace(line) != "" {
+			indent = line[:len(line)-len(strings.TrimLeft(line, " "))]
+			break
+		}
+	}
+	text := strings.TrimRight(value, "\n")
+	chomp := ""
+	switch len(value) - len(text) {
+	case 0:
+		chomp = "-"
+	case 1:
+	default:
+		return nil, fmt.Errorf("a YAML block scalar cannot end with blank lines")
+	}
+	if strings.ContainsAny(text, "\r") {
+		return nil, fmt.Errorf("a YAML block scalar cannot hold a carriage return")
+	}
+	lines := strings.Split(text, "\n")
+	for index, line := range lines {
+		if line != "" {
+			lines[index] = indent + line
+		}
+	}
+	return []byte("|" + chomp + comment + "\n" + strings.Join(lines, "\n")), nil
 }
 
 func byteOffsetForColumn(line []byte, column int) int {
@@ -288,14 +379,20 @@ func yamlValueNode(data []byte, node *yaml.Node, offset int, flow bool) (*adapte
 	if err != nil {
 		return nil, err
 	}
-	readOnly := !exact || node.Anchor != "" || customYAMLTag(node.Tag) ||
-		node.Style == yaml.LiteralStyle || node.Style == yaml.FoldedStyle
-	reason := "YAML anchors, tags, block scalars, and multi-line scalars are read-only"
+	// A block scalar (| or >) reads and writes back as a literal block. Its
+	// header can still make it read-only, through exact.
+	block := node.Style == yaml.LiteralStyle || node.Style == yaml.FoldedStyle
+	readOnly := !exact || node.Anchor != "" || customYAMLTag(node.Tag)
+	reason := "YAML anchors, tags, block scalars with indicators, and multi-line plain scalars are read-only"
 	var result *adapter.Node
 	switch node.Tag {
 	case "!!str":
+		encode := EncodeString
+		if block {
+			encode = EncodeBlockScalar
+		}
 		result = adapter.String(node.Value, start, end, func(text string) ([]byte, error) {
-			return EncodeString(text, raw)
+			return encode(text, raw)
 		})
 	case "!!bool":
 		var value bool

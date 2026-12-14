@@ -1973,7 +1973,13 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 		}
 	case "call":
 		if function := node.ChildByFieldName("function"); function != nil {
-			return adapter.ReadOnly(start, end, code.CallReason(code.Text(function, source)))
+			callee := code.Text(function, source)
+			if callee == "textwrap.dedent" || callee == "dedent" {
+				if value := pythonDedent(node, source); value != nil {
+					return value
+				}
+			}
+			return adapter.ReadOnly(start, end, code.CallReason(callee))
 		}
 	}
 	return adapter.ReadOnly(start, end, code.DynamicReason(node.Kind()))
@@ -1983,6 +1989,46 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 // without adjacent parts.
 func pythonStringLiteral(node *sitter.Node) bool {
 	return node.Kind() == "string" || node.Kind() == "concatenated_string"
+}
+
+// pythonDedent reads textwrap.dedent("""...""") as the dedented text of its
+// literal, which is what the program sends. A write puts the margin back in
+// front of each line and keeps the indent of the closing quotes, so the
+// source keeps its layout. A call with another argument shape is nil.
+func pythonDedent(call *sitter.Node, source []byte) *adapter.Node {
+	arguments := call.ChildByFieldName("arguments")
+	if arguments == nil {
+		return nil
+	}
+	children := code.NamedChildren(arguments)
+	if len(children) != 1 || children[0].Kind() != "string" {
+		return nil
+	}
+	literal := children[0]
+	literalStart, literalEnd := int(literal.StartByte()), int(literal.EndByte())
+	raw, quote, err := code.DecodePythonString(source[literalStart:literalEnd])
+	if err != nil {
+		return nil
+	}
+	value, margin := code.Dedent(raw)
+	// The closing quotes often sit on their own indented line. That indent
+	// is a line of whitespace only, which Dedent turns into an empty line.
+	closingIndent := ""
+	if at := strings.LastIndex(raw, "\n"); at >= 0 && strings.TrimSpace(raw[at+1:]) == "" {
+		closingIndent = raw[at+1:]
+	}
+	start, end := int(call.StartByte()), int(call.EndByte())
+	return adapter.String(value, start, end, func(text string) ([]byte, error) {
+		body := code.Indent(text, margin)
+		if closingIndent != "" && strings.HasSuffix(body, "\n") {
+			body += closingIndent
+		}
+		var encoded []byte
+		encoded = append(encoded, source[start:literalStart]...)
+		encoded = append(encoded, code.EncodePythonString(body, quote)...)
+		encoded = append(encoded, source[literalEnd:end]...)
+		return code.MatchLineEndings(encoded, source[start:end]), nil
+	})
 }
 
 // pythonNumber reads an integer or float literal, with a sign, digit
