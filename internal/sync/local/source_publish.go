@@ -412,17 +412,20 @@ func verifyUnlinkedResources(
 		if err != nil {
 			continue
 		}
-		targets := targetResources(before, previous, key, replacements)
+		// A resource that a replacement writes changes by design. A
+		// resource that a descriptor links has verifyOtherBindings to
+		// guard its mapped fields, and its owner can change the rest.
+		linked := selectedResources(before, previous, key, linkedReferences(replacements, bindings))
 		for _, collection := range slices.Sorted(maps.Keys(previous.Fields)) {
 			if collection == "constants" || next.Fields[collection] == nil {
 				continue
 			}
-			for _, item := range previous.Fields[collection].Items {
+			for index, item := range previous.Fields[collection].Items {
 				id, ok := resourceIDOf(item)
-				if !ok || targets[item] {
+				if !ok || linked[item] {
 					continue
 				}
-				after := itemWithID(next.Fields[collection], id)
+				after := resourceAfter(next.Fields[collection], previous.Fields[collection], index, id)
 				if after == nil || resourceSnapshot(item) == resourceSnapshot(after) {
 					continue
 				}
@@ -464,30 +467,55 @@ func parseSourceFile(snapshot *sourceSnapshot, reference Reference) (*syncadapte
 	return syncadapter.Parse(bundle, reference.Format)
 }
 
-// targetResources returns the resources of a parsed file that the
-// replacements write. A selector such as agents[0], agents[name="A"], or
+// linkedReferences returns the reference of each replacement and of each
+// descriptor in the repository.
+func linkedReferences(replacements []SourceReplacement, bindings []sourceBinding) []Reference {
+	references := make([]Reference, 0, len(replacements)+len(bindings))
+	for _, replacement := range replacements {
+		references = append(references, replacement.Reference)
+	}
+	for _, binding := range bindings {
+		references = append(references, binding.reference)
+	}
+	return references
+}
+
+// selectedResources returns the resources of a parsed file that the
+// references select. A selector such as agents[0], agents[name="A"], or
 // agents[id="a"].instructions resolves to a node of a resource, so the check
 // resolves each selector against the tree instead of comparing its text.
-func targetResources(before *sourceSnapshot, root *syncadapter.Node, key string, replacements []SourceReplacement) map[*syncadapter.Node]bool {
-	targets := make(map[*syncadapter.Node]bool)
-	for _, replacement := range replacements {
-		fileKey, err := before.key(replacement.Reference.File)
+func selectedResources(before *sourceSnapshot, root *syncadapter.Node, key string, references []Reference) map[*syncadapter.Node]bool {
+	selected := make(map[*syncadapter.Node]bool)
+	for _, reference := range references {
+		fileKey, err := before.key(reference.File)
 		if err != nil || fileKey != key {
 			continue
 		}
-		selected, err := root.Resolve(replacement.Reference.Select)
+		node, err := root.Resolve(reference.Select)
 		if err != nil {
 			continue
 		}
 		for _, collection := range root.Fields {
 			for _, item := range collection.Items {
-				if containsNode(item, selected) {
-					targets[item] = true
+				if containsNode(item, node) {
+					selected[item] = true
 				}
 			}
 		}
 	}
-	return targets
+	return selected
+}
+
+// resourceAfter returns the resource of the edited file that was the
+// resource at index of the collection before the edit. An edit to a
+// constant moves no resource, so a collection of the same length pairs its
+// resources by position, and a resource whose id came from the constant
+// still has a partner. A collection of another length pairs by id.
+func resourceAfter(next, previous *syncadapter.Node, index int, id string) *syncadapter.Node {
+	if len(next.Items) == len(previous.Items) {
+		return next.Items[index]
+	}
+	return itemWithID(next, id)
 }
 
 // containsNode reports whether node is root or a node below it.
@@ -542,19 +570,37 @@ func itemWithID(collection *syncadapter.Node, id string) *syncadapter.Node {
 }
 
 // resourceSnapshot renders the readable values of a resource, so that two
-// parses of a file compare on content and not on byte positions.
+// parses of a file compare on content and not on byte positions. It records
+// every readable value at any depth, so that a value below a field with no
+// value of its own, such as a model_settings call or a list with a dynamic
+// entry, still compares.
 func resourceSnapshot(item *syncadapter.Node) string {
-	values := make(map[string]any, len(item.Fields))
-	for name, field := range item.Fields {
-		if field != nil && field.Value != nil {
-			values[name] = field.Value
-		}
-	}
+	values := make(map[string]any)
+	collectValues(item, "", values, map[*syncadapter.Node]bool{})
 	encoded, err := json.Marshal(values)
 	if err != nil {
 		return fmt.Sprint(values)
 	}
 	return string(encoded)
+}
+
+// collectValues records the value of node at path, or the values below it
+// when it has none.
+func collectValues(node *syncadapter.Node, path string, values map[string]any, visited map[*syncadapter.Node]bool) {
+	if node == nil || visited[node] {
+		return
+	}
+	visited[node] = true
+	if node.Value != nil {
+		values[path] = node.Value
+		return
+	}
+	for _, name := range slices.Sorted(maps.Keys(node.Fields)) {
+		collectValues(node.Fields[name], path+"."+name, values, visited)
+	}
+	for index, child := range node.Items {
+		collectValues(child, fmt.Sprintf("%s[%d]", path, index), values, visited)
+	}
 }
 
 // sharedSourceProblem explains that another variation reads the edited file
