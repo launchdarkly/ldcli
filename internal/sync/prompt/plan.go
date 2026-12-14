@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 	syncadapter "github.com/launchdarkly/ldcli/internal/sync/adapter"
@@ -95,6 +96,10 @@ type PlannedResource struct {
 	// nameSource is where the name of a local skill comes from: a name in its
 	// file, its key, or a flag of the add that creates it.
 	nameSource string
+	// relationshipsGained is true when the descriptor gained a tools or
+	// skills list and LaunchDarkly, without that list, still matches the
+	// baseline. The server then counts as unchanged.
+	relationshipsGained bool
 	// directionOverride is true when the LaunchDarkly sync setting of the
 	// resource chose the side that wins, instead of the three-way comparison.
 	directionOverride bool
@@ -308,6 +313,63 @@ func BuildPlan(baseline syncmanifest.Manifest, local []syncdomain.SyncedResource
 	return plan
 }
 
+// serverUnchangedBeforeRelationships reports whether the server variation
+// still matches the baseline when the projection leaves out a relationship
+// list that the descriptor gained since the baseline, for example from an
+// attach, which seeds the list from LaunchDarkly. The baseline does not say
+// which list it left out, so the check tries the tools list, the skills
+// list, and both, and a match names the gained list. A list that the
+// baseline includes stays in the projection, so a change to it in
+// LaunchDarkly still counts. An empty list on the server is the same as no
+// list. A list in LaunchDarkly with an item that the descriptor does not
+// have is a real difference, so a push does not drop it.
+func serverUnchangedBeforeRelationships(
+	id ResourceID,
+	server syncdomain.Variation,
+	reference syncdomain.Reference,
+	baseline string,
+) bool {
+	withoutTools := reference.Tools != nil && keepsAttachments(*reference.Tools, server.Tools)
+	withoutSkills := reference.Skills != nil && keepsAttachments(*reference.Skills, server.Skills)
+	var candidates []syncdomain.Reference
+	if withoutTools {
+		bare := reference
+		bare.Tools = nil
+		candidates = append(candidates, bare)
+	}
+	if withoutSkills {
+		bare := reference
+		bare.Skills = nil
+		candidates = append(candidates, bare)
+	}
+	if withoutTools && withoutSkills {
+		bare := reference
+		bare.Tools, bare.Skills = nil, nil
+		candidates = append(candidates, bare)
+	}
+	for _, bare := range candidates {
+		projection, err := syncdomain.ProjectVariation(server, bare)
+		if err != nil {
+			continue
+		}
+		if fingerprint, err := syncdomain.FingerprintProjection(id, projection); err == nil && fingerprint == baseline {
+			return true
+		}
+	}
+	return false
+}
+
+// keepsAttachments reports whether the list of a descriptor has every
+// attachment of the list in LaunchDarkly.
+func keepsAttachments(local, server []syncdomain.AttachmentRef) bool {
+	for _, ref := range server {
+		if !slices.ContainsFunc(local, func(candidate syncdomain.AttachmentRef) bool { return candidate.Key == ref.Key }) {
+			return false
+		}
+	}
+	return true
+}
+
 // planResource fingerprints both sides of one resource and chooses its action.
 // local is nil when the resource has no local file.
 func planResource(
@@ -394,6 +456,14 @@ func planResource(
 		if err != nil {
 			return fail(err.Error())
 		}
+	}
+
+	if tracked && resource.Source != nil && server.Variation != nil && resource.ServerFingerprint != baselineFingerprint {
+		// The descriptor gained a tools or skills list, for example from an
+		// attach, so the server projection carries that field now and its
+		// fingerprint differs from a baseline taken without it. LaunchDarkly
+		// did not change, so the list is a local change to push.
+		resource.relationshipsGained = serverUnchangedBeforeRelationships(id, *server.Variation, *resource.Source, baselineFingerprint)
 	}
 
 	resource.Action = chooseAction(tracked, resource)
@@ -526,17 +596,19 @@ func checkSourceBaseline(resource *PlannedResource, baseline syncmanifest.Resour
 		return
 	}
 	digest, err := syncdomain.ReferenceDigest(*resource.Source)
+	selection, selectionErr := syncdomain.SelectionDigest(*resource.Source)
 	behavior, behaviorErr := syncadapter.Behavior(resource.Source.Format)
 	schemaChanged := baseline.FingerprintSchema != "" &&
 		baseline.FingerprintSchema != syncdomain.ProjectionFingerprintSchema
-	referenceChanged := baseline.ReferenceDigest != "" && baseline.ReferenceDigest != digest
 	adapterChanged := baseline.AdapterBehavior != "" && baseline.AdapterBehavior != behavior
 	switch {
 	case err != nil:
 		resource.Action, resource.Error = ActionError, err.Error()
+	case selectionErr != nil:
+		resource.Action, resource.Error = ActionError, selectionErr.Error()
 	case behaviorErr != nil:
 		resource.Action, resource.Error = ActionError, behaviorErr.Error()
-	case schemaChanged || referenceChanged:
+	case schemaChanged:
 		setProblem(resource, syncdomain.NewProblem(
 			syncdomain.ErrorBindingStale,
 			"the source descriptor changed",
@@ -548,13 +620,52 @@ func checkSourceBaseline(resource *PlannedResource, baseline syncmanifest.Resour
 			"adapter behavior changed",
 			"Review the descriptor, then run link again.",
 		).WithResource(resource.ID))
-	case baseline.IndexedSelections != nil && !slices.Equal(baseline.IndexedSelections, resource.IndexedSelections):
+	case indexedSelectionsChanged(baseline, *resource, digest, selection):
 		setProblem(resource, syncdomain.NewProblem(
 			syncdomain.ErrorIndexedSelectionChanged,
 			"an indexed source selection changed",
 			"Review the descriptor and run link again. Use a keyed selector when the item has a stable key.",
 		).WithResource(resource.ID).WithFile(resource.Source.File, 0, 0))
 	}
+}
+
+// indexedSelectionsChanged reports whether an indexed item of the source is
+// not the item that the lock recorded. A hand edit to the select or the map
+// of a descriptor is a valid change: the plan compares the new projection
+// with the old baseline, so it pushes the newly selected value, or reports a
+// conflict when LaunchDarkly changed too, and the sync records the new
+// digests. The recorded selections belong to the old selection, so an edit
+// to the file, the format, or the select makes them stale, and they do not
+// count. An edit to the map alone keeps the selection, so the selections of
+// the select still compare. The selections of a map path can belong to the
+// edited map entry, so they do not count then. A lock without a selection
+// digest compares the selections of the select too.
+func indexedSelectionsChanged(baseline syncmanifest.Resource, resource PlannedResource, digest, selection string) bool {
+	if baseline.IndexedSelections == nil {
+		return false
+	}
+	selectionChanged := baseline.SelectionDigest != "" && baseline.SelectionDigest != selection
+	referenceChanged := baseline.ReferenceDigest != "" && baseline.ReferenceDigest != digest
+	switch {
+	case selectionChanged:
+		return false
+	case referenceChanged:
+		return !slices.Equal(selectionsOfSelect(baseline.IndexedSelections), selectionsOfSelect(resource.IndexedSelections))
+	default:
+		return !slices.Equal(baseline.IndexedSelections, resource.IndexedSelections)
+	}
+}
+
+// selectionsOfSelect returns the indexed selections on the select path of a
+// descriptor, without those on its map paths.
+func selectionsOfSelect(selections []syncdomain.IndexedSelection) []syncdomain.IndexedSelection {
+	var result []syncdomain.IndexedSelection
+	for _, selection := range selections {
+		if strings.HasPrefix(selection.Path, "select#") {
+			result = append(result, selection)
+		}
+	}
+	return result
 }
 
 // planAttachment fingerprints both sides of one tool or skill and chooses its
@@ -735,7 +846,7 @@ func chooseAction(tracked bool, resource PlannedResource) Action {
 	// A tracked side that exists has a fingerprint, so "unchanged" also means
 	// that the side exists.
 	localUnchanged := resource.LocalFingerprint == resource.BaselineFingerprint
-	serverUnchanged := resource.ServerFingerprint == resource.BaselineFingerprint
+	serverUnchanged := resource.ServerFingerprint == resource.BaselineFingerprint || resource.relationshipsGained
 	switch {
 	case localUnchanged && serverUnchanged:
 		return ActionInSync
