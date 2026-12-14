@@ -2668,3 +2668,38 @@ const top = client.chat.completions.create({ model: "gpt-5", messages: [{ role: 
 	}
 	assert.Equal(t, []string{"top"}, contents, "every local form of the name hides the module client")
 }
+
+// A value that sync cannot read records the constants that it reads, by the
+// file and the span of their literals. An alias of an import and a static
+// field of a class resolve as a plain use does. A name inside a string
+// literal is text, not a read.
+func TestTypeScriptExpressionRecordsTheConstantsThatItReads(t *testing.T) {
+	bundle := adapter.SourceBundle{
+		Primary: adapter.Document{Path: "app/agents.ts", Data: []byte(
+			"import { Agent } from \"@openai/agents\";\n" +
+				"import { TONE as T } from \"./prompts\";\n" +
+				"const PROMPT = \"Sort the request.\";\n" +
+				"class Prompts { static system = \"System.\"; }\n" +
+				"export const joined = new Agent({ name: \"A\", instructions: `${PROMPT} ${T} ${Prompts.system}` });\n" +
+				"export const mention = new Agent({ name: \"B\", instructions: load(\"PROMPT\") });\n")},
+		Dependencies: map[string]adapter.Document{
+			"app/prompts.ts": {Path: "app/prompts.ts", Data: []byte("export const TONE = \"Kind.\";\n")},
+		},
+	}
+	root, err := adapter.Parse(bundle, "typescript")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	prompt := resolve(`constants[id="PROMPT"]`)
+	system := resolve(`constants[id="Prompts.static.system"]`)
+
+	assert.Equal(t, []adapter.ConstantReference{
+		{Start: prompt.Start, End: prompt.End},
+		{File: "app/prompts.ts", Start: 20, End: 27},
+		{Start: system.Start, End: system.End},
+	}, resolve(`agents[id="joined"].instructions`).References, "the template reads the module constant, the aliased import, and the class field")
+	assert.Empty(t, resolve(`agents[id="mention"].instructions`).References, "a name inside a string literal is not a read")
+}

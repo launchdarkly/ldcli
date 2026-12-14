@@ -2061,7 +2061,73 @@ func typeScriptObject(node *sitter.Node, source []byte, constants map[string]*ad
 	}
 }
 
+// typeScriptValue reads a value. A value that sync cannot read, such as a
+// template with a substitution, a sum, or a call, records the constants that
+// it reads.
 func typeScriptValue(node *sitter.Node, source []byte, constants map[string]*adapter.Node) *adapter.Node {
+	value := typeScriptPlainValue(node, source, constants)
+	if node != nil && value.Expression() {
+		value.References = typeScriptReferences(node, source, constants)
+	}
+	return value
+}
+
+// typeScriptReferences returns the constants that the names of an
+// expression read, in source order. An identifier resolves as a plain use of
+// the name does: through the scopes of the file and through its imports. A
+// member chain on a class or on this resolves to the class field. A name
+// inside a plain string is not an identifier, and a property name is not a
+// value.
+func typeScriptReferences(node *sitter.Node, source []byte, constants map[string]*adapter.Node) []adapter.ConstantReference {
+	if constants == nil {
+		return nil
+	}
+	var references []adapter.ConstantReference
+	record := func(value *adapter.Node) {
+		if reference, ok := adapter.ReferenceTo(value); ok && !slices.Contains(references, reference) {
+			references = append(references, reference)
+		}
+	}
+	code.Walk(node, func(child *sitter.Node) {
+		switch child.Kind() {
+		case "identifier":
+			record(typeScriptConstant(child, code.Text(child, source), int(child.StartByte()), source, constants))
+		case "member_expression":
+			record(typeScriptMemberConstant(child, source, constants))
+		}
+	})
+	return references
+}
+
+// typeScriptMemberConstant returns the class field constant that a member
+// chain reads: Prompts.system reads the static field of the class, and
+// this.instructions in a method reads the field of the class. It returns
+// nil for another chain.
+func typeScriptMemberConstant(node *sitter.Node, source []byte, constants map[string]*adapter.Node) *adapter.Node {
+	object := typeScriptUnwrap(node.ChildByFieldName("object"))
+	property := node.ChildByFieldName("property")
+	if object == nil || property == nil || constants == nil {
+		return nil
+	}
+	switch object.Kind() {
+	case "identifier":
+		declared := func(id string) bool { _, ok := constants[id]; return ok }
+		name := code.Text(object, source) + ".static." + code.Text(property, source)
+		if id := typeScriptScopedName(node, name, source, declared); declared(id) {
+			if value := constants[id]; value != nil {
+				return value.Clone()
+			}
+		}
+	case "this":
+		id := strings.Join(append(typeScriptMemberScopes(node, source), code.Text(property, source)), ".")
+		if value := constants[id]; value != nil {
+			return value.Clone()
+		}
+	}
+	return nil
+}
+
+func typeScriptPlainValue(node *sitter.Node, source []byte, constants map[string]*adapter.Node) *adapter.Node {
 	node = typeScriptUnwrap(node)
 	if node == nil {
 		return adapter.ReadOnly(0, 0, "value is missing")
@@ -2121,22 +2187,8 @@ func typeScriptValue(node *sitter.Node, source []byte, constants map[string]*ada
 		// wrapper on a segment, such as values.CONFIG!.prompt, changes nothing.
 		object := typeScriptUnwrap(node.ChildByFieldName("object"))
 		property := node.ChildByFieldName("property")
-		if object != nil && property != nil && object.Kind() == "identifier" && constants != nil {
-			// Prompts.system reads the static field of the class.
-			declared := func(id string) bool { _, ok := constants[id]; return ok }
-			name := code.Text(object, source) + ".static." + code.Text(property, source)
-			if id := typeScriptScopedName(node, name, source, declared); declared(id) {
-				if value := constants[id]; value != nil {
-					return value.Clone()
-				}
-			}
-		}
-		if object != nil && property != nil && object.Kind() == "this" && constants != nil {
-			// this.instructions in a method reads the class field constant.
-			id := strings.Join(append(typeScriptMemberScopes(node, source), code.Text(property, source)), ".")
-			if value := constants[id]; value != nil {
-				return value.Clone()
-			}
+		if value := typeScriptMemberConstant(node, source, constants); value != nil {
+			return value
 		}
 		if object != nil && property != nil &&
 			(object.Kind() == "identifier" || object.Kind() == "member_expression" || object.Kind() == "subscript_expression") {

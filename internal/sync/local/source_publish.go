@@ -7,7 +7,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"syscall"
 
@@ -460,16 +459,19 @@ func codeReference(file, format string) (Reference, bool) {
 
 // resourceView is one parse of a file with its imports, and what the
 // snapshot of a resource in it needs: the bytes of each file that a node
-// spans, and the value of each constant that a dynamic expression can name.
+// spans, and the value of each constant that a dynamic expression can read.
 type resourceView struct {
-	root      *syncadapter.Node
-	source    *sourceSnapshot
-	constants map[string]string
+	root   *syncadapter.Node
+	source *sourceSnapshot
+	// constants holds the snapshot of each constant of the file and of its
+	// imports, by the file and the span of the literal of the constant,
+	// which is how an expression refers to a constant.
+	constants map[syncadapter.ConstantReference]string
 }
 
 // viewSourceFile parses a file of a snapshot with the imports that its
 // format reports, so that an imported constant has its value. The constants
-// of the file and of each import are recorded by name.
+// of the file and of each import are recorded by file and span.
 func viewSourceFile(snapshot *sourceSnapshot, reference Reference) (resourceView, error) {
 	bundle, err := snapshot.bundle(reference)
 	if err != nil {
@@ -479,8 +481,8 @@ func viewSourceFile(snapshot *sourceSnapshot, reference Reference) (resourceView
 	if err != nil {
 		return resourceView{}, err
 	}
-	view := resourceView{root: root, source: snapshot, constants: map[string]string{}}
-	view.recordConstants(root)
+	view := resourceView{root: root, source: snapshot, constants: map[syncadapter.ConstantReference]string{}}
+	view.recordConstants(root, reference.File)
 	for _, path := range slices.Sorted(maps.Keys(bundle.Dependencies)) {
 		dependency, ok := codeReference(path, "")
 		if !ok {
@@ -490,26 +492,30 @@ func viewSourceFile(snapshot *sourceSnapshot, reference Reference) (resourceView
 		if err != nil {
 			continue
 		}
-		view.recordConstants(parsed)
+		view.recordConstants(parsed, path)
 	}
 	return view, nil
 }
 
-// recordConstants records the snapshot of each constant of a parsed file
-// that no earlier file declared.
-func (view resourceView) recordConstants(root *syncadapter.Node) {
+// recordConstants records the snapshot of each constant of a parsed file by
+// the file and the span of its literal. A constant whose node names no file
+// is in file.
+func (view resourceView) recordConstants(root *syncadapter.Node, file string) {
 	constants := root.Fields["constants"]
 	if constants == nil {
 		return
 	}
 	plain := resourceView{source: view.source}
 	for _, item := range constants.Items {
-		id, ok := resourceIDOf(item)
+		reference, ok := syncadapter.ReferenceTo(item)
 		if !ok {
 			continue
 		}
-		if _, seen := view.constants[id]; !seen {
-			view.constants[id] = plain.snapshot(item)
+		if reference.File == "" {
+			reference.File = file
+		}
+		if _, seen := view.constants[reference]; !seen {
+			view.constants[reference] = plain.snapshot(item)
 		}
 	}
 }
@@ -631,7 +637,7 @@ func itemWithID(collection *syncadapter.Node, id string) *syncadapter.Node {
 // value at any depth, so that a value below a field with no value of its
 // own, such as a model_settings call or a list with a dynamic entry, still
 // compares. A value that sync cannot read compares by its source text and
-// by the constants that the text names.
+// by the values of the constants that it reads.
 func (view resourceView) snapshot(item *syncadapter.Node) string {
 	values := make(map[string]any)
 	view.collect(item, "", values, map[*syncadapter.Node]bool{})
@@ -665,21 +671,21 @@ func (view resourceView) collect(node *syncadapter.Node, path string, values map
 	}
 }
 
-// identifierPattern matches a name in the text of an expression.
-var identifierPattern = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
-
 // expression renders a value that sync cannot read, such as an f-string, a
 // sum, or a call: the text of its span, its reason, and the value of each
-// constant that the text names. The text of such an expression stays the
-// same when a constant that it names changes, so the values of the named
-// constants make the change visible.
+// constant that the adapter resolved in it. The text of such an expression
+// stays the same when a constant that it reads changes, so the values of
+// the constants make the change visible. A reference that matches no
+// constant is dropped.
 func (view resourceView) expression(node *syncadapter.Node) map[string]any {
-	text := view.text(node)
-	rendered := map[string]any{"text": text, "reason": node.Reason}
-	uses := map[string]string{}
-	for _, name := range identifierPattern.FindAllString(text, -1) {
-		if value, ok := view.constants[name]; ok {
-			uses[name] = value
+	rendered := map[string]any{"text": view.text(node), "reason": node.Reason}
+	var uses []string
+	for _, reference := range node.References {
+		if reference.File == "" {
+			reference.File = node.File
+		}
+		if value, ok := view.constants[reference]; ok {
+			uses = append(uses, value)
 		}
 	}
 	if len(uses) != 0 {

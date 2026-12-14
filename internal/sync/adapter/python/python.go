@@ -1872,7 +1872,60 @@ func pythonKeywordFields(call *sitter.Node, source []byte, constants map[string]
 	return fields
 }
 
+// pythonValue reads a value. A value that sync cannot read, such as an
+// f-string, a sum, or a call, records the constants that it reads.
 func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter.Node) *adapter.Node {
+	value := pythonPlainValue(node, source, constants)
+	if node != nil && value.Expression() {
+		value.References = pythonReferences(node, source, constants)
+	}
+	return value
+}
+
+// pythonReferences returns the constants that the identifiers of an
+// expression read, in source order. The identifiers resolve as a plain use
+// of the name does: through the scopes of the file and through its imports.
+// A name inside a plain string is not an identifier, and the attribute of a
+// chain or the name of a keyword argument is a name and not a value.
+func pythonReferences(node *sitter.Node, source []byte, constants map[string]*adapter.Node) []adapter.ConstantReference {
+	if constants == nil {
+		return nil
+	}
+	var references []adapter.ConstantReference
+	code.Walk(node, func(child *sitter.Node) {
+		if child.Kind() != "identifier" || pythonNameField(child) {
+			return
+		}
+		name := code.Text(child, source)
+		if pythonLocalBinding(child, name, source) {
+			return
+		}
+		value := pythonConstant(child, name, int(child.StartByte()), source, constants)
+		if reference, ok := adapter.ReferenceTo(value); ok && !slices.Contains(references, reference) {
+			references = append(references, reference)
+		}
+	})
+	return references
+}
+
+// pythonNameField reports whether an identifier names a field and not a
+// value: the attribute of an attribute chain, or the name of a keyword
+// argument.
+func pythonNameField(node *sitter.Node) bool {
+	parent := node.Parent()
+	if parent == nil {
+		return false
+	}
+	switch parent.Kind() {
+	case "attribute":
+		return code.SameNode(parent.ChildByFieldName("attribute"), node)
+	case "keyword_argument":
+		return code.SameNode(parent.ChildByFieldName("name"), node)
+	}
+	return false
+}
+
+func pythonPlainValue(node *sitter.Node, source []byte, constants map[string]*adapter.Node) *adapter.Node {
 	if node == nil {
 		return adapter.ReadOnly(0, 0, "value is missing")
 	}

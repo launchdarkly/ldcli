@@ -2097,3 +2097,89 @@ func TestCheckSourcesRefusesAPullThatChangesAnExpressionOfAnUnlinkedAgent(t *tes
 		})
 	}
 }
+
+// An import alias names the constant of another module. The adapter
+// resolves the alias as it resolves a plain use of the name, so an f-string
+// that reads the alias refers to the constant, and the pull is refused.
+func TestCheckSourcesRefusesAPullThatChangesAnAliasedConstantInAnExpression(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "agents/prompts.py", "TRIAGE_PROMPT = \"Sort the request.\"\n")
+	writeTestFile(t, root, "agents/triage.py",
+		"from agents import Agent\n"+
+			"from .prompts import TRIAGE_PROMPT as P\n"+
+			"triage_a = Agent(name=\"A\", instructions=P)\n"+
+			"triage_b = Agent(name=\"B\", instructions=f\"{P} Be brief.\")\n")
+	reference := Reference{
+		File: "agents/triage.py", Format: "python", Select: `agents[id="triage_a"]`,
+		Map: map[string]string{"prompt": "instructions"},
+	}
+	linked := syncdomain.VariationID("project", "triage", "a")
+	writeDescriptorForTest(t, root, linked, reference)
+
+	err := NewStore(root).CheckSources([]SourceReplacement{{
+		ID: linked, Reference: reference,
+		Projection: syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: stringPointer("Sort the request into billing or returns.")},
+	}})
+
+	require.Error(t, err)
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, syncdomain.ErrorSourceShared, problem.Code)
+	assert.Equal(t, `agents[id="triage_b"] in agents/triage.py also reads the edited value, so this change would change it too`, problem.Message)
+}
+
+// A constant declared inside a function has a qualified id. An expression
+// in the same function that reads the bare name resolves to that constant,
+// so the pull is refused.
+func TestCheckSourcesRefusesAPullThatChangesAFunctionConstantInAnExpression(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "agents/triage.py",
+		"from agents import Agent\n"+
+			"def build():\n"+
+			"    PROMPT = \"Sort the request.\"\n"+
+			"    triage_a = Agent(name=\"A\", instructions=PROMPT)\n"+
+			"    triage_b = Agent(name=\"B\", instructions=f\"{PROMPT} Be brief.\")\n"+
+			"    return triage_a, triage_b\n")
+	reference := Reference{
+		File: "agents/triage.py", Format: "python", Select: `agents[id="build.triage_a"]`,
+		Map: map[string]string{"prompt": "instructions"},
+	}
+	linked := syncdomain.VariationID("project", "triage", "a")
+	writeDescriptorForTest(t, root, linked, reference)
+
+	err := NewStore(root).CheckSources([]SourceReplacement{{
+		ID: linked, Reference: reference,
+		Projection: syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: stringPointer("Sort the request into billing or returns.")},
+	}})
+
+	require.Error(t, err)
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, syncdomain.ErrorSourceShared, problem.Code)
+	assert.Equal(t, `agents[id="build.triage_b"] in agents/triage.py also reads the edited value, so this change would change it too`, problem.Message)
+}
+
+// A string literal that has the name of the constant in its text does not
+// read the constant. The adapter records only the constants that the
+// expression resolves, so the pull goes through.
+func TestCheckSourcesAllowsAPullWhenAnExpressionOnlyMentionsTheConstantName(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "agents/triage.py",
+		"from agents import Agent\n"+
+			"TRIAGE_PROMPT = \"Sort the request.\"\n"+
+			"triage_a = Agent(name=\"A\", instructions=TRIAGE_PROMPT)\n"+
+			"triage_b = Agent(name=\"B\", instructions=load_prompt(\"TRIAGE_PROMPT\"))\n")
+	reference := Reference{
+		File: "agents/triage.py", Format: "python", Select: `agents[id="triage_a"]`,
+		Map: map[string]string{"prompt": "instructions"},
+	}
+	linked := syncdomain.VariationID("project", "triage", "a")
+	writeDescriptorForTest(t, root, linked, reference)
+
+	err := NewStore(root).CheckSources([]SourceReplacement{{
+		ID: linked, Reference: reference,
+		Projection: syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: stringPointer("Sort the request into billing or returns.")},
+	}})
+
+	require.NoError(t, err, "the name inside a string literal is text, not a read of the constant")
+}

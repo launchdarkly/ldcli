@@ -2902,3 +2902,43 @@ func TestPythonMultiLinePullWritesATripleQuotedString(t *testing.T) {
 	updated := string(source[:instructions.Start]) + string(encoded) + string(source[instructions.End:])
 	assert.Equal(t, "from agents import Agent\nsupport = Agent(instructions=\"\"\"Ask for an order ID.\nKeep answers under 80 words.\nNever promise a date.\"\"\")\n", updated)
 }
+
+// A value that sync cannot read records the constants that it reads, by the
+// file and the span of their literals. An alias of an import and a constant
+// of the enclosing function resolve as a plain use of the name does. A name
+// inside a string literal is text, not a read.
+func TestPythonExpressionRecordsTheConstantsThatItReads(t *testing.T) {
+	bundle := adapter.SourceBundle{
+		Primary: adapter.Document{Path: "app/agents.py", Data: []byte(
+			"from agents import Agent\n" +
+				"from .prompts import TONE as T\n" +
+				"PROMPT = \"Sort the request.\"\n" +
+				"joined = Agent(name=\"A\", instructions=f\"{PROMPT} {T} Be brief.\")\n" +
+				"mention = Agent(name=\"B\", instructions=load(\"PROMPT\"))\n" +
+				"def build():\n" +
+				"    LOCAL = \"Local.\"\n" +
+				"    return Agent(name=\"C\", instructions=LOCAL + PROMPT)\n")},
+		Dependencies: map[string]adapter.Document{
+			"app/prompts.py": {Path: "app/prompts.py", Data: []byte("TONE = \"Kind.\"\n")},
+		},
+	}
+	root, err := adapter.Parse(bundle, "python")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	prompt := resolve(`constants[id="PROMPT"]`)
+	local := resolve(`constants[id="build.LOCAL"]`)
+
+	assert.Equal(t, []adapter.ConstantReference{
+		{Start: prompt.Start, End: prompt.End},
+		{File: "app/prompts.py", Start: 7, End: 14},
+	}, resolve(`agents[id="joined"].instructions`).References, "the f-string reads the module constant and the aliased import")
+	assert.Empty(t, resolve(`agents[id="mention"].instructions`).References, "a name inside a string literal is not a read")
+	assert.Equal(t, []adapter.ConstantReference{
+		{Start: local.Start, End: local.End},
+		{Start: prompt.Start, End: prompt.End},
+	}, resolve(`agents[name="C"].instructions`).References, "the sum reads the function constant and the module constant")
+}
