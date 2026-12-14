@@ -50,6 +50,25 @@ func newMutationError(action, resource, key string, err error) error {
 	}
 }
 
+// stoppedRetryError is the error of a rate limited request whose retry wait
+// ended with the context of the client. Its chain keeps the 429 response,
+// which is a definite result, so that a write counts as not applied. It also
+// matches the error of the context in errors.Is.
+type stoppedRetryError struct {
+	response error
+	cause    error
+}
+
+func (err stoppedRetryError) Error() string {
+	return "the command stopped before a retry of the rate limited request: " + err.cause.Error()
+}
+
+// Unwrap returns the 429 response.
+func (err stoppedRetryError) Unwrap() error { return err.response }
+
+// Is matches the error of the context, such as context.Canceled.
+func (err stoppedRetryError) Is(target error) bool { return errors.Is(err.cause, target) }
+
 // contextualAPIError adds a description to an API error. It keeps the
 // structured fields of the response. If the resource is not found in
 // projectKey, the error suggests a fix.
@@ -68,6 +87,9 @@ func contextualAPIError(err error, description, projectKey string) error {
 	case int(status) == http.StatusTooManyRequests:
 		response["code"] = "rate_limited"
 		response["message"] = description + ": LaunchDarkly rate limited the request, and the retries did not get through"
+		if errors.As(err, new(stoppedRetryError)) {
+			response["message"] = description + ": LaunchDarkly rate limited the request, and the command stopped before the retry"
+		}
 		response["suggestion"] = "Wait a moment and run the command again. Sync continues from where it stopped."
 	case message != "":
 		response["message"] = description + ": " + strings.ReplaceAll(message, "AI config", "config")

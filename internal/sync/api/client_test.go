@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	lderrors "github.com/launchdarkly/ldcli/internal/errors"
 	"github.com/launchdarkly/ldcli/internal/resources"
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 )
@@ -767,10 +768,11 @@ func TestClientCapsTheRateLimitWait(t *testing.T) {
 	assert.Equal(t, []time.Duration{maxRateLimitWait}, waits)
 }
 
-// When the context ends during the wait, the client returns the error of the
-// context and sends no retry.
+// When the context ends during the wait, the client sends no retry. The
+// error keeps the 429 response, so that the write counts as not applied, and
+// it matches the error of the context.
 func TestClientStopsTheRateLimitRetryWhenTheContextEnds(t *testing.T) {
-	limited := errors.New(`{"code":"rate_limited","message":"You've exceeded the API rate limit.","statusCode":429,"retryAfter":"2"}`)
+	limited := lderrors.NewError(`{"code":"rate_limited","message":"You've exceeded the API rate limit.","statusCode":429,"retryAfter":"2"}`)
 	transport := &recordingClient{Err: limited}
 	ctx, cancel := context.WithCancel(context.Background())
 	client := NewClient(transport, "token", "https://example.test").WithContext(ctx)
@@ -781,9 +783,19 @@ func TestClientStopsTheRateLimitRetryWhenTheContextEnds(t *testing.T) {
 	}, "api/v2/projects/production/ai-tools")
 
 	require.Error(t, err)
-	assert.ErrorIs(t, err, context.Canceled)
-	assert.Contains(t, err.Error(), `create tool "cancel": wait before a retry of the rate limited request: context canceled`)
 	assert.Len(t, transport.Requests, 1, "no retry after the context ended")
+	assert.ErrorIs(t, err, context.Canceled)
+	var apiErr lderrors.Error
+	assert.ErrorAs(t, err, &apiErr)
+	var stopped stoppedRetryError
+	assert.ErrorAs(t, err, &stopped)
+	assert.True(t, IsRateLimited(err), "the 429 response stays in the error")
+	assert.False(t, MutationMayHaveSucceeded(err), "a 429 means that the write was not applied")
+	code, message, suggestion, ok := ResponseDetails(err)
+	require.True(t, ok)
+	assert.Equal(t, "rate_limited", code)
+	assert.Equal(t, `create tool "cancel": LaunchDarkly rate limited the request, and the command stopped before the retry`, message)
+	assert.Equal(t, "Wait a moment and run the command again. Sync continues from where it stopped.", suggestion)
 }
 
 // The real wait ends with the context, before the Retry-After passes.
@@ -799,6 +811,7 @@ func TestClientWaitEndsWithTheContext(t *testing.T) {
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.True(t, IsRateLimited(err))
 	assert.Less(t, time.Since(started), 5*time.Second)
 	assert.Len(t, transport.Requests, 1)
 }

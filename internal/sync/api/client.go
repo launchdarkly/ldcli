@@ -49,7 +49,8 @@ func (client Client) WithSource(source string) Client {
 }
 
 // WithContext returns a client that stops the wait before a retry when ctx
-// ends. The client then returns the error of ctx and sends no retry.
+// ends. The client then sends no retry. The error that it returns keeps the
+// 429 response and matches the error of ctx in errors.Is.
 func (client Client) WithContext(ctx context.Context) Client {
 	client.ctx = ctx
 	return client
@@ -71,7 +72,8 @@ const maxRateLimitWait = 30 * time.Second
 // send makes one request. It adds the sync source header when the client
 // has a source and the transport can send headers. A rate limited request is
 // sent again after the wait that LaunchDarkly asked for, a few times. When
-// the context of the client ends during the wait, send returns its error.
+// the context of the client ends during the wait, send returns an error
+// that keeps the 429 response and the error of the context.
 func (client Client) send(method, endpoint, contentType string, query url.Values, body []byte) ([]byte, error) {
 	ctx := client.ctx
 	if ctx == nil {
@@ -86,8 +88,8 @@ func (client Client) send(method, endpoint, contentType string, query url.Values
 		if !ok {
 			wait = rateLimitBackoff[min(attempt, len(rateLimitBackoff)-1)]
 		}
-		if err := client.wait(ctx, min(wait, maxRateLimitWait)); err != nil {
-			return nil, fmt.Errorf("wait before a retry of the rate limited request: %w", err)
+		if waitErr := client.wait(ctx, min(wait, maxRateLimitWait)); waitErr != nil {
+			return nil, stoppedRetryError{response: err, cause: waitErr}
 		}
 	}
 }

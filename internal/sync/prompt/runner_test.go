@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	lderrors "github.com/launchdarkly/ldcli/internal/errors"
 	"github.com/launchdarkly/ldcli/internal/resources"
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 	syncapi "github.com/launchdarkly/ldcli/internal/sync/api"
@@ -340,6 +342,65 @@ func TestAttachPreservesOtherKinds(t *testing.T) {
 	assert.Equal(t, []syncdomain.AttachmentRef{{Key: "support"}}, variation.Skills)
 	assert.Equal(t, []syncdomain.AttachmentRef{{Key: "search"}}, variation.Tools)
 	assert.Len(t, variation.Attachments, 2)
+}
+
+// A watch gets its stop signal after the workspace exists. The manifest
+// client of the workspace must still see the stop, so that a rate limit wait
+// on a manifest read ends and no retry follows.
+func TestRunnerWatchManifestClientStopsWithTheSignal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the test sends an interrupt signal to its own process")
+	}
+	root := initGitRepository(t)
+	store := synclocal.NewStore(root)
+	_, err := store.Add([]synclocal.VariationFile{{ProjectKey: "project", ConfigKey: "config", Variation: testVariation("default")}})
+	require.NoError(t, err)
+	transport := &rateLimitedClient{}
+	runner := NewRunner(transport)
+	runner.watch = func(
+		ctx context.Context,
+		_ string,
+		_ time.Duration,
+		syncWorkspace func(*sourceWatcher) error,
+		_ io.Writer,
+	) error {
+		process, err := os.FindProcess(os.Getpid())
+		require.NoError(t, err)
+		require.NoError(t, process.Signal(os.Interrupt))
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("the watch context did not end after the interrupt")
+		}
+		return syncWorkspace(nil)
+	}
+
+	err = runner.Run(Options{
+		WorkingDirectory: root,
+		Action:           SyncAction{Watch: true},
+		Input:            os.Stdin,
+		Output:           io.Discard,
+		ErrorOutput:      io.Discard,
+	})
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.True(t, syncapi.IsRateLimited(err))
+	assert.Equal(t, 1, transport.requests, "no retry after the stop")
+}
+
+// rateLimitedClient answers every request with a 429 that asks for a short
+// wait before a retry.
+type rateLimitedClient struct {
+	requests int
+}
+
+func (client *rateLimitedClient) MakeRequest(string, string, string, string, url.Values, []byte, bool) ([]byte, error) {
+	client.requests++
+	return nil, lderrors.NewError(`{"code":"rate_limited","message":"You've exceeded the API rate limit.","statusCode":429,"retryAfter":"1"}`)
+}
+
+func (*rateLimitedClient) MakeUnauthenticatedRequest(string, string, []byte) ([]byte, error) {
+	return nil, nil
 }
 
 type noopResourceClient struct{}

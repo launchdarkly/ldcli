@@ -73,7 +73,7 @@ func (runner Runner) Run(options Options) error {
 	workspace := syncWorkspace{
 		root:      resolved.Root,
 		local:     local,
-		baselines: syncmanifest.NewBaselineStore(syncmanifest.NewStore(runner.api(options), resolved.Source), local),
+		baselines: runner.baselines(options, local),
 	}
 
 	switch action := options.Action.(type) {
@@ -184,6 +184,10 @@ func (runner Runner) runSync(options Options, workspace syncWorkspace, action Sy
 	ctx, stop := signal.NotifyContext(options.Context, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	options.Context = ctx
+	// The baseline store was built before the signal context existed. Build
+	// it again, so that a retry wait of a manifest read or write ends when
+	// the user stops the watch.
+	workspace.baselines = runner.baselines(options, workspace.local)
 	return runner.watch(ctx, workspace.root, watchDebounce, func(watcher *sourceWatcher) error {
 		return runner.runWorkspaceSync(options, workspace, watcher)
 	}, options.ErrorOutput)
@@ -273,6 +277,13 @@ func (runner Runner) bootstrapOptions(options Options, workspace syncWorkspace, 
 		NoInput:     options.NoInput,
 		Diff:        options.Diff,
 	}
+}
+
+// baselines returns the baseline store of a workspace. Its API client
+// carries the context of the options, so that a retry wait of a manifest
+// read or write ends when the command stops.
+func (runner Runner) baselines(options Options, local synclocal.Store) syncmanifest.Baselines {
+	return syncmanifest.NewBaselineStore(syncmanifest.NewStore(runner.api(options), runner.source), local)
 }
 
 // api returns the LaunchDarkly client for the command. The client stops a
