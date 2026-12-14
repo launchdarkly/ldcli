@@ -173,12 +173,14 @@ func writeOutcomeOutput(out io.Writer, outputKind string, plan Plan, outcomes []
 
 	var rows []reviewRow
 	var failures []ResourceOutcome
-	inSync := 0
+	recorded, inSync := 0, 0
 	for _, outcome := range outcomes {
 		resource := planned[outcome.ID]
 		switch {
 		case outcome.Status != OutcomeSucceeded:
 			failures = append(failures, outcome)
+		case outcome.Action == ActionInSync && resource.SyncedElsewhere:
+			recorded++
 		case outcome.Action == ActionInSync:
 			inSync++
 		default:
@@ -197,7 +199,7 @@ func writeOutcomeOutput(out io.Writer, outputKind string, plan Plan, outcomes []
 	for _, failure := range failures {
 		_ = console.Printf("Failed: %s: %s\n", failure.ID.Label(), failure.Error)
 	}
-	_ = console.Line(resultTotals(len(rows), len(failures), inSync))
+	_ = console.Line(resultTotals(len(rows), len(failures), recorded, inSync))
 	return nil
 }
 
@@ -342,14 +344,18 @@ func planSummary(plan Plan) string {
 		word int
 	}
 	counts := make(map[change]int)
-	var changes, conflicts, failures, inSync int
+	var changes, conflicts, failures, records, inSync int
 	for _, resource := range plan.Resources {
-		switch resource.Action {
-		case ActionInSync:
+		switch {
+		case resource.Action == ActionInSync && resource.SyncedElsewhere:
+			// The row has nothing to pull or push, but the apply writes this
+			// copy's entry to the remote manifest over the other copy's entry.
+			records++
+		case resource.Action == ActionInSync:
 			inSync++
-		case ActionConflict:
+		case resource.Action == ActionConflict:
 			conflicts++
-		case ActionError:
+		case resource.Action == ActionError:
 			failures++
 		default:
 			changes++
@@ -373,6 +379,9 @@ func planSummary(plan Plan) string {
 	if failures != 0 {
 		clauses = append(clauses, countOf(failures, "error")+".")
 	}
+	if records != 0 {
+		clauses = append(clauses, manifestEntries(records)+" to record.")
+	}
 	if len(clauses) == 0 {
 		clauses = append(clauses, "No changes.")
 	}
@@ -383,11 +392,15 @@ func planSummary(plan Plan) string {
 }
 
 // resultTotals describes the results in one line, for example
-// "3 applied, 1 failed. 4 in sync."
-func resultTotals(applied, failed, inSync int) string {
+// "3 applied, 1 failed. 4 in sync." A row that another working copy synced
+// and that is in sync counts as a recorded manifest entry.
+func resultTotals(applied, failed, recorded, inSync int) string {
 	totals := fmt.Sprintf("%d applied", applied)
 	if failed != 0 {
 		totals += fmt.Sprintf(", %d failed", failed)
+	}
+	if recorded != 0 {
+		totals += ", " + manifestEntries(recorded) + " recorded"
 	}
 	totals += "."
 	if inSync != 0 {
@@ -720,23 +733,54 @@ func countOf(count int, noun string) string {
 	return fmt.Sprintf("%d %s", count, noun)
 }
 
+// manifestEntries counts manifest entries, for example "1 manifest entry"
+// or "2 manifest entries".
+func manifestEntries(count int) string {
+	if count == 1 {
+		return "1 manifest entry"
+	}
+	return fmt.Sprintf("%d manifest entries", count)
+}
+
 // staleSuggestion tells the user what to do when another working copy synced
 // the resource. It returns an empty string for a resource that is not stale.
 func staleSuggestion(resource PlannedResource) string {
-	switch {
-	case !resource.SyncedElsewhere:
+	if !resource.SyncedElsewhere {
 		return ""
-	case resource.Action == ActionUpdateLocal:
+	}
+	switch resource.Action {
+	case ActionUpdateLocal:
 		return "LaunchDarkly holds that change, so this sync pulls it. " +
 			"Run git pull afterwards, so that your sync.lock and theirs agree."
-	case resource.Action == ActionConflict:
+	case ActionConflict:
 		return "Your file changed too. Choose a side with --conflict or --resolve, " +
 			"or run git pull to get the other change first and then run sync again."
+	}
+	return staleActionSentence(resource) + " Run git pull afterwards, so that both sync.lock files agree."
+}
+
+// staleActionSentence names what the sync does for a stale row that neither
+// pulls nor has a conflict. Each such row also writes this copy's entry to
+// the remote manifest over the other copy's entry.
+func staleActionSentence(resource PlannedResource) string {
+	switch resource.Action {
+	case ActionInSync, ActionUpdateManifest:
+		return "This sync records your entry in the remote manifest."
+	case ActionCreateServer:
+		return "This sync creates your file in LaunchDarkly."
+	case ActionUpdateServer:
+		if repinsOnly(resource) {
+			return "This sync repins the tools and skills of your file in LaunchDarkly."
+		}
+		return "This sync pushes your file to LaunchDarkly."
+	case ActionDeleteLocal:
+		return "This sync removes your file, because LaunchDarkly no longer has the resource."
+	case ActionRemoveManifest:
+		return "This sync forgets the resource in the remote manifest."
+	case ActionError:
+		return "This sync applies nothing to it until you fix the error."
 	default:
-		// The row has nothing to pull or push, but the remote manifest holds
-		// the other copy's entry. The apply writes this copy's entry over it.
-		return "This sync records your entry in the remote manifest. " +
-			"Run git pull afterwards, so that both sync.lock files agree."
+		return "This sync writes your entry to the remote manifest."
 	}
 }
 

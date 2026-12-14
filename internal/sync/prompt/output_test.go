@@ -442,6 +442,53 @@ func TestStaleSuggestionMatchesTheAction(t *testing.T) {
 	assert.Contains(t, staleSuggestion(PlannedResource{Action: ActionUpdateLocal, SyncedElsewhere: true}), "this sync pulls it")
 	assert.Contains(t, staleSuggestion(PlannedResource{Action: ActionConflict, SyncedElsewhere: true}), "--conflict or --resolve")
 	assert.Contains(t, staleSuggestion(PlannedResource{Action: ActionInSync, SyncedElsewhere: true}), "records your entry in the remote manifest")
+
+	// Each other stale action names what the sync does, and then asks for
+	// the git pull.
+	for _, test := range []struct {
+		resource PlannedResource
+		want     string
+	}{
+		{PlannedResource{Action: ActionUpdateManifest}, "This sync records your entry in the remote manifest."},
+		{PlannedResource{Action: ActionCreateServer}, "This sync creates your file in LaunchDarkly."},
+		{PlannedResource{Action: ActionUpdateServer}, "This sync pushes your file to LaunchDarkly."},
+		{
+			PlannedResource{Action: ActionUpdateServer, ServerHasStaleAttachmentPins: true, LocalFingerprint: "a", ServerFingerprint: "a"},
+			"This sync repins the tools and skills of your file in LaunchDarkly.",
+		},
+		{PlannedResource{Action: ActionDeleteLocal}, "This sync removes your file, because LaunchDarkly no longer has the resource."},
+		{PlannedResource{Action: ActionRemoveManifest}, "This sync forgets the resource in the remote manifest."},
+		{PlannedResource{Action: ActionError}, "This sync applies nothing to it until you fix the error."},
+	} {
+		test.resource.SyncedElsewhere = true
+		assert.Equal(t, test.want+" Run git pull afterwards, so that both sync.lock files agree.",
+			staleSuggestion(test.resource), string(test.resource.Action))
+	}
+}
+
+// A stale row that is in sync has no file or LaunchDarkly change, but the
+// apply writes its entry to the remote manifest. The plan and the result
+// count it, so that the manifest write does not look like a no-op.
+func TestPlanAndResultCountAStaleInSyncRowAsAManifestEntry(t *testing.T) {
+	stale := PlannedResource{ID: testResourceID(), Action: ActionInSync, SyncedElsewhere: true}
+	other := PlannedResource{
+		ID:     ResourceID{Kind: syncdomain.KindVariation, ProjectKey: "production", LookupKey: "support/other"},
+		Action: ActionInSync,
+	}
+	plan := Plan{Resources: []PlannedResource{stale, other}}
+
+	var output bytes.Buffer
+	require.NoError(t, writePlanReview(&output, "plaintext", plan, 0, false))
+	assert.Equal(t, "1 manifest entry to record. 1 in sync.\n", output.String())
+	assert.Equal(t, "2 manifest entries to record.", planSummary(Plan{Resources: []PlannedResource{stale, stale}}))
+
+	output.Reset()
+	outcomes := []ResourceOutcome{
+		{ID: stale.ID, Action: ActionInSync, Status: OutcomeSucceeded},
+		{ID: other.ID, Action: ActionInSync, Status: OutcomeSucceeded},
+	}
+	require.NoError(t, writeOutcomeOutput(&output, "plaintext", plan, outcomes))
+	assert.Equal(t, "0 applied, 1 manifest entry recorded. 1 in sync.\n", output.String())
 }
 
 func TestWritePlanRendersHumanFriendlyAttachmentDiff(t *testing.T) {

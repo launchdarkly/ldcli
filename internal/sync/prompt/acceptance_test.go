@@ -1803,11 +1803,19 @@ func TestPromptStaleInSyncRowClearsTheNoteOnTheNextRun(t *testing.T) {
 	// then went back to the text of this copy's file.
 	writeRemoteManifest(t, root, variation("Other working copy"))
 	manifestsByRoot[root].Items[0].Version = 2
+
+	// The plan names the manifest write, so that it does not look like a
+	// plan without changes.
+	stdout, _, err := runPrompt(t, root, api, "--dry-run")
+	require.NoError(t, err)
+	assert.Equal(t, "1 manifest entry to record.\n", stdout)
 	api.requests = nil
 
-	_, review, err := runPrompt(t, root, api, "--yes")
+	stdout, review, err := runPrompt(t, root, api, "--yes")
 	require.NoError(t, err)
-	assert.Contains(t, review, "Note: Another working copy synced variation production/support/default after your sync.lock.")
+	assert.Contains(t, review, "Note: Another working copy synced variation production/support/default after your sync.lock. "+
+		"This sync records your entry in the remote manifest.")
+	assert.Equal(t, "0 applied, 1 manifest entry recorded.\n", stdout)
 	assert.Zero(t, countRequests(api.requests, "PATCH", "/ai-configs/support/variations/default"), "nothing was pushed")
 	assert.Equal(t, 2, countRequests(api.requests, "PATCH", "/configs/sync/manifests"), "the access check and one write")
 	assertManifestFingerprint(t, root, baseline)
