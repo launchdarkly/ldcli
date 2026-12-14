@@ -428,3 +428,25 @@ func TestBlockScalarKeepsCRLFLineEndings(t *testing.T) {
 	require.NoError(t, yaml.Unmarshal([]byte(updated), &parsed))
 	assert.Equal(t, "first\nsecond\n", parsed["prompt"])
 }
+
+// A block scalar under an explicit key ("? key" then ": |") bounds its
+// content by the column of the "?" indicator, where the mapping starts, not
+// by the column of the key text, so content indented less than the key text
+// is inside the span and a write replaces all of it.
+func TestBlockScalarUnderAnExplicitKeyUsesTheMappingIndent(t *testing.T) {
+	data := []byte("? key\n: |\n  text\nnext: x\n")
+	node := buildYAML(t, data, "key")
+	assert.Equal(t, "text\n", node.Value)
+	assert.Equal(t, "|\n  text", string(data[node.Start:node.End]), "the span holds the content")
+
+	updated := writeYAML(t, data, "key", "new\n")
+	assert.Equal(t, "? key\n: |\n  new\nnext: x\n", string(updated))
+	updated = writeYAML(t, data, "key", "  indented\nplain\n")
+	assert.Equal(t, "? key\n: |2\n    indented\n  plain\nnext: x\n", string(updated))
+
+	updated = writeYAML(t, []byte("? key\n: |\n text\nnext: x\n"), "key", "new\n")
+	assert.Equal(t, "? key\n: |\n new\nnext: x\n", string(updated), "content one space past the indicator")
+
+	updated = writeYAML(t, []byte("outer:\n  ? key\n  : |\n    text\n  next: x\n"), "outer.key", "new\n")
+	assert.Equal(t, "outer:\n  ? key\n  : |\n    new\n  next: x\n", string(updated), "nested explicit key")
+}

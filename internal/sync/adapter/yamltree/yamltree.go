@@ -406,9 +406,11 @@ func yamlMappingNode(data []byte, node *yaml.Node, offset int, flow bool, open m
 				"Remove the duplicate key.",
 			)
 		}
-		// The key holds the value, so its column is the indent that the
-		// content of a block scalar value must exceed.
-		child, err := build(data, valueNode, offset, flow, keyNode.Column-1, open)
+		// The mapping holds the value, so its column is the indent that
+		// the content of a block scalar value must exceed. The column of
+		// the key is the same in a plain entry, but it sits past the "?"
+		// indicator in an explicit entry.
+		child, err := build(data, valueNode, offset, flow, node.Column-1, open)
 		if err != nil {
 			return nil, err
 		}
