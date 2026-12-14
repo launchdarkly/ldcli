@@ -150,7 +150,7 @@ func parsePython(document adapter.Document, imported map[string]*adapter.Node) (
 			callable := code.Text(node.ChildByFieldName("function"), document.Data)
 			fields := pythonPromptFields(node, aliases, document.Data, constants)
 			id := pythonQualifiedCallID(node, callable, document.Data)
-			resource := adapter.Resource(id, fields)
+			resource := adapter.ResourceAt(id, fields, int(node.StartByte()), int(node.EndByte()))
 			fallbacks.Distinguish(resource, id)
 			collections["prompts"] = append(collections["prompts"], resource)
 		}
@@ -217,7 +217,9 @@ func parsePython(document adapter.Document, imported map[string]*adapter.Node) (
 			)
 		}
 		// The function name is a stable identity, so the id is not positional.
-		collections[collection] = append(collections[collection], adapter.Resource(id, fields))
+		collections[collection] = append(
+			collections[collection], adapter.ResourceAt(id, fields, int(node.StartByte()), int(node.EndByte())),
+		)
 	})
 	for _, name := range []string{"agents", "prompts", "tools"} {
 		code.DistinguishDuplicates(collections[name])

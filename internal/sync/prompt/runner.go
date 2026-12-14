@@ -85,6 +85,8 @@ func (runner Runner) Run(options Options) error {
 		return runner.runDetach(options, workspace, action)
 	case SourceLinkAction:
 		return runner.runSourceLink(options, workspace, action)
+	case ListAction:
+		return runner.runList(options, workspace, action)
 	case AttachAction:
 		attached, err := runner.runAttach(options, workspace, action)
 		if err != nil || !attached {

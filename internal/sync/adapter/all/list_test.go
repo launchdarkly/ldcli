@@ -1,0 +1,176 @@
+package all
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
+	"github.com/launchdarkly/ldcli/internal/sync/adapter"
+	"github.com/launchdarkly/ldcli/internal/sync/adapter/adaptertest"
+)
+
+const listAgentsSource = `import textwrap
+from agents import Agent
+
+REGION = "EU"
+MAX_RETRIES = 3
+GREETING = f"Hello {REGION}"
+TRIAGE_PROMPT = "Sort the request."
+
+support = Agent(name="Support", instructions="Ask for an order ID.", model="gpt-5")
+escalation = Agent(name="Escalation", instructions=f"You handle {REGION}.", model="gpt-5")
+triage = Agent(name="Triage", instructions=TRIAGE_PROMPT)
+policy = Agent(
+    name="Policy",
+    instructions=textwrap.dedent(
+        """
+        Answer policy questions.
+        """
+    ),
+)
+helper = Agent(name="Helper", model="gpt-5")
+`
+
+// A list of a Python file names each agent and each text constant, with the
+// line of its definition, its select, its map, and the reason when sync
+// cannot write it.
+func TestListNamesTheAgentsAndConstantsOfAPythonFile(t *testing.T) {
+	items, err := adapter.List(adaptertest.Bundle("app/agents.py", []byte(listAgentsSource)), "python", syncdomain.KindVariation)
+	require.NoError(t, err)
+
+	type summary struct {
+		kind, id string
+		line     int
+		selects  string
+		fieldMap map[string]string
+		reason   string
+	}
+	var got []summary
+	for _, item := range items {
+		got = append(got, summary{item.Kind, item.ID, item.Line, item.Select, item.Map, item.Reason})
+		assert.False(t, item.DefaultSelect, "%s needs --select", item.ID)
+		assert.False(t, item.DefaultMap, "%s has no default map", item.ID)
+	}
+	prompt := map[string]string{"prompt": "instructions"}
+	whole := map[string]string{"prompt": "$"}
+	fString := "an f-string is built at run time. Use a plain string literal, or a module constant that holds one."
+	assert.Equal(t, []summary{
+		{"agent", "support", 9, `agents[id="support"]`, prompt, ""},
+		{"agent", "escalation", 10, `agents[id="escalation"]`, prompt, fString},
+		{"agent", "triage", 11, `agents[id="triage"]`, prompt, ""},
+		{"agent", "policy", 12, `agents[id="policy"]`, prompt, ""},
+		{"agent", "helper", 20, `agents[id="helper"]`, nil,
+			"it has no instructions, prompt, system, or messages field. " +
+				"Pass --map prompt=<path> to name the field that holds the text."},
+		// A number and an f-string are not constants that sync can read, so
+		// MAX_RETRIES and GREETING are not in the list.
+		{"string constant", "REGION", 4, `constants[id="REGION"]`, whole, ""},
+		{"string constant", "TRIAGE_PROMPT", 7, `constants[id="TRIAGE_PROMPT"]`, whole, ""},
+	}, got)
+	assert.True(t, items[5].Whole(), "a string constant is the text itself")
+	assert.Equal(t, "REGION", items[5].ID)
+	assert.False(t, items[0].Whole(), "an agent holds the text in a field")
+}
+
+// A list for tools shows the tools of the file and leaves the agents out.
+func TestListNamesTheToolsOfAPythonFile(t *testing.T) {
+	source := `from agents import Agent, function_tool
+
+support = Agent(name="Support", instructions="Ask for an order ID.")
+
+@function_tool
+def lookup_order(order_id: str) -> dict:
+    """Look up an order by its ID."""
+    return {}
+
+@function_tool
+def cancel_order(order_id: str) -> bool:
+    return True
+`
+	items, err := adapter.List(adaptertest.Bundle("tools.py", []byte(source)), "python", syncdomain.KindTool)
+	require.NoError(t, err)
+	require.Len(t, items, 2)
+	assert.Equal(t, "tool", items[0].Kind)
+	assert.Equal(t, "lookup_order", items[0].ID)
+	assert.Equal(t, 5, items[0].Line, "the tool starts at its decorator")
+	assert.Equal(t, `tools[id="lookup_order"]`, items[0].Select)
+	assert.Equal(t, map[string]string{"description": "description"}, items[0].Map)
+	assert.True(t, items[0].CanSync())
+	assert.Equal(t, "cancel_order", items[1].ID)
+	assert.Equal(t, "it has no description field. Pass --map description=<path> to name the field that holds the text.", items[1].Reason)
+}
+
+// A TypeScript list records the line of each resource too.
+func TestListNamesTheLineOfATypeScriptAgent(t *testing.T) {
+	source := `import { Agent } from "@openai/agents";
+
+const INTRO = "Be brief.";
+
+export const support = new Agent({
+  name: "Support",
+  instructions: INTRO,
+});
+`
+	items, err := adapter.List(adaptertest.Bundle("src/agents.ts", []byte(source)), "typescript", syncdomain.KindVariation)
+	require.NoError(t, err)
+	require.Len(t, items, 2)
+	assert.Equal(t, "support", items[0].ID)
+	assert.Equal(t, 5, items[0].Line, "the agent is on its own line, not on the line of the constant")
+	assert.Equal(t, map[string]string{"prompt": "instructions"}, items[0].Map)
+	assert.Equal(t, "INTRO", items[1].ID)
+	assert.Equal(t, 3, items[1].Line)
+}
+
+// A format whose select is the whole file lists one item. A SKILL.md file
+// takes its id from the front matter, and its map from the format.
+func TestListShowsAWholeFileAsOneItem(t *testing.T) {
+	skill := "---\nname: refunds\ndescription: How to refund.\n---\n\nRefund within 30 days.\n"
+	items, err := adapter.List(adaptertest.Bundle(".agents/skills/refunds/SKILL.md", []byte(skill)), "agent-skill", syncdomain.KindSkill)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, adapter.ListItem{
+		Kind: "file", ID: "refunds", Line: 1, Select: "$",
+		Map:           map[string]string{"description": "frontmatter.description", "markdown": "body"},
+		DefaultSelect: true, DefaultMap: true,
+	}, items[0])
+
+	items, err = adapter.List(adaptertest.Bundle("prompt.md", []byte("Be brief.\n")), "markdown", syncdomain.KindVariation)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, "prompt.md", items[0].ID)
+	assert.Equal(t, map[string]string{"prompt": "body"}, items[0].Map)
+	assert.True(t, items[0].DefaultMap)
+
+	items, err = adapter.List(adaptertest.Bundle("tool.md", []byte("Look up an order.\n")), "markdown", syncdomain.KindTool)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, map[string]string{"description": "body"}, items[0].Map)
+	assert.False(t, items[0].DefaultMap, "a Markdown tool needs --map")
+}
+
+// A JSON file maps the first text field of its root, or asks for --map when
+// the root has none.
+func TestListFindsTheTextFieldOfAStructuredFile(t *testing.T) {
+	items, err := adapter.List(adaptertest.Bundle("prompt.json", []byte(`{"name": "support", "system": "Be brief."}`)), "json", syncdomain.KindVariation)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, "prompt.json", items[0].ID)
+	assert.Equal(t, map[string]string{"prompt": "system"}, items[0].Map)
+	assert.True(t, items[0].DefaultSelect)
+	assert.False(t, items[0].DefaultMap)
+	assert.True(t, items[0].CanSync())
+
+	items, err = adapter.List(adaptertest.Bundle("prompt.json", []byte(`{"name": "support"}`)), "json", syncdomain.KindVariation)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, "it has no instructions, prompt, system, or messages field. "+
+		"Pass --map prompt=<path> to name the field that holds the text.", items[0].Reason)
+}
+
+// A file that does not parse is an error, not an empty list.
+func TestListReportsAParseError(t *testing.T) {
+	_, err := adapter.List(adaptertest.Bundle("prompt.json", []byte(`{"name": `)), "json", syncdomain.KindVariation)
+	require.Error(t, err)
+}

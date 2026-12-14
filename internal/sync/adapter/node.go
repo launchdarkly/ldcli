@@ -172,6 +172,14 @@ func Resource(id string, fields map[string]*Node) *Node {
 	return &Node{Fields: fields}
 }
 
+// ResourceAt returns a resource that records the byte span of its
+// definition, so that a list of the file can name the line of the resource.
+func ResourceAt(id string, fields map[string]*Node, start, end int) *Node {
+	resource := Resource(id, fields)
+	resource.Start, resource.End = start, end
+	return resource
+}
+
 // Clone returns a deep copy of the node tree, so that a change to one use of
 // a constant does not change another. The encoders are shared.
 func (node *Node) Clone() *Node {

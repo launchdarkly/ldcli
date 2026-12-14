@@ -109,7 +109,7 @@ func parseTypeScript(document adapter.Document, typed bool, imported map[string]
 		calls := typeScriptPromptCalls(value, imports, document.Data)
 		for index, call := range calls {
 			fields := typeScriptPromptFields(call, imports, document.Data, constants)
-			resource := adapter.Resource(id, fields)
+			resource := adapter.ResourceAt(id, fields, int(call.StartByte()), int(call.EndByte()))
 			if len(calls) > 1 {
 				// The ordinal is the position of the prompt in the chain.
 				resource.Fields["id"] = adapter.PositionalID(fmt.Sprintf("%s#%d", id, index+1))
@@ -166,7 +166,7 @@ func parseTypeScript(document adapter.Document, typed bool, imported map[string]
 			callable := typeScriptCallable(node, document.Data)
 			fields := typeScriptPromptFields(node, imports, document.Data, constants)
 			id := typeScriptQualifiedID(node, callable, document.Data)
-			resource := adapter.Resource(id, fields)
+			resource := adapter.ResourceAt(id, fields, int(node.StartByte()), int(node.EndByte()))
 			fallbacks.Distinguish(resource, id)
 			collections["prompts"] = append(collections["prompts"], resource)
 		}
@@ -218,7 +218,7 @@ func typeScriptVercelTools(
 			continue
 		}
 		fields := typeScriptObject(arguments[0], source, constants).Fields
-		tools = append(tools, adapter.Resource(prefix+key, fields))
+		tools = append(tools, adapter.ResourceAt(prefix+key, fields, int(call.StartByte()), int(call.EndByte())))
 	}
 	return tools
 }

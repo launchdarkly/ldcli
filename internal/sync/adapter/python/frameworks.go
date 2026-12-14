@@ -291,7 +291,7 @@ func pythonFrameworkCall(
 	if id == "" {
 		id = pythonQualifiedCallID(call, callable, source)
 	}
-	return rule.collection, adapter.Resource(id, fields), true
+	return rule.collection, adapter.ResourceAt(id, fields, int(call.StartByte()), int(call.EndByte())), true
 }
 
 // pythonQualifiedCallID names an unassigned call after its callable and every

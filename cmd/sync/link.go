@@ -7,6 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/launchdarkly/ldcli/cmd/cliflags"
 	"github.com/launchdarkly/ldcli/internal/resources"
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 	syncprompt "github.com/launchdarkly/ldcli/internal/sync/prompt"
@@ -36,19 +37,28 @@ var linkExamples = map[syncdomain.Kind]string{
     --file app/prompts.py \
     --select 'constants[id="BASE_PROMPT"]' \
     --project production --config-key support --key default \
-    --yes --no-input`,
+    --yes --no-input
+
+  # List the agents, prompts, and constants of a file, with the link command of each one
+  ldcli sync prompts link --file app/agents.py --list`,
 	syncdomain.KindTool: `  # Link one TypeScript MCP tool
   ldcli sync tools link \
     --file src/server.ts \
     --select 'tools[id="lookup_order"]' \
     --map description=description \
     --project production --key lookup_order \
-    --yes --no-input`,
+    --yes --no-input
+
+  # List the tools of a file, with the link command of each one
+  ldcli sync tools link --file src/server.ts --list`,
 	syncdomain.KindSkill: `  # Link one Agent Skill file
   ldcli sync skills link \
     --file .agents/skills/refunds/SKILL.md \
     --project production --key refunds \
-    --yes --no-input`,
+    --yes --no-input
+
+  # Show what the file holds, with the link command
+  ldcli sync skills link --file .agents/skills/refunds/SKILL.md --list`,
 }
 
 // newLinkCmd creates the link command of one resource kind. Link records a
@@ -66,12 +76,16 @@ func newLinkCmd(client resources.Client, kind syncdomain.Kind) *cobra.Command {
 		Long: fmt.Sprintf("Link a repository source to one %s. "+
 			"Link reads only the named file, shows the descriptor and the sync plan, and writes the descriptor after you confirm. "+
 			"It then syncs the %s. With --upsert, it creates the %s in LaunchDarkly when it does not exist, and the config of a variation too. "+
-			"In a terminal, link asks for %s when the flags do not name them. With --dry-run, link shows the descriptor and the plan and writes nothing.",
+			"In a terminal, link asks for %s when the flags do not name them. With --dry-run, link shows the descriptor and the plan and writes nothing. "+
+			"With --list, link reads the file and lists the values that --select can pick, with the link command of each one. It links nothing.",
 			noun, noun, noun, asks) +
 			"\n\n" + selectAndMapHelp(kind),
 		Example: linkExamples[kind],
 		Args:    validatedArgs(cobra.NoArgs),
 		RunE: runCommand(client, scope, func(cmd *cobra.Command, _ []string) (syncprompt.CommandAction, error) {
+			if list, _ := cmd.Flags().GetBool(listFlag); list {
+				return linkListAction(cmd, kind)
+			}
 			target, err := linkTargetFilter(cmd, kind)
 			if err != nil {
 				return nil, err
@@ -100,6 +114,7 @@ func newLinkCmd(client resources.Client, kind syncdomain.Kind) *cobra.Command {
 	cmd.Flags().String(fileFlag, "", "Repository source file")
 	cmd.Flags().String(selectFlag, "", "Path of one value in the file, for example 'agents[id=\"support\"]'. This is a path, not a field=path mapping.")
 	cmd.Flags().StringArray(mapFlag, nil, mapFlagHelp(kind))
+	cmd.Flags().Bool(listFlag, false, "List the values of --file that --select can pick, with the link command of each one. Links nothing.")
 	cmd.Flags().Bool(upsertFlag, false, fmt.Sprintf("Create the %s in LaunchDarkly when it does not exist", noun))
 	if kind == syncdomain.KindVariation {
 		cmd.Flags().String(modelConfigKeyFlag, "", "Model config of a variation that --upsert creates. The create uses its latest version.")
@@ -108,6 +123,23 @@ func newLinkCmd(client resources.Client, kind syncdomain.Kind) *cobra.Command {
 	_ = cmd.MarkFlagRequired(fileFlag)
 	addApplyFlags(cmd, scope, true)
 	return cmd
+}
+
+// listConflictFlags are the flags that a link with --list does not take. The
+// list names no target and selects nothing.
+var listConflictFlags = []string{
+	selectFlag, mapFlag, upsertFlag, dryRunFlag, modelConfigKeyFlag, modeFlag, cliflags.ProjectFlag, configKeyFlag, keyFlag,
+}
+
+// linkListAction reads the flags of a link with --list. The list takes only
+// --file, so another selection or target flag is an error.
+func linkListAction(cmd *cobra.Command, kind syncdomain.Kind) (syncprompt.CommandAction, error) {
+	for _, name := range listConflictFlags {
+		if flag := cmd.Flags().Lookup(name); flag != nil && flag.Changed {
+			return nil, fmt.Errorf("--list does not take --%s. It lists the values of the file and links nothing.", name)
+		}
+	}
+	return syncprompt.ListAction{Kind: kind, File: mustString(cmd, fileFlag)}, nil
 }
 
 // linkFlagHelp describes the target flags of a link. Each flag skips one

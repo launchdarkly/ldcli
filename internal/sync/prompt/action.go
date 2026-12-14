@@ -79,6 +79,14 @@ type SourceLinkAction struct {
 	DryRun bool
 }
 
+// ListAction lists the values of a source file that a link of Kind can
+// select, with the link command of each one. It calls LaunchDarkly for
+// nothing.
+type ListAction struct {
+	Kind syncdomain.Kind
+	File string
+}
+
 // kind returns the kind of resource that the link names.
 func (action SourceLinkAction) kind() syncdomain.Kind {
 	if action.ID.Kind != "" {
@@ -124,6 +132,16 @@ func (action AttachAction) validate(syncdomain.Scope) error {
 		return errors.New("attachment target must be a variation")
 	}
 	return validateProjectFlag(action.ProjectKey, action.Target)
+}
+
+func (action ListAction) validate(scope syncdomain.Scope) error {
+	switch {
+	case !scope.Includes(action.Kind):
+		return fmt.Errorf("%s cannot list %ss", scope, action.Kind)
+	case action.File == "":
+		return errors.New("--file is required")
+	}
+	return nil
 }
 
 func (action SourceLinkAction) validate(scope syncdomain.Scope) error {

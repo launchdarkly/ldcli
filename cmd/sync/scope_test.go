@@ -28,19 +28,19 @@ var syncCommandFlags = map[string][]string{
 	"sync prompts attach skill": {"conflict", "diff", "no-input", "project", "resolve", "to", "yes"},
 	"sync prompts detach":       {"archive", "config-key", "key", "no-input", "project", "yes"},
 	"sync prompts link": {
-		"config-key", "conflict", "diff", "dry-run", "file", "key", "map",
+		"config-key", "conflict", "diff", "dry-run", "file", "key", "list", "map",
 		"mode", "model-config-key", "no-input", "project", "resolve", "select", "upsert", "yes",
 	},
 	"sync tools":         {"conflict", "diff", "dry-run", "key", "no-input", "project", "yes"},
 	"sync tools watch":   {"conflict", "diff", "key", "no-input", "project", "yes"},
 	"sync tools add":     {"description", "diff", "dry-run", "json-schema", "key", "no-input", "project", "yes"},
 	"sync tools detach":  {"key", "no-input", "project", "yes"},
-	"sync tools link":    {"conflict", "diff", "dry-run", "file", "key", "map", "no-input", "project", "select", "upsert", "yes"},
+	"sync tools link":    {"conflict", "diff", "dry-run", "file", "key", "list", "map", "no-input", "project", "select", "upsert", "yes"},
 	"sync skills":        {"conflict", "diff", "dry-run", "key", "no-input", "project", "yes"},
 	"sync skills watch":  {"conflict", "diff", "key", "no-input", "project", "yes"},
 	"sync skills add":    {"content", "description", "diff", "dry-run", "key", "name", "no-input", "project", "yes"},
 	"sync skills detach": {"key", "no-input", "project", "yes"},
-	"sync skills link":   {"conflict", "diff", "dry-run", "file", "key", "map", "no-input", "project", "select", "upsert", "yes"},
+	"sync skills link":   {"conflict", "diff", "dry-run", "file", "key", "list", "map", "no-input", "project", "select", "upsert", "yes"},
 }
 
 func TestSyncCommandsHaveExactFlags(t *testing.T) {
@@ -71,7 +71,7 @@ func TestSyncCommandsReadSyncFlagsOnlyFromTheCommandLine(t *testing.T) {
 	viper.SetConfigType("yaml")
 	require.NoError(t, viper.ReadConfig(strings.NewReader("project: from-config\nyes: true\noutput: json\n")))
 	t.Setenv("LD_BASE_URI", "https://example.test")
-	for _, name := range []string{"archive", "diff", "dry-run", "no-input", "yes"} {
+	for _, name := range []string{"archive", "diff", "dry-run", "list", "no-input", "yes"} {
 		t.Setenv("LD_"+strings.ToUpper(strings.ReplaceAll(name, "-", "_")), "true")
 	}
 	for _, name := range []string{
