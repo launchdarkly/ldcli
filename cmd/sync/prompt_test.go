@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/launchdarkly/ldcli/cmd/cliflags"
+	lderrors "github.com/launchdarkly/ldcli/internal/errors"
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 	syncprompt "github.com/launchdarkly/ldcli/internal/sync/prompt"
 )
@@ -520,4 +521,21 @@ func TestLinkHasNoFormatFlag(t *testing.T) {
 		assert.Nil(t, command.Flags().Lookup("format"), "%s link has no --format", kind)
 		assert.NotContains(t, command.Example, "--format", "%s link examples", kind)
 	}
+}
+
+// A failure that holds a LaunchDarkly API response and no problem shows the
+// code, the message, and the suggestion of the response, with the resource
+// in front, instead of "unknown error occurred".
+func TestSyncCommandOutputErrorReportsTheAPIResponse(t *testing.T) {
+	response := lderrors.NewError(`{"code":"invalid_request","message":"create tool \"cancel\": /properties/schema/type got null, want object.","statusCode":400}`)
+	err := errors.Join(fmt.Errorf("tool production/cancel: %w", response))
+
+	plaintext := syncCommandOutputError(err, "plaintext")
+	assert.Equal(t, `tool production/cancel: create tool "cancel": /properties/schema/type got null, want object. (code: invalid_request)`, plaintext.Error())
+
+	asJSON := syncCommandOutputError(err, "json")
+	assert.JSONEq(t, `{"code":"invalid_request","message":"tool production/cancel: create tool \"cancel\": /properties/schema/type got null, want object."}`, asJSON.Error())
+
+	plain := syncCommandOutputError(errors.New("plain failure"), "plaintext")
+	assert.Equal(t, "plain failure", plain.Error())
 }

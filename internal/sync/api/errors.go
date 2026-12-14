@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	lderrors "github.com/launchdarkly/ldcli/internal/errors"
 )
@@ -63,6 +65,10 @@ func contextualAPIError(err error, description, projectKey string) error {
 	case int(status) == http.StatusNotFound && projectKey != "":
 		response["message"] = description
 		response["suggestion"] = fmt.Sprintf("Verify the resource key and that it belongs to project %q.", projectKey)
+	case int(status) == http.StatusTooManyRequests:
+		response["code"] = "rate_limited"
+		response["message"] = description + ": LaunchDarkly rate limited the request, and the retries did not get through"
+		response["suggestion"] = "Wait a moment and run the command again. Sync continues from where it stopped."
 	case message != "":
 		response["message"] = description + ": " + strings.ReplaceAll(message, "AI config", "config")
 	default:
@@ -108,4 +114,45 @@ func ResponseCode(err error) string {
 	}
 	code, _ := response["code"].(string)
 	return code
+}
+
+// IsRateLimited reports whether a LaunchDarkly API error has a 429 status.
+func IsRateLimited(err error) bool {
+	status, ok := responseStatusCode(err)
+	return ok && status == http.StatusTooManyRequests
+}
+
+// RetryAfter returns the wait that a rate limited response asked for, from
+// its Retry-After header, or false when the response named none.
+func RetryAfter(err error) (time.Duration, bool) {
+	response, ok := responseError(err)
+	if !ok {
+		return 0, false
+	}
+	switch value := response["retryAfter"].(type) {
+	case float64:
+		return time.Duration(value * float64(time.Second)), value > 0
+	case string:
+		if seconds, err := strconv.Atoi(strings.TrimSpace(value)); err == nil {
+			return time.Duration(seconds) * time.Second, seconds > 0
+		}
+		if at, err := http.ParseTime(value); err == nil {
+			return time.Until(at), true
+		}
+	}
+	return 0, false
+}
+
+// ResponseDetails returns the code, the message, and the suggestion of a
+// LaunchDarkly API error in an error chain, so that a command can report
+// them instead of the raw error text.
+func ResponseDetails(err error) (code, message, suggestion string, ok bool) {
+	response, ok := responseError(err)
+	if !ok {
+		return "", "", "", false
+	}
+	code, _ = response["code"].(string)
+	message, _ = response["message"].(string)
+	suggestion, _ = response["suggestion"].(string)
+	return code, message, suggestion, true
 }

@@ -753,6 +753,9 @@ func planSyncedAttachment(
 		resource.Error = missingAttachmentError(id, resource.Source != nil)
 	case ActionCreateServer:
 		rejectInvalidCreate(&resource, validateAttachmentCreate(local.Attachment))
+		if resource.Action == ActionCreateServer && resource.Source != nil {
+			rejectSchemalessToolCreate(&resource, local.Attachment)
+		}
 	}
 	blockUnsupportedFields(&resource)
 	if resource.LocalFingerprint != resource.ServerFingerprint {
@@ -802,6 +805,24 @@ func validateAttachmentCreate(attachment syncdomain.Attachment) error {
 		name, description = attachment.Skill.CreateName(), attachment.Skill.Description
 	}
 	return syncdomain.ValidateCreate(syncdomain.Kind(attachment.Kind), attachment.Key(), name, description)
+}
+
+// rejectSchemalessToolCreate stops the create of a linked tool that has no
+// schema to send. A schema that an adapter infers from type hints or from a
+// zod object is read-only, so the create request would carry none, and
+// LaunchDarkly refuses it. The problem names the command that creates the
+// tool with a schema.
+func rejectSchemalessToolCreate(resource *PlannedResource, attachment syncdomain.Attachment) {
+	if attachment.Tool == nil || attachment.Tool.Schema != nil {
+		return
+	}
+	id := resource.ID
+	setProblem(resource, syncdomain.NewProblem(
+		syncdomain.ErrorSchemaRequired,
+		fmt.Sprintf("LaunchDarkly needs a JSON schema to create tool %q, and the schema in the code is read-only", id.LookupKey),
+		fmt.Sprintf("Create the tool first with ldcli sync tools add --project %s --key %s --json-schema '<schema>', "+
+			"then run link again without --upsert. Or link a JSON file that holds the schema.", id.ProjectKey, id.LookupKey),
+	).WithResource(id))
 }
 
 // rejectInvalidCreate turns a create that LaunchDarkly would reject into an

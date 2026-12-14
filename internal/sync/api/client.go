@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/launchdarkly/ldcli/internal/resources"
 )
@@ -26,6 +27,8 @@ type Client struct {
 	// source is the sync source that every request sends in SyncSourceHeader.
 	// An empty source sends no header.
 	source string
+	// sleep waits before a retry. Tests replace it. Nil means time.Sleep.
+	sleep func(time.Duration)
 }
 
 // NewClient creates a client for the API at baseURI.
@@ -40,9 +43,37 @@ func (client Client) WithSource(source string) Client {
 	return client
 }
 
+// rateLimitRetries is the number of times that a request is sent again
+// after a 429 response. A 429 means that LaunchDarkly did not process the
+// request, so a write is as safe to repeat as a read.
+const rateLimitRetries = 3
+
+// rateLimitBackoff is the wait before each retry when the response names no
+// Retry-After.
+var rateLimitBackoff = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
+
 // send makes one request. It adds the sync source header when the client
-// has a source and the transport can send headers.
+// has a source and the transport can send headers. A rate limited request is
+// sent again after the wait that LaunchDarkly asked for, a few times.
 func (client Client) send(method, endpoint, contentType string, query url.Values, body []byte) ([]byte, error) {
+	sleep := client.sleep
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	for attempt := 0; ; attempt++ {
+		response, err := client.sendOnce(method, endpoint, contentType, query, body)
+		if err == nil || !IsRateLimited(err) || attempt >= rateLimitRetries {
+			return response, err
+		}
+		wait, ok := RetryAfter(err)
+		if !ok {
+			wait = rateLimitBackoff[min(attempt, len(rateLimitBackoff)-1)]
+		}
+		sleep(wait)
+	}
+}
+
+func (client Client) sendOnce(method, endpoint, contentType string, query url.Values, body []byte) ([]byte, error) {
 	transport, canSendHeaders := client.transport.(resources.HeaderClient)
 	if client.source == "" || !canSendHeaders {
 		return client.transport.MakeRequest(client.accessToken, method, endpoint, contentType, query, body, false)
