@@ -918,10 +918,13 @@ func (plan Plan) HasDestructiveActions() bool {
 	})
 }
 
-// HasChanges reports whether the plan has work to do.
+// HasChanges reports whether the plan has work to do. A row that another
+// working copy synced has work even when it is in sync: the remote manifest
+// holds the other copy's entry, and only an apply writes this copy's entry
+// over it. Without the apply, the note about the other copy never goes.
 func (plan Plan) HasChanges() bool {
 	return slices.ContainsFunc(plan.Resources, func(resource PlannedResource) bool {
-		return resource.Action != ActionInSync
+		return resource.Action != ActionInSync || resource.SyncedElsewhere
 	})
 }
 

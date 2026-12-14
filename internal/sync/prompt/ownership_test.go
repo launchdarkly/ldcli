@@ -271,6 +271,40 @@ func TestPromptPullStopsBeforeAnyWriteWhenTheManifestCheckIsForbidden(t *testing
 	assert.Contains(t, err.Error(), "Nothing was applied")
 }
 
+// A stale row whose file and LaunchDarkly still match sync.lock changes only
+// the remote manifest, so the access check must cover its project before
+// the first write, as it does for a push or a pull.
+func TestPromptStaleInSyncRowStopsWhenTheManifestCheckIsForbidden(t *testing.T) {
+	root := initRepository(t)
+	baseline := variation("Baseline")
+	writeVariation(t, root, baseline, false)
+	writeManifest(t, root, baseline)
+	api := &directAPI{variation: pointer(baseline)}
+	_, _, err := runPrompt(t, root, api, "--yes")
+	require.NoError(t, err)
+	other := variation("Other working copy")
+	writeRemoteManifest(t, root, other)
+	manifestsByRoot[root].Items[0].Version = 2
+	forbidden := errors.New(`{"code":"forbidden","message":"Access to the requested resource was denied","statusCode":403}`)
+	api.manifestPreflightErr = forbidden
+	api.manifestWriteErr = forbidden
+	api.requests = nil
+	lockPath := filepath.Join(root, syncdomain.RootDir, "sync.lock")
+	lockBefore, err := os.ReadFile(lockPath)
+	require.NoError(t, err)
+
+	_, _, err = runPrompt(t, root, api, "--yes", "--output=plaintext")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "production/support/default: your role cannot update the sync manifest")
+	assert.Contains(t, err.Error(), "Nothing was applied")
+	assert.Equal(t, 1, countRequests(api.requests, http.MethodPatch, "/configs/sync/manifests"), "one check, no write")
+	lockAfter, readErr := os.ReadFile(lockPath)
+	require.NoError(t, readErr)
+	assert.Equal(t, string(lockBefore), string(lockAfter), "sync.lock records nothing")
+	assertManifestFingerprint(t, root, other)
+}
+
 // A pull that repins stale tool pins writes the variation in LaunchDarkly, so
 // a role without updateSyncManifest must stop before the pull changes anything.
 func TestPromptPullWithStalePinsStopsBeforeAnyWriteWhenTheManifestCheckIsForbidden(t *testing.T) {

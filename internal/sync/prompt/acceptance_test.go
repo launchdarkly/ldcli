@@ -1787,6 +1787,37 @@ func TestPromptStaleWorkingCopyPullsInsteadOfReverting(t *testing.T) {
 	assert.NotContains(t, review, "Another working copy synced")
 }
 
+// A stale row whose file and LaunchDarkly still match sync.lock has nothing
+// to pull or push, but the remote manifest holds the other copy's entry. The
+// sync must write this copy's entry anyway, so that the note goes.
+func TestPromptStaleInSyncRowClearsTheNoteOnTheNextRun(t *testing.T) {
+	root := initRepository(t)
+	baseline := variation("Baseline")
+	writeVariation(t, root, baseline, false)
+	writeManifest(t, root, baseline)
+	api := &directAPI{variation: pointer(baseline)}
+	_, _, err := runPrompt(t, root, api, "--yes")
+	require.NoError(t, err)
+
+	// Another working copy recorded a different fingerprint, and LaunchDarkly
+	// then went back to the text of this copy's file.
+	writeRemoteManifest(t, root, variation("Other working copy"))
+	manifestsByRoot[root].Items[0].Version = 2
+	api.requests = nil
+
+	_, review, err := runPrompt(t, root, api, "--yes")
+	require.NoError(t, err)
+	assert.Contains(t, review, "Note: Another working copy synced variation production/support/default after your sync.lock.")
+	assert.Zero(t, countRequests(api.requests, "PATCH", "/ai-configs/support/variations/default"), "nothing was pushed")
+	assert.Equal(t, 2, countRequests(api.requests, "PATCH", "/configs/sync/manifests"), "the access check and one write")
+	assertManifestFingerprint(t, root, baseline)
+
+	// The lock and the remote manifest agree again, so the note is gone.
+	_, review, err = runPrompt(t, root, api, "--dry-run")
+	require.NoError(t, err)
+	assert.NotContains(t, review, "Another working copy synced")
+}
+
 // When this copy edited the file too, the stale row is a conflict, and the
 // user may choose either side, LaunchDarkly included, although code owns
 // the variation.

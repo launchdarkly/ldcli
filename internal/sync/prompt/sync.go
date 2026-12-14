@@ -143,8 +143,12 @@ func (runner Runner) runWorkspaceSyncWithSource(
 func checkManifestWriteAccess(client syncapi.Client, source string, plan Plan) error {
 	var checked []string
 	for _, resource := range plan.Resources {
+		// A row that another working copy synced writes the manifest too,
+		// even when it is in sync, because the save adopts the remote entry
+		// and sends this copy's entry over it.
 		changesManifest := resource.Action.changesServer() || resource.Action.changesLocal() ||
-			resource.Action == ActionUpdateManifest || resource.Action == ActionRemoveManifest
+			resource.Action == ActionUpdateManifest || resource.Action == ActionRemoveManifest ||
+			resource.SyncedElsewhere
 		if !changesManifest || slices.Contains(checked, resource.ID.ProjectKey) {
 			continue
 		}
