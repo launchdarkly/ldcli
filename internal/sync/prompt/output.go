@@ -499,6 +499,9 @@ func resultReason(resource PlannedResource, outcome ResourceOutcome) string {
 
 // movesPins reports whether the plan row moves the tool or skill pins of a
 // variation: LaunchDarkly pinned stale versions, or the attachments changed.
+// A linked variation keeps its tools and skills inside the "projection" part,
+// so a change to those keys counts too. A linked create has no server
+// projection, so every key of its projection counts as changed.
 func movesPins(resource PlannedResource) bool {
 	if resource.ServerHasStaleAttachmentPins {
 		return true
@@ -506,6 +509,13 @@ func movesPins(resource PlannedResource) bool {
 	for _, field := range []string{"attachment versions", "tools", "skills"} {
 		if _, ok := resource.Diff[field]; ok {
 			return true
+		}
+	}
+	if part, ok := resource.Diff["projection"]; ok {
+		for _, field := range changedKeys(part.Before, part.After) {
+			if field == "tools" || field == "skills" {
+				return true
+			}
 		}
 	}
 	return false

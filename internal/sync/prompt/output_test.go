@@ -380,6 +380,32 @@ func TestResultReasonNamesTheChangeWhenThePinsDidNotMove(t *testing.T) {
 	assert.Equal(t, "pins search v4", resultReason(attached, ResourceOutcome{pins: pins}))
 }
 
+// A linked variation keeps its tools and skills inside the projection part of
+// the diff. A push that changes them names the pins, a push that changes
+// only a mapped field says what changed, and a linked create that writes
+// tools names the pins.
+func TestResultReasonReadsThePinsOfALinkedVariation(t *testing.T) {
+	pins := []syncdomain.AttachmentRef{{Key: "search", Version: 4}}
+	before := syncdomain.VariationProjection{Instructions: pointerTo("Help"), Tools: pointerTo([]string{"summarize"})}
+	linked := func(after syncdomain.VariationProjection) PlannedResource {
+		resource := reviewTestPlan().Resources[1]
+		resource.Source = &syncdomain.Reference{}
+		resource.Diff = projectionDiff(before, after)
+		return resource
+	}
+
+	retooled := linked(syncdomain.VariationProjection{Instructions: pointerTo("Help"), Tools: pointerTo([]string{"search"})})
+	assert.Equal(t, "pins search v4", resultReason(retooled, ResourceOutcome{pins: pins}))
+
+	edited := linked(syncdomain.VariationProjection{Instructions: pointerTo("Help briefly"), Tools: pointerTo([]string{"summarize"})})
+	assert.Equal(t, "instructions changed", resultReason(edited, ResourceOutcome{pins: pins}))
+
+	created := linked(syncdomain.VariationProjection{})
+	created.Action, created.Server = ActionCreateServer, nil
+	created.Diff = projectionDiff(nil, syncdomain.VariationProjection{Instructions: pointerTo("Help"), Tools: pointerTo([]string{"search"})})
+	assert.Equal(t, "pins search v4", resultReason(created, ResourceOutcome{pins: pins}))
+}
+
 func TestWritePlanDescribesMissingLaunchDarklyVariation(t *testing.T) {
 	variation := syncdomain.Variation{Mode: syncdomain.VariationModeCompletion, Key: "default", Name: "Default"}
 	plan := Plan{Resources: []PlannedResource{{
