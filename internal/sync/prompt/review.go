@@ -17,9 +17,10 @@ const applyQuestion = "\nSync these changes? [y/N] "
 // --yes, every plan applies. In watch mode, a plan without a deletion or an
 // archive applies. Every other plan needs the user to agree.
 func reviewAndConfirmPlan(options Options, plan Plan, interactive bool) (bool, error) {
-	writePlanNotes(options.ErrorOutput, plan)
+	width := terminalWidth(options.ErrorOutput)
+	writePlanNotes(options.ErrorOutput, plan, width)
 	review := func() error {
-		return writePlanReview(options.ErrorOutput, outputPlaintext, plan, terminalWidth(options.ErrorOutput), options.Diff)
+		return writePlanReview(options.ErrorOutput, outputPlaintext, plan, width, options.Diff)
 	}
 	if err := plan.BlockingError(); err != nil {
 		return false, errors.Join(review(), err)

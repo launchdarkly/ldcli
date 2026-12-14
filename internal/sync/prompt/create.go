@@ -52,7 +52,8 @@ func (runner Runner) createAttachment(options Options, workspace syncWorkspace, 
 			return err
 		}
 		if name := input.Name; name != nil && existing.Skill != nil && *name != existing.Skill.Name {
-			_ = syncconsole.New(options.ErrorOutput).Printf("Note: %s keeps its LaunchDarkly name %q.\n", id.Label(), existing.Skill.Name)
+			_ = syncconsole.New(options.ErrorOutput).Wrapf(terminalWidth(options.ErrorOutput), noteIndent,
+				"Note: %s keeps its LaunchDarkly name %q.\n", id.Label(), existing.Skill.Name)
 		}
 		return nil
 	case !syncapi.IsNotFound(err):
@@ -155,7 +156,7 @@ func (runner Runner) adopt(options Options, workspace syncWorkspace, action AddA
 	if action.DryRun {
 		started = "will start"
 	}
-	_ = syncconsole.New(options.ErrorOutput).Printf(
+	_ = syncconsole.New(options.ErrorOutput).Wrapf(terminalWidth(options.ErrorOutput), noteIndent,
 		"Note: %s already exists in LaunchDarkly with this content, so add %s syncing it.\n", id.Label(), started,
 	)
 	return nil
@@ -218,11 +219,12 @@ func (runner Runner) applyCreate(
 	creation synclocal.Creation,
 ) error {
 	notes := syncconsole.New(options.ErrorOutput)
+	width := terminalWidth(options.ErrorOutput)
 	remove := func(cause error) error {
 		if err := workspace.local.RollbackCreation(creation); err != nil {
 			return errors.Join(cause, err)
 		}
-		_ = notes.Printf("Note: Removed %s.\n", path)
+		_ = notes.Wrapf(width, noteIndent, "Note: Removed %s.\n", path)
 		return cause
 	}
 
@@ -241,7 +243,7 @@ func (runner Runner) applyCreate(
 	outcomes, err := runner.applyPlan(options, workspace, client, current, nil)
 	switch {
 	case err == nil:
-		_ = notes.Printf("Note: Created %s.\n", path)
+		_ = notes.Wrapf(width, noteIndent, "Note: Created %s.\n", path)
 	case len(outcomes) == 0:
 		// The apply stopped before its first write, so nothing reached
 		// LaunchDarkly and the file must go.
