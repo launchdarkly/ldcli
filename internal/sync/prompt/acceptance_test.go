@@ -5836,4 +5836,12 @@ func TestPlanNamesTheConflictFlagsThatARuleOverrides(t *testing.T) {
 	_, notes, err = runPrompt(t, root, api, "--dry-run", "--resolve", "production/support/default=local")
 	require.NoError(t, err)
 	assert.Contains(t, notes, "Note: --resolve support/default=local has no effect on variation production/support/default: a LaunchDarkly rule owns it, so sync pulls.")
+
+	// The applied run reports a plan that sync reads again after the review,
+	// and that plan carries the same note as the dry run.
+	stdout, notes, err = runPrompt(t, root, api, "--yes", "--conflict", "local", "--output", "json")
+	require.NoError(t, err)
+	assert.Contains(t, notes, "Note: --conflict=local has no effect on variation production/support/default: a LaunchDarkly rule owns it, so sync pulls.")
+	assert.Contains(t, stdout, `"--conflict=local has no effect on variation production/support/default: a LaunchDarkly rule owns it, so sync pulls."`)
+	assert.Contains(t, stdout, `"action": "update_local"`)
 }
