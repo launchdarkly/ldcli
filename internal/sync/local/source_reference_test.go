@@ -2183,3 +2183,92 @@ func TestCheckSourcesAllowsAPullWhenAnExpressionOnlyMentionsTheConstantName(t *t
 
 	require.NoError(t, err, "the name inside a string literal is text, not a read of the constant")
 }
+
+// A chain such as prompts.TRIAGE_PROMPT after `import prompts` reads the
+// constant of the module. The adapter resolves the chain in an expression,
+// so an unlinked agent that reads it in an f-string stops the pull.
+func TestCheckSourcesRefusesAPullThatChangesAModuleAttributeInAnExpression(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "prompts.py", "TRIAGE_PROMPT = \"Sort the request.\"\n")
+	writeTestFile(t, root, "agents/triage.py",
+		"from agents import Agent\n"+
+			"import prompts\n"+
+			"from prompts import TRIAGE_PROMPT\n"+
+			"triage_a = Agent(name=\"A\", instructions=TRIAGE_PROMPT)\n"+
+			"triage_b = Agent(name=\"B\", instructions=f\"{prompts.TRIAGE_PROMPT} Be brief.\")\n")
+	reference := Reference{
+		File: "agents/triage.py", Format: "python", Select: `agents[id="triage_a"]`,
+		Map: map[string]string{"prompt": "instructions"},
+	}
+	linked := syncdomain.VariationID("project", "triage", "a")
+	writeDescriptorForTest(t, root, linked, reference)
+
+	err := NewStore(root).CheckSources([]SourceReplacement{{
+		ID: linked, Reference: reference,
+		Projection: syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: stringPointer("Sort the request into billing or returns.")},
+	}})
+
+	require.Error(t, err)
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, syncdomain.ErrorSourceShared, problem.Code)
+	assert.Equal(t, `agents[id="triage_b"] in agents/triage.py also reads the edited value, so this change would change it too`, problem.Message)
+}
+
+// A chain such as Prompts.SYSTEM reads a field of a class of the file. An
+// unlinked agent that reads it in a sum stops a pull into the field.
+func TestCheckSourcesRefusesAPullThatChangesAClassConstantInAnExpression(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "agents/triage.py",
+		"from agents import Agent\n"+
+			"class Prompts:\n"+
+			"    SYSTEM = \"Sort the request.\"\n"+
+			"triage_b = Agent(name=\"B\", instructions=Prompts.SYSTEM + \" Be brief.\")\n")
+	reference := Reference{
+		File: "agents/triage.py", Format: "python", Select: `constants[id="Prompts.SYSTEM"]`,
+		Map: map[string]string{"prompt": "$"},
+	}
+	linked := syncdomain.VariationID("project", "triage", "system")
+	writeDescriptorForTest(t, root, linked, reference)
+
+	err := NewStore(root).CheckSources([]SourceReplacement{{
+		ID: linked, Reference: reference,
+		Projection: syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: stringPointer("Sort the request into billing or returns.")},
+	}})
+
+	require.Error(t, err)
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, syncdomain.ErrorSourceShared, problem.Code)
+	assert.Equal(t, `agents[id="triage_b"] in agents/triage.py also reads the edited value, so this change would change it too`, problem.Message)
+}
+
+// A member of a namespace import, such as values.PROMPT, reads the export
+// of the module. An unlinked agent that reads it in a template literal stops
+// the pull.
+func TestCheckSourcesRefusesAPullThatChangesANamespaceMemberInATemplate(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "app/prompts.ts", "export const PROMPT = \"Sort the request.\";\n")
+	writeTestFile(t, root, "app/agents.ts",
+		"import { Agent } from \"@openai/agents\";\n"+
+			"import * as values from \"./prompts\";\n"+
+			"export const a = new Agent({ name: \"A\", instructions: values.PROMPT });\n"+
+			"export const b = new Agent({ name: \"B\", instructions: `${values.PROMPT} Be brief.` });\n")
+	reference := Reference{
+		File: "app/agents.ts", Format: "typescript", Select: `agents[id="a"]`,
+		Map: map[string]string{"prompt": "instructions"},
+	}
+	linked := syncdomain.VariationID("project", "triage", "a")
+	writeDescriptorForTest(t, root, linked, reference)
+
+	err := NewStore(root).CheckSources([]SourceReplacement{{
+		ID: linked, Reference: reference,
+		Projection: syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: stringPointer("Sort the request into billing or returns.")},
+	}})
+
+	require.Error(t, err)
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, syncdomain.ErrorSourceShared, problem.Code)
+	assert.Equal(t, `agents[id="b"] in app/agents.ts also reads the edited value, so this change would change it too`, problem.Message)
+}

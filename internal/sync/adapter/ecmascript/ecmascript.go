@@ -2075,9 +2075,10 @@ func typeScriptValue(node *sitter.Node, source []byte, constants map[string]*ada
 // typeScriptReferences returns the constants that the names of an
 // expression read, in source order. An identifier resolves as a plain use of
 // the name does: through the scopes of the file and through its imports. A
-// member chain on a class or on this resolves to the class field. A name
-// inside a plain string is not an identifier, and a property name is not a
-// value.
+// member chain resolves as a plain read of the chain does: to a field of a
+// class, to an export of a namespace import, or to an entry of an object
+// constant. A name inside a plain string is not an identifier, and a
+// property name is not a value.
 func typeScriptReferences(node *sitter.Node, source []byte, constants map[string]*adapter.Node) []adapter.ConstantReference {
 	if constants == nil {
 		return nil
@@ -2093,10 +2094,32 @@ func typeScriptReferences(node *sitter.Node, source []byte, constants map[string
 		case "identifier":
 			record(typeScriptConstant(child, code.Text(child, source), int(child.StartByte()), source, constants))
 		case "member_expression":
-			record(typeScriptMemberConstant(child, source, constants))
+			record(typeScriptMemberValue(child, source, constants))
 		}
 	})
 	return references
+}
+
+// typeScriptMemberValue returns the value that a member chain reads: a
+// field of a class, or a field of a static object, such as an export of a
+// namespace import or an entry of an object constant. It returns nil for
+// another chain.
+func typeScriptMemberValue(node *sitter.Node, source []byte, constants map[string]*adapter.Node) *adapter.Node {
+	if value := typeScriptMemberConstant(node, source, constants); value != nil {
+		return value
+	}
+	object := typeScriptUnwrap(node.ChildByFieldName("object"))
+	property := node.ChildByFieldName("property")
+	if object == nil || property == nil {
+		return nil
+	}
+	switch object.Kind() {
+	case "identifier", "member_expression", "subscript_expression":
+		if base := typeScriptValue(object, source, constants); base.Fields != nil {
+			return base.Fields[code.Text(property, source)]
+		}
+	}
+	return nil
 }
 
 // typeScriptMemberConstant returns the class field constant that a member
@@ -2185,18 +2208,8 @@ func typeScriptPlainValue(node *sitter.Node, source []byte, constants map[string
 	case "member_expression":
 		// Each segment of values.CONFIG.instructions is a static object. A
 		// wrapper on a segment, such as values.CONFIG!.prompt, changes nothing.
-		object := typeScriptUnwrap(node.ChildByFieldName("object"))
-		property := node.ChildByFieldName("property")
-		if value := typeScriptMemberConstant(node, source, constants); value != nil {
+		if value := typeScriptMemberValue(node, source, constants); value != nil {
 			return value
-		}
-		if object != nil && property != nil &&
-			(object.Kind() == "identifier" || object.Kind() == "member_expression" || object.Kind() == "subscript_expression") {
-			if base := typeScriptValue(object, source, constants); base.Fields != nil {
-				if value := base.Fields[code.Text(property, source)]; value != nil {
-					return value
-				}
-			}
 		}
 	case "subscript_expression":
 		// CONFIG["prompt"] and LIST[1] read a static object or array.

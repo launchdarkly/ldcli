@@ -2942,3 +2942,45 @@ func TestPythonExpressionRecordsTheConstantsThatItReads(t *testing.T) {
 		{Start: prompt.Start, End: prompt.End},
 	}, resolve(`agents[name="C"].instructions`).References, "the sum reads the function constant and the module constant")
 }
+
+// An attribute chain in an expression reads a constant as a plain name
+// does: p.NAME reads a constant of a module that `import prompts as p`
+// binds, Prompts.SYSTEM reads a field of a class of the file, and
+// self.SYSTEM in a method reads a field of its class. A chain on another
+// object reads no constant.
+func TestPythonAttributeChainsRecordTheConstantsThatTheyRead(t *testing.T) {
+	bundle := adapter.SourceBundle{
+		Primary: adapter.Document{Path: "app/agents.py", Data: []byte(
+			"from agents import Agent\n" +
+				"import prompts as p\n" +
+				"class Prompts:\n" +
+				"    SYSTEM = \"System.\"\n" +
+				"    def make(self):\n" +
+				"        return Agent(name=\"S\", instructions=self.SYSTEM + \" Be brief.\")\n" +
+				"a = Agent(name=\"A\", instructions=f\"{p.TRIAGE_PROMPT} Be brief.\")\n" +
+				"b = Agent(name=\"B\", instructions=Prompts.SYSTEM + \" Be brief.\")\n" +
+				"c = Agent(name=\"C\", instructions=request.text + \" Be brief.\")\n")},
+		Dependencies: map[string]adapter.Document{
+			"prompts.py": {Path: "prompts.py", Data: []byte("TRIAGE_PROMPT = \"Sort.\"\n")},
+		},
+	}
+	dependencies, err := adapter.DependencyPaths("python", bundle.Primary)
+	require.NoError(t, err)
+	assert.Contains(t, dependencies, "prompts.py", "an import statement makes the module a dependency")
+	root, err := adapter.Parse(bundle, "python")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	system := resolve(`constants[id="Prompts.SYSTEM"]`)
+
+	assert.Equal(t, []adapter.ConstantReference{{File: "prompts.py", Start: 16, End: 23}},
+		resolve(`agents[id="a"].instructions`).References, "the chain reads the constant of the imported module")
+	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
+		resolve(`agents[id="b"].instructions`).References, "the chain reads the field of the class")
+	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
+		resolve(`agents[name="S"].instructions`).References, "self reads the field of its class")
+	assert.Empty(t, resolve(`agents[id="c"].instructions`).References, "a chain on another object reads no constant")
+}

@@ -745,6 +745,13 @@ func pythonImportedModules(root *sitter.Node, source []byte) map[string]struct{}
 	for _, binding := range pythonImportBindings(root, source) {
 		modules[binding.module] = struct{}{}
 	}
+	// `import prompts` binds the module, so a chain such as prompts.PROMPT
+	// reads a constant of it.
+	for _, site := range pythonModuleAliasSites(root, source) {
+		if pythonAllowedImports(site.module) == nil {
+			modules[site.module] = struct{}{}
+		}
+	}
 	return modules
 }
 
@@ -771,6 +778,22 @@ func pythonImportedValues(bundle adapter.SourceBundle) map[string]*adapter.Node 
 	}
 	defer tree.Close()
 	cache := map[string]map[string]*adapter.Node{}
+	// constantsOf returns the constants of a dependency, parsed once, or nil
+	// when the dependency does not parse.
+	constantsOf := func(document adapter.Document) map[string]*adapter.Node {
+		if constants := cache[document.Path]; constants != nil {
+			return constants
+		}
+		dependencyTree, parseErr := code.ParseTree(document, sitter.NewLanguage(python.Language()))
+		if parseErr != nil {
+			return nil
+		}
+		constants, _ := pythonConstants(dependencyTree.RootNode(), document.Data, nil)
+		dependencyTree.Close()
+		code.LocateConstants(constants, document)
+		cache[document.Path] = constants
+		return constants
+	}
 	for _, site := range pythonImportSites(tree.RootNode(), bundle.Primary.Data) {
 		binding := site.binding
 		if pythonAllowedImports(binding.module) != nil {
@@ -799,17 +822,10 @@ func pythonImportedValues(bundle adapter.SourceBundle) map[string]*adapter.Node 
 			result[key] = code.UnresolvedImport(binding.module, binding.name, candidates[0])
 			continue
 		}
-		constants := cache[document.Path]
+		constants := constantsOf(document)
 		if constants == nil {
-			dependencyTree, parseErr := code.ParseTree(document, sitter.NewLanguage(python.Language()))
-			if parseErr != nil {
-				result[key] = code.UnresolvedImport(binding.module, binding.name, document.Path)
-				continue
-			}
-			constants, _ = pythonConstants(dependencyTree.RootNode(), document.Data, nil)
-			dependencyTree.Close()
-			code.LocateConstants(constants, document)
-			cache[document.Path] = constants
+			result[key] = code.UnresolvedImport(binding.module, binding.name, document.Path)
+			continue
 		}
 		// An alias in the module, `ALSO = ITEMS`, binds the object of its
 		// origin, so both names import one value.
@@ -825,6 +841,39 @@ func pythonImportedValues(bundle adapter.SourceBundle) map[string]*adapter.Node 
 			value = code.UnresolvedImport(binding.module, binding.name, document.Path)
 		}
 		result[key] = value
+	}
+	// `import prompts` or `import prompts as p` binds the module, so each
+	// constant NAME of the module is reachable as p.NAME. The chain is keyed
+	// with the alias in front, as a from-import of the name is keyed, so
+	// that an expression that reads the chain resolves it. A plain read of
+	// the chain stays read-only.
+	for _, site := range pythonModuleAliasSites(tree.RootNode(), bundle.Primary.Data) {
+		if pythonAllowedImports(site.module) != nil {
+			continue
+		}
+		var document adapter.Document
+		for _, candidate := range pythonModulePaths(bundle.Primary.Path, site.module) {
+			if value, ok := bundle.Dependencies[candidate]; ok {
+				document = value
+				break
+			}
+		}
+		if document.Path == "" {
+			continue
+		}
+		constants := constantsOf(document)
+		for _, name := range slices.Sorted(maps.Keys(constants)) {
+			value := constants[name]
+			// A key with a space is a record about a name, not a constant.
+			if value == nil || strings.Contains(name, " ") {
+				continue
+			}
+			key := pythonQualifiedID(site.node, site.alias+"."+name, bundle.Primary.Data)
+			code.RecordImportSite(result, key, int(site.node.EndByte()))
+			if _, bound := result[key]; !bound {
+				result[key] = value
+			}
+		}
 	}
 	return result
 }
@@ -1882,30 +1931,97 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 	return value
 }
 
-// pythonReferences returns the constants that the identifiers of an
-// expression read, in source order. The identifiers resolve as a plain use
-// of the name does: through the scopes of the file and through its imports.
-// A name inside a plain string is not an identifier, and the attribute of a
-// chain or the name of a keyword argument is a name and not a value.
+// pythonReferences returns the constants that the names of an expression
+// read, in source order. An identifier resolves as a plain use of the name
+// does: through the scopes of the file and through its imports. An
+// attribute chain resolves to a field of a class or to a constant of an
+// imported module. A name inside a plain string is not an identifier, and
+// the attribute of a chain or the name of a keyword argument is a name and
+// not a value.
 func pythonReferences(node *sitter.Node, source []byte, constants map[string]*adapter.Node) []adapter.ConstantReference {
 	if constants == nil {
 		return nil
 	}
 	var references []adapter.ConstantReference
-	code.Walk(node, func(child *sitter.Node) {
-		if child.Kind() != "identifier" || pythonNameField(child) {
-			return
-		}
-		name := code.Text(child, source)
-		if pythonLocalBinding(child, name, source) {
-			return
-		}
-		value := pythonConstant(child, name, int(child.StartByte()), source, constants)
+	record := func(value *adapter.Node) {
 		if reference, ok := adapter.ReferenceTo(value); ok && !slices.Contains(references, reference) {
 			references = append(references, reference)
 		}
+	}
+	code.Walk(node, func(child *sitter.Node) {
+		switch child.Kind() {
+		case "attribute":
+			record(pythonAttributeConstant(child, source, constants))
+		case "identifier":
+			if pythonNameField(child) {
+				return
+			}
+			name := code.Text(child, source)
+			if pythonLocalBinding(child, name, source) {
+				return
+			}
+			record(pythonConstant(child, name, int(child.StartByte()), source, constants))
+		}
 	})
 	return references
+}
+
+// pythonAttributeConstant returns the constant that an attribute chain
+// reads: Prompts.SYSTEM reads a field of a class of the file, self.SYSTEM or
+// cls.SYSTEM in a method reads a field of its class, and prompts.SYSTEM
+// reads a constant of a module that an import statement binds. It returns
+// nil for another chain.
+func pythonAttributeConstant(node *sitter.Node, source []byte, constants map[string]*adapter.Node) *adapter.Node {
+	parts := pythonChainParts(node, source)
+	if len(parts) < 2 {
+		return nil
+	}
+	if parts[0] == "self" || parts[0] == "cls" {
+		class := pythonEnclosingClass(node, source)
+		if class == "" {
+			return nil
+		}
+		parts = append([]string{class}, parts[1:]...)
+	}
+	return pythonConstant(node, strings.Join(parts, "."), int(node.StartByte()), source, constants)
+}
+
+// pythonChainParts returns the names of a chain of identifiers, such as
+// prompts, Prompts, and SYSTEM for prompts.Prompts.SYSTEM, or nil when a
+// link of the chain is not a name.
+func pythonChainParts(node *sitter.Node, source []byte) []string {
+	if node == nil {
+		return nil
+	}
+	switch node.Kind() {
+	case "identifier":
+		return []string{code.Text(node, source)}
+	case "attribute":
+		object := pythonChainParts(node.ChildByFieldName("object"), source)
+		attribute := node.ChildByFieldName("attribute")
+		if object == nil || attribute == nil {
+			return nil
+		}
+		return append(object, code.Text(attribute, source))
+	}
+	return nil
+}
+
+// pythonEnclosingClass returns the qualified name of the innermost class
+// around a node, or an empty string outside a class.
+func pythonEnclosingClass(node *sitter.Node, source []byte) string {
+	scopes := pythonScopeChain(node, source)
+	for end := len(scopes); end > 0; end-- {
+		if !scopes[end-1].class {
+			continue
+		}
+		names := make([]string, 0, end)
+		for _, scope := range scopes[:end] {
+			names = append(names, scope.name)
+		}
+		return strings.Join(names, ".")
+	}
+	return ""
 }
 
 // pythonNameField reports whether an identifier names a field and not a

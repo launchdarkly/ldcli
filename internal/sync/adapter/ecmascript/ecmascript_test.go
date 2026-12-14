@@ -2703,3 +2703,33 @@ func TestTypeScriptExpressionRecordsTheConstantsThatItReads(t *testing.T) {
 	}, resolve(`agents[id="joined"].instructions`).References, "the template reads the module constant, the aliased import, and the class field")
 	assert.Empty(t, resolve(`agents[id="mention"].instructions`).References, "a name inside a string literal is not a read")
 }
+
+// A member chain in a template reads a constant as a plain read of the
+// chain does: values.PROMPT reads an export of a namespace import, and
+// values.CONFIG reads an object export, so a change below it compares.
+func TestTypeScriptNamespaceMembersRecordTheConstantsThatTheyRead(t *testing.T) {
+	bundle := adapter.SourceBundle{
+		Primary: adapter.Document{Path: "app/agents.ts", Data: []byte(
+			"import { Agent } from \"@openai/agents\";\n" +
+				"import * as values from \"./prompts\";\n" +
+				"export const a = new Agent({ name: \"A\", instructions: `${values.PROMPT} Be brief.` });\n" +
+				"export const b = new Agent({ name: \"B\", instructions: `${values.CONFIG.instructions} Be brief.` });\n")},
+		Dependencies: map[string]adapter.Document{
+			"app/prompts.ts": {Path: "app/prompts.ts", Data: []byte(
+				"export const PROMPT = \"Sort.\";\n" +
+					"export const CONFIG = { instructions: \"Help.\" };\n")},
+		},
+	}
+	root, err := adapter.Parse(bundle, "typescript")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+
+	assert.Contains(t, resolve(`agents[id="a"].instructions`).References,
+		adapter.ConstantReference{File: "app/prompts.ts", Start: 22, End: 29}, "the chain reads the export of the namespace import")
+	assert.Contains(t, resolve(`agents[id="b"].instructions`).References,
+		adapter.ConstantReference{File: "app/prompts.ts", Start: 53, End: 78}, "the chain reads the object export")
+}
