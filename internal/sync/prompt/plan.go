@@ -95,6 +95,10 @@ type PlannedResource struct {
 	// nameSource is where the name of a local skill comes from: a name in its
 	// file, its key, or a flag of the add that creates it.
 	nameSource string
+	// relationshipsGained is true when the descriptor gained a tools or
+	// skills list and LaunchDarkly, without that list, still matches the
+	// baseline. The server then counts as unchanged.
+	relationshipsGained bool
 	// directionOverride is true when the LaunchDarkly sync setting of the
 	// resource chose the side that wins, instead of the three-way comparison.
 	directionOverride bool
@@ -308,6 +312,35 @@ func BuildPlan(baseline syncmanifest.Manifest, local []syncdomain.SyncedResource
 	return plan
 }
 
+// serverUnchangedBeforeRelationships reports whether the server variation
+// still matches the baseline when the projection leaves out each
+// relationship list that the descriptor has and LaunchDarkly has empty. Such
+// a list is new in the descriptor, and an empty list on the server is the
+// same as no list. A list that LaunchDarkly filled is a real difference.
+func serverUnchangedBeforeRelationships(
+	id ResourceID,
+	server syncdomain.Variation,
+	reference syncdomain.Reference,
+	baseline string,
+) bool {
+	bare, dropped := reference, false
+	if reference.Tools != nil && len(server.Tools) == 0 {
+		bare.Tools, dropped = nil, true
+	}
+	if reference.Skills != nil && len(server.Skills) == 0 {
+		bare.Skills, dropped = nil, true
+	}
+	if !dropped {
+		return false
+	}
+	projection, err := syncdomain.ProjectVariation(server, bare)
+	if err != nil {
+		return false
+	}
+	fingerprint, err := syncdomain.FingerprintProjection(id, projection)
+	return err == nil && fingerprint == baseline
+}
+
 // planResource fingerprints both sides of one resource and chooses its action.
 // local is nil when the resource has no local file.
 func planResource(
@@ -394,6 +427,14 @@ func planResource(
 		if err != nil {
 			return fail(err.Error())
 		}
+	}
+
+	if tracked && resource.Source != nil && server.Variation != nil && resource.ServerFingerprint != baselineFingerprint {
+		// The descriptor gained a tools or skills list, for example from an
+		// attach, so the server projection carries that field now and its
+		// fingerprint differs from a baseline taken without it. LaunchDarkly
+		// did not change, so the list is a local change to push.
+		resource.relationshipsGained = serverUnchangedBeforeRelationships(id, *server.Variation, *resource.Source, baselineFingerprint)
 	}
 
 	resource.Action = chooseAction(tracked, resource)
@@ -529,6 +570,12 @@ func checkSourceBaseline(resource *PlannedResource, baseline syncmanifest.Resour
 	behavior, behaviorErr := syncadapter.Behavior(resource.Source.Format)
 	schemaChanged := baseline.FingerprintSchema != "" &&
 		baseline.FingerprintSchema != syncdomain.ProjectionFingerprintSchema
+	// A hand edit to the select or the map of a descriptor is a valid
+	// change: the plan compares the new projection with the old baseline,
+	// so it pushes the newly selected value, or reports a conflict when
+	// LaunchDarkly changed too, and the sync records the new digest. The
+	// indexed selections belong to the old select, so they do not count
+	// as a change of their own.
 	referenceChanged := baseline.ReferenceDigest != "" && baseline.ReferenceDigest != digest
 	adapterChanged := baseline.AdapterBehavior != "" && baseline.AdapterBehavior != behavior
 	switch {
@@ -536,12 +583,14 @@ func checkSourceBaseline(resource *PlannedResource, baseline syncmanifest.Resour
 		resource.Action, resource.Error = ActionError, err.Error()
 	case behaviorErr != nil:
 		resource.Action, resource.Error = ActionError, behaviorErr.Error()
-	case schemaChanged || referenceChanged:
+	case schemaChanged:
 		setProblem(resource, syncdomain.NewProblem(
 			syncdomain.ErrorBindingStale,
 			"the source descriptor changed",
 			"Run link again to review the mapping.",
 		).WithResource(resource.ID))
+	case referenceChanged:
+		return
 	case adapterChanged:
 		setProblem(resource, syncdomain.NewProblem(
 			syncdomain.ErrorBindingStale,
@@ -735,7 +784,7 @@ func chooseAction(tracked bool, resource PlannedResource) Action {
 	// A tracked side that exists has a fingerprint, so "unchanged" also means
 	// that the side exists.
 	localUnchanged := resource.LocalFingerprint == resource.BaselineFingerprint
-	serverUnchanged := resource.ServerFingerprint == resource.BaselineFingerprint
+	serverUnchanged := resource.ServerFingerprint == resource.BaselineFingerprint || resource.relationshipsGained
 	switch {
 	case localUnchanged && serverUnchanged:
 		return ActionInSync

@@ -107,6 +107,41 @@ func TestIndexedSelectionBaselineBlocksReorderedItems(t *testing.T) {
 	assert.Equal(t, ActionUpdateServer, resource.Action)
 }
 
+// A hand edit to the select or the map of a descriptor is a valid change.
+// The row keeps its action against the old baseline, and the sync records
+// the new digest. The indexed selections of the old select do not count.
+func TestChangedDescriptorMappingIsPlannedNotBlocked(t *testing.T) {
+	reference := syncdomain.Reference{
+		File: "agents.py", Format: "python", Select: `agents[id="support"]`,
+		Map: map[string]string{"prompt": "instructions"},
+	}
+	digest, err := syncdomain.ReferenceDigest(reference)
+	require.NoError(t, err)
+	baseline := syncmanifest.Resource{
+		ResourceKind: syncdomain.KindVariation, ProjectKey: "project", LookupKey: "config/default",
+		Fingerprint: "sha256:" + strings.Repeat("b", 64), FingerprintSchema: syncdomain.ProjectionFingerprintSchema,
+		ReferenceDigest: digest, AdapterBehavior: "python/1",
+		IndexedSelections: []syncdomain.IndexedSelection{{Path: "select#0", CollectionLength: 1}},
+	}
+	edited := reference
+	edited.Select = `agents[id="escalation"]`
+	resource := PlannedResource{
+		ID: syncdomain.VariationID("project", "config", "default"), Action: ActionUpdateServer, Source: &edited,
+	}
+
+	checkSourceBaseline(&resource, baseline, true)
+
+	assert.Nil(t, resource.Problem)
+	assert.Equal(t, ActionUpdateServer, resource.Action)
+
+	// A lock from an older fingerprint schema still needs a new link.
+	older := baseline
+	older.FingerprintSchema = "launchdarkly.config.projection/0"
+	checkSourceBaseline(&resource, older, true)
+	require.NotNil(t, resource.Problem)
+	assert.Equal(t, syncdomain.ErrorBindingStale, resource.Problem.Code)
+}
+
 func TestBuildPlanFirstSync(t *testing.T) {
 	local := testVariation("local")
 	different := testVariation("server")

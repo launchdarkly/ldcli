@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -102,13 +103,39 @@ func ParseDescriptor(data []byte, id syncdomain.ResourceID) (Reference, error) {
 	return decodeDescriptor(data, id)
 }
 
+// unknownFieldPattern matches the yaml.v3 report of a key that the descriptor
+// does not have, which names the Go type of the descriptor.
+var unknownFieldPattern = regexp.MustCompile(`^line (\d+): field (\S+) not found in type \S+$`)
+
+// describeDecodeError rewrites the report of an unknown key, so that it
+// names the key and the keys that a descriptor of this kind has. Any other
+// decode error is returned as it is.
+func describeDecodeError(err error, id syncdomain.ResourceID) error {
+	var typeErr *yaml.TypeError
+	if !errors.As(err, &typeErr) {
+		return err
+	}
+	keys := "formatVersion, file, format, select, and map"
+	if id.Kind == syncdomain.KindVariation {
+		keys = "formatVersion, file, format, select, map, tools, and skills"
+	}
+	messages := make([]string, 0, len(typeErr.Errors))
+	for _, message := range typeErr.Errors {
+		if match := unknownFieldPattern.FindStringSubmatch(message); match != nil {
+			message = fmt.Sprintf("line %s: unknown key %q. The keys of a descriptor are %s.", match[1], match[2], keys)
+		}
+		messages = append(messages, message)
+	}
+	return errors.New(strings.Join(messages, "; "))
+}
+
 // decodeDescriptor decodes and validates the content of one .ref.yaml file.
 func decodeDescriptor(data []byte, id syncdomain.ResourceID) (Reference, error) {
 	var descriptor referenceDescriptor
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&descriptor); err != nil {
-		return Reference{}, fmt.Errorf("decode descriptor: %w", err)
+		return Reference{}, fmt.Errorf("decode descriptor: %w", describeDecodeError(err, id))
 	}
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {

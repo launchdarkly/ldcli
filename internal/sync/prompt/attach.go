@@ -70,6 +70,12 @@ func attachToVariation(store synclocal.Store, client syncapi.Client, options att
 	if err := variation.Validate(); err != nil {
 		return err
 	}
+	if target.Source != nil {
+		// A linked variation has a descriptor and no managed file. The
+		// attachment goes into the tools or skills list of the descriptor.
+		_, err := store.AttachToDescriptor(target.ID(), attachment)
+		return err
+	}
 
 	configKey, _, err := target.ID().VariationKeys()
 	if err != nil {

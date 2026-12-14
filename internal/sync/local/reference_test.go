@@ -66,3 +66,18 @@ func TestNewSourceReferenceRejectsSymlinkEscape(t *testing.T) {
 
 	require.ErrorContains(t, err, "inside the Git repository")
 }
+
+// A misspelled key in a descriptor names the key and the keys that a
+// descriptor has, not the Go type that decodes it.
+func TestParseDescriptorNamesAnUnknownKey(t *testing.T) {
+	id := syncdomain.VariationID("project", "config", "default")
+	data := []byte("formatVersion: 1\nfile: agents.py\nformat: python\nselct: agents[id=\"support\"]\nmap:\n  prompt: instructions\n")
+
+	_, err := ParseDescriptor(data, id)
+
+	require.EqualError(t, err, `decode descriptor: line 4: unknown key "selct". The keys of a descriptor are formatVersion, file, format, select, map, tools, and skills.`)
+
+	tool := syncdomain.ResourceID{Kind: syncdomain.KindTool, ProjectKey: "project", LookupKey: "search"}
+	_, err = ParseDescriptor([]byte("formatVersion: 1\nfile: tools.py\nformat: python\nselect: tools[id=\"search\"]\nmpa: {}\n"), tool)
+	require.EqualError(t, err, `decode descriptor: line 5: unknown key "mpa". The keys of a descriptor are formatVersion, file, format, select, and map.`)
+}

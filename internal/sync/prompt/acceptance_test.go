@@ -5493,3 +5493,51 @@ func TestMissingLinkedSourceJSONNamesTheFile(t *testing.T) {
 	assert.Contains(t, shown, `"file":"agents.py"`, "the JSON problem names the file")
 	assert.Contains(t, shown, `"resource":"variation production/support/default"`)
 }
+
+// An attach to a variation that a descriptor links adds the tool to the
+// tools list of the descriptor, writes the tool file, and pushes the list.
+// It used to look for a .prompt.md that a linked variation does not have.
+func TestPromptAttachesToolToLinkedVariation(t *testing.T) {
+	root := initRepository(t)
+	source := []byte(`from agents import Agent
+support = Agent(instructions="Local instructions.")
+`)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "agents.py"), source, 0o644))
+	server := variation("Server")
+	server.Instructions = "Local instructions."
+	tool := syncdomain.Tool{
+		Key: "search", Description: pointer("Search documentation"),
+		Schema: map[string]any{"type": "object"},
+	}
+	api := &directAPI{
+		variation: &server,
+		directions: map[string]syncdomain.SyncDirection{
+			"variation:support/default": syncdomain.SyncDirectionBoth,
+		},
+		tools: map[string]versionedTool{"search": {Tool: tool, Version: 4}},
+	}
+	id := syncdomain.VariationID("production", "support", "default")
+	_, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "agents.py", Select: `agents[id="support"]`,
+			Map: map[string]string{"prompt": "instructions"},
+		},
+		Yes: true,
+	})
+	require.NoError(t, err)
+	descriptor := filepath.Join(root, ".launchdarkly", "production", "configs", "support", "default.ref.yaml")
+	require.FileExists(t, descriptor)
+
+	_, _, err = runPrompt(t, root, api, "attach", "tool", "search", "--to=production/support/default", "--yes")
+
+	require.NoError(t, err)
+	content, err := os.ReadFile(descriptor)
+	require.NoError(t, err)
+	assert.Contains(t, string(content), "tools:\n  - key: search\n", "the descriptor lists the tool")
+	require.FileExists(t, filepath.Join(root, ".launchdarkly", "production", "tools", "search.json"))
+	assert.Equal(t, []syncdomain.AttachmentRef{{Key: "search", Version: 4}}, api.variation.Tools, "the sync after the attach pushes the list")
+	actual, err := os.ReadFile(filepath.Join(root, "agents.py"))
+	require.NoError(t, err)
+	assert.Equal(t, source, actual, "the source file does not change")
+}
