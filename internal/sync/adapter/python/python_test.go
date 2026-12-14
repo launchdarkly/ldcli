@@ -2703,8 +2703,10 @@ import textwrap
 from agents import Agent
 
 REGION = "EU"
+COUNT = 1
 formatted = Agent(instructions=f"Help in {REGION}.")
 joined = Agent(instructions="Help" + " in " + REGION)
+summed = Agent(instructions=COUNT + 1)
 called = Agent(instructions=textwrap.dedent("""Help."""))
 chosen = Agent(instructions="Help" if REGION else "Hilfe")
 `)},
@@ -2719,6 +2721,36 @@ chosen = Agent(instructions="Help" if REGION else "Hilfe")
 
 	assert.Equal(t, "an f-string is built at run time. "+code.PlainStringFix, reasons["formatted"])
 	assert.Equal(t, "a string built with + is computed at run time. "+code.PlainStringFix, reasons["joined"])
+	assert.Equal(t, "a value built with + is computed at run time. "+code.PlainLiteralFix, reasons["summed"],
+		"an addition without a string literal operand is not called a string")
 	assert.Equal(t, "the result of textwrap.dedent() is computed at run time. "+code.PlainStringFix, reasons["called"])
 	assert.Equal(t, "a conditional expression is computed at run time. "+code.PlainStringFix, reasons["chosen"])
+}
+
+// A selector that misses in an empty framework collection says that the
+// file has no such resource that sync recognizes. A miss in the constants
+// lists the constants that the file has, because no framework call fills
+// them.
+func TestPythonSelectorMissNamesTheFrameworkOnlyForAFrameworkCollection(t *testing.T) {
+	root, err := parsePythonBundle(adapter.SourceBundle{
+		Primary: adapter.Document{Path: "prompts.py", Data: []byte(`
+from langchain.agents import create_agent
+
+PROMPT = "Help."
+agent = create_agent(model, prompt=PROMPT)
+`)},
+	})
+	require.NoError(t, err)
+
+	_, err = root.Resolve(`agents[id="agent"]`)
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, "The file has no agents that sync recognizes. "+
+		"Sync reads agents from the calls of the supported frameworks and skips other calls, so one from another framework is not in the list. "+
+		`To sync its text anyway, put the text in a string constant and select constants[id="NAME"].`, problem.Suggestion)
+
+	_, err = root.Resolve(`constants[id="OTHER"]`)
+	problem, ok = syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, `Update the selector or restore the source value. Paths at this level: constants[id="PROMPT"].`, problem.Suggestion)
 }

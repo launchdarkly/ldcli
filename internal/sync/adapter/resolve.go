@@ -148,11 +148,13 @@ func (root *Node) resolve(text, scope string) (*Node, []indexedResolution, error
 const maxListedPaths = 10
 
 // noMatchSuggestion tells the user what to select when a selector matches
-// nothing in a collection. An empty collection means that the file has no
-// resource of that kind that sync recognizes, for example an agent from a
-// framework that the adapter does not read.
+// nothing. An empty framework collection of a code adapter means that the
+// file has no resource of that kind that sync recognizes, for example an
+// agent from a framework that the adapter does not read. Every other target,
+// such as an empty JSON array, a Markdown document without headings, or a
+// value that is not a collection, gets the paths at that level.
 func noMatchSuggestion(collection string, node *Node) string {
-	if len(node.Items) == 0 {
+	if node.IsCollection() && node.Framework && len(node.Items) == 0 {
 		return fmt.Sprintf("The file has no %s that sync recognizes. "+
 			"Sync reads %s from the calls of the supported frameworks and skips other calls, so one from another framework is not in the list. "+
 			"To sync its text anyway, put the text in a string constant and select constants[id=\"NAME\"].",

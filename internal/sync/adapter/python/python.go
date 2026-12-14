@@ -1969,7 +1969,7 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 		return pythonSequence(node, source, constants)
 	case "binary_operator":
 		if operator := node.ChildByFieldName("operator"); operator != nil && code.Text(operator, source) == "+" {
-			return adapter.ReadOnly(start, end, "a string built with + is computed at run time. "+code.PlainStringFix)
+			return adapter.ReadOnly(start, end, code.AdditionReason(code.AddsStringLiteral(node, source, pythonStringLiteral)))
 		}
 	case "call":
 		if function := node.ChildByFieldName("function"); function != nil {
@@ -1977,6 +1977,12 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 		}
 	}
 	return adapter.ReadOnly(start, end, code.DynamicReason(node.Kind()))
+}
+
+// pythonStringLiteral reports whether a node is a string literal, with or
+// without adjacent parts.
+func pythonStringLiteral(node *sitter.Node) bool {
+	return node.Kind() == "string" || node.Kind() == "concatenated_string"
 }
 
 // pythonNumber reads an integer or float literal, with a sign, digit

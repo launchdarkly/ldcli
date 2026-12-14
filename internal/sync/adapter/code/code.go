@@ -167,6 +167,43 @@ func CallReason(callee string) string {
 	return fmt.Sprintf("the result of %s() is computed at run time. %s", callee, PlainStringFix)
 }
 
+// PlainLiteralFix tells the user what makes a computed value syncable when
+// the adapter does not know its type, such as a sum or a joined list.
+const PlainLiteralFix = "Use a plain literal value, or a module constant that holds one."
+
+// AdditionReason names a value that + builds at run time. An addition with
+// a string literal operand joins strings. Any other addition can be a sum or
+// a joined list, so the fix asks for a plain literal of any kind.
+func AdditionReason(stringOperand bool) string {
+	if stringOperand {
+		return "a string built with + is computed at run time. " + PlainStringFix
+	}
+	return "a value built with + is computed at run time. " + PlainLiteralFix
+}
+
+// AddsStringLiteral reports whether an addition has a string literal as an
+// operand, at any depth of a chain such as "a" + b + "c". isString reports
+// whether a node is a string literal of the language.
+func AddsStringLiteral(node *sitter.Node, source []byte, isString func(*sitter.Node) bool) bool {
+	for _, field := range []string{"left", "right"} {
+		operand := node.ChildByFieldName(field)
+		if operand == nil {
+			continue
+		}
+		if isString(operand) {
+			return true
+		}
+		if operand.Kind() != node.Kind() {
+			continue
+		}
+		operator := operand.ChildByFieldName("operator")
+		if operator != nil && Text(operator, source) == "+" && AddsStringLiteral(operand, source, isString) {
+			return true
+		}
+	}
+	return false
+}
+
 // DecodePythonString decodes a Python string literal and returns its value
 // and its quote. Formatted, byte, and raw strings are read-only.
 func DecodePythonString(raw []byte) (string, string, error) {
@@ -246,7 +283,8 @@ func DecodeJSString(raw []byte) (string, byte, error) {
 // prompt keeps its layout.
 func EncodeJSString(value string, quote byte) ([]byte, error) {
 	if quote == '`' && strings.Contains(value, "${") {
-		return nil, fmt.Errorf("a template literal with ${} is built at run time. %s", PlainStringFix)
+		return nil, fmt.Errorf("the new text contains ${, which a template literal cannot store. " +
+			"Change the quote style of the source string, or remove the ${ from the text.")
 	}
 	return []byte(string(quote) + encodeEscapes(value, quote, quote == '`') + string(quote)), nil
 }

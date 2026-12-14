@@ -22,6 +22,11 @@ type Node struct {
 	Fields     map[string]*Node
 	Items      []*Node
 	Collection bool
+	// Framework marks a top-level collection of a code adapter that sync
+	// fills from the calls of the supported frameworks, such as agents,
+	// prompts, and tools. A selector that misses in an empty one gets
+	// advice about frameworks instead of a list of paths.
+	Framework  bool
 	Start      int
 	End        int
 	File       string
@@ -121,7 +126,9 @@ func ReadOnly(start, end int, reason string) *Node {
 func Collections(collections map[string][]*Node) *Node {
 	fields := make(map[string]*Node, len(collections))
 	for name, items := range collections {
-		fields[name] = &Node{Items: items, Collection: true}
+		// Constants come from assignments, not from framework calls, so an
+		// empty constants collection gets no advice about frameworks.
+		fields[name] = &Node{Items: items, Collection: true, Framework: name != "constants"}
 	}
 	return &Node{Fields: fields}
 }

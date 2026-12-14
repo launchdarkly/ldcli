@@ -2173,7 +2173,7 @@ func typeScriptValue(node *sitter.Node, source []byte, constants map[string]*ada
 		))
 	case "binary_expression":
 		if operator := node.ChildByFieldName("operator"); operator != nil && code.Text(operator, source) == "+" {
-			return adapter.ReadOnly(start, end, "a string built with + is computed at run time. "+code.PlainStringFix)
+			return adapter.ReadOnly(start, end, code.AdditionReason(code.AddsStringLiteral(node, source, typeScriptStringLiteral)))
 		}
 	case "call_expression":
 		if function := node.ChildByFieldName("function"); function != nil {
@@ -2181,6 +2181,12 @@ func typeScriptValue(node *sitter.Node, source []byte, constants map[string]*ada
 		}
 	}
 	return adapter.ReadOnly(start, end, code.DynamicReason(node.Kind()))
+}
+
+// typeScriptStringLiteral reports whether a node is a string or a template
+// literal.
+func typeScriptStringLiteral(node *sitter.Node) bool {
+	return node.Kind() == "string" || node.Kind() == "template_string"
 }
 
 // typeScriptMessages reads a message list: a literal array, or a constant or
