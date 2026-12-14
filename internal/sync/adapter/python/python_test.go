@@ -2360,7 +2360,8 @@ def build(TEXT, items):
 	for _, id := range []string{"build.first", "build.second"} {
 		instructions := agents[id].Fields["instructions"]
 		assert.Equal(t, adapter.CapabilityReadOnly, instructions.Capability, id)
-		assert.Equal(t, "dynamic expression has no safe inverse", instructions.Reason, "a local is dynamic, not a name of the star import")
+		assert.Contains(t, instructions.Reason, "known at run time only", "a local is dynamic, not a name of the star import")
+		assert.Contains(t, instructions.Reason, code.PlainLiteralFix, id)
 		assert.Empty(t, instructions.Code, id)
 	}
 	assert.Contains(t, agents["build.third"].Fields["instructions"].Reason, "star import cannot resolve OTHER statically")
@@ -2691,4 +2692,70 @@ support = Agent(instructions=NAME)
 	assert.Equal(t, adapter.CapabilityDirect, constants["ITEMS"].Capability, "a walrus inside a list is a literal item")
 	assert.Equal(t, []any{"hello", "world"}, constants["ITEMS"].Value)
 	assert.Equal(t, "text", root.Fields["agents"].Items[0].Fields["instructions"].Value)
+}
+
+// A value that the code computes at run time names its construct and the
+// fix, so that the user knows what to change.
+func TestPythonDynamicValuesNameTheConstructAndTheFix(t *testing.T) {
+	root, err := parsePythonBundle(adapter.SourceBundle{
+		Primary: adapter.Document{Path: "agents.py", Data: []byte(`
+import textwrap
+from agents import Agent
+
+REGION = "EU"
+COUNT = 1
+formatted = Agent(instructions=f"Help in {REGION}.")
+joined = Agent(instructions="Help" + " in " + REGION)
+summed = Agent(instructions=COUNT + 1)
+called = Agent(instructions=textwrap.dedent("""Help."""))
+chosen = Agent(instructions="Help" if REGION else "Hilfe")
+named = Agent(instructions=unknown_name)
+`)},
+	})
+	require.NoError(t, err)
+	reasons := map[string]string{}
+	for _, agent := range root.Fields["agents"].Items {
+		instructions := agent.Fields["instructions"]
+		assert.Equal(t, adapter.CapabilityReadOnly, instructions.Capability)
+		reasons[agent.Fields["id"].Value.(string)] = instructions.Reason
+	}
+
+	assert.Equal(t, "an f-string is built at run time. "+code.PlainStringFix, reasons["formatted"])
+	assert.Equal(t, "a string built with + is computed at run time. "+code.PlainStringFix, reasons["joined"])
+	assert.Equal(t, "a value built with + is computed at run time. "+code.PlainLiteralFix, reasons["summed"],
+		"an addition without a string literal operand is not called a string")
+	// The adapter does not know the type of a call result, a conditional
+	// expression, or a name without a literal value, so the fix does not
+	// ask for a string.
+	assert.Equal(t, "the result of textwrap.dedent() is computed at run time. "+code.PlainLiteralFix, reasons["called"])
+	assert.Equal(t, "a conditional expression is computed at run time. "+code.PlainLiteralFix, reasons["chosen"])
+	assert.Equal(t, "an identifier is computed at run time. "+code.PlainLiteralFix, reasons["named"])
+}
+
+// A selector that misses in an empty framework collection says that the
+// file has no such resource that sync recognizes. A miss in the constants
+// lists the constants that the file has, because no framework call fills
+// them.
+func TestPythonSelectorMissNamesTheFrameworkOnlyForAFrameworkCollection(t *testing.T) {
+	root, err := parsePythonBundle(adapter.SourceBundle{
+		Primary: adapter.Document{Path: "prompts.py", Data: []byte(`
+from langchain.agents import create_agent
+
+PROMPT = "Help."
+agent = create_agent(model, prompt=PROMPT)
+`)},
+	})
+	require.NoError(t, err)
+
+	_, err = root.Resolve(`agents[id="agent"]`)
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, "The file has no agents that sync recognizes. "+
+		"Sync reads agents from the calls of the supported frameworks and skips other calls, so one from another framework is not in the list. "+
+		`To sync its text anyway, put the text in a string constant and select constants[id="NAME"].`, problem.Suggestion)
+
+	_, err = root.Resolve(`constants[id="OTHER"]`)
+	problem, ok = syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, `Update the selector or restore the source value. Paths at this level: constants[id="PROMPT"].`, problem.Suggestion)
 }

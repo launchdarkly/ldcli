@@ -48,7 +48,11 @@ func TestStringCodecsPreserveQuotesControlsAndMultilineText(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, `"line\n\t\r\u0001\""`, string(encoded))
 	_, err = EncodeJSString("unsafe ${value}", '`')
-	require.Error(t, err)
+	require.EqualError(t, err, "the new text contains ${, which a template literal cannot store. "+
+		"Change the quote style of the source string, or remove the ${ from the text.",
+		"a write names the new text as the cause, not the source literal")
+	_, _, err = DecodeJSString([]byte("`hello ${name}`"))
+	require.EqualError(t, err, "a template literal with ${} is built at run time. "+PlainStringFix)
 
 	for name, input := range map[string][]byte{
 		"raw prefix":          []byte(`r"text"`),

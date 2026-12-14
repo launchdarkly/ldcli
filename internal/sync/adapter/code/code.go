@@ -146,6 +146,69 @@ func MessageList(collection *adapter.Node) *adapter.Node {
 	return result
 }
 
+// PlainStringFix tells the user what makes a computed string syncable. A
+// read-only reason for a construct that is a string for sure, such as an
+// f-string or a template literal, ends with it.
+const PlainStringFix = "Use a plain string literal, or a module constant that holds one."
+
+// DynamicReason names a value that the code computes at run time, by the
+// kind of its syntax node, and tells the user the fix. kind is the
+// tree-sitter kind, such as "binary_operator" or "conditional_expression".
+// The adapter does not know the type of the value, so the fix asks for a
+// plain literal of any kind.
+func DynamicReason(kind string) string {
+	name := strings.ReplaceAll(kind, "_", " ")
+	article := "a"
+	if strings.ContainsAny(name[:1], "aeiou") {
+		article = "an"
+	}
+	return fmt.Sprintf("%s %s is computed at run time. %s", article, name, PlainLiteralFix)
+}
+
+// CallReason names a call whose result the code uses as a value. The
+// adapter does not know what the call returns.
+func CallReason(callee string) string {
+	return fmt.Sprintf("the result of %s() is computed at run time. %s", callee, PlainLiteralFix)
+}
+
+// PlainLiteralFix tells the user what makes a computed value syncable when
+// the adapter does not know its type, such as the result of a call, an
+// identifier without a literal value, or a sum.
+const PlainLiteralFix = "Use a plain literal value, or a module constant that holds one."
+
+// AdditionReason names a value that + builds at run time. An addition with
+// a string literal operand joins strings. Any other addition can be a sum or
+// a joined list, so the fix asks for a plain literal of any kind.
+func AdditionReason(stringOperand bool) string {
+	if stringOperand {
+		return "a string built with + is computed at run time. " + PlainStringFix
+	}
+	return "a value built with + is computed at run time. " + PlainLiteralFix
+}
+
+// AddsStringLiteral reports whether an addition has a string literal as an
+// operand, at any depth of a chain such as "a" + b + "c". isString reports
+// whether a node is a string literal of the language.
+func AddsStringLiteral(node *sitter.Node, source []byte, isString func(*sitter.Node) bool) bool {
+	for _, field := range []string{"left", "right"} {
+		operand := node.ChildByFieldName(field)
+		if operand == nil {
+			continue
+		}
+		if isString(operand) {
+			return true
+		}
+		if operand.Kind() != node.Kind() {
+			continue
+		}
+		operator := operand.ChildByFieldName("operator")
+		if operator != nil && Text(operator, source) == "+" && AddsStringLiteral(operand, source, isString) {
+			return true
+		}
+	}
+	return false
+}
+
 // DecodePythonString decodes a Python string literal and returns its value
 // and its quote. Formatted, byte, and raw strings are read-only.
 func DecodePythonString(raw []byte) (string, string, error) {
@@ -155,8 +218,15 @@ func DecodePythonString(raw []byte) (string, string, error) {
 		return "", "", fmt.Errorf("unsupported Python string")
 	}
 	prefix := strings.ToLower(text[:quoteAt])
-	if strings.ContainsAny(prefix, "fbr") || strings.Trim(prefix, "u") != "" {
-		return "", "", fmt.Errorf("Python string prefix %q is read-only", prefix)
+	switch {
+	case strings.Contains(prefix, "f"):
+		return "", "", fmt.Errorf("an f-string is built at run time. %s", PlainStringFix)
+	case strings.Contains(prefix, "b"):
+		return "", "", fmt.Errorf("a bytes literal is not text. %s", PlainStringFix)
+	case strings.Contains(prefix, "r"):
+		return "", "", fmt.Errorf("a raw string keeps its backslashes, so sync cannot write it back. %s", PlainStringFix)
+	case strings.Trim(prefix, "u") != "":
+		return "", "", fmt.Errorf("Python string prefix %q is read-only. %s", prefix, PlainStringFix)
 	}
 	quote := text[quoteAt : quoteAt+1]
 	if strings.HasPrefix(text[quoteAt:], quote+quote+quote) {
@@ -207,7 +277,7 @@ func DecodeJSString(raw []byte) (string, byte, error) {
 	}
 	body := string(raw[1 : len(raw)-1])
 	if quote == '`' && strings.Contains(body, "${") {
-		return "", 0, fmt.Errorf("template interpolation is read-only")
+		return "", 0, fmt.Errorf("a template literal with ${} is built at run time. %s", PlainStringFix)
 	}
 	value, err := decodeEscapes(body, false)
 	return NormalizeLineEndings(value), quote, err
@@ -218,7 +288,8 @@ func DecodeJSString(raw []byte) (string, byte, error) {
 // prompt keeps its layout.
 func EncodeJSString(value string, quote byte) ([]byte, error) {
 	if quote == '`' && strings.Contains(value, "${") {
-		return nil, fmt.Errorf("template interpolation is read-only")
+		return nil, fmt.Errorf("the new text contains ${, which a template literal cannot store. " +
+			"Change the quote style of the source string, or remove the ${ from the text.")
 	}
 	return []byte(string(quote) + encodeEscapes(value, quote, quote == '`') + string(quote)), nil
 }

@@ -302,3 +302,23 @@ func TestYAMLAndTOMLProblemsNameTheFile(t *testing.T) {
 		assert.Equal(t, "config.yaml", problem.File, "the %s problem names the file", name)
 	}
 }
+
+// A selector that misses in an empty YAML array, or on a value that is not
+// a collection, gets the plain advice. No framework call fills a YAML
+// document, so the advice about frameworks does not apply.
+func TestYAMLSelectorMissGetsThePlainAdvice(t *testing.T) {
+	root, err := parseYAMLDocument(adapter.Document{Path: "agents.yaml", Data: []byte("agents: []\nname: support\n")})
+	require.NoError(t, err)
+
+	_, err = root.Resolve(`agents[id="support"]`)
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, syncdomain.ErrorPathNotFound, problem.Code)
+	assert.Equal(t, `selector id="support" matched no values`, problem.Message)
+	assert.Equal(t, "Update the selector or restore the source value.", problem.Suggestion)
+
+	_, err = root.Resolve(`name[id="support"]`)
+	problem, ok = syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, "Update the selector or restore the source value. Paths at this level: name.", problem.Suggestion)
+}

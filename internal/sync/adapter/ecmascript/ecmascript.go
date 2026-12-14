@@ -2167,8 +2167,26 @@ func typeScriptValue(node *sitter.Node, source []byte, constants map[string]*ada
 		if value := typeScriptConstant(node, code.Text(node, source), start, source, constants); value != nil {
 			return value
 		}
+		return adapter.ReadOnly(start, end, fmt.Sprintf(
+			"%s is not a constant with a literal value, so its value is known at run time only. %s",
+			code.Text(node, source), code.PlainLiteralFix,
+		))
+	case "binary_expression":
+		if operator := node.ChildByFieldName("operator"); operator != nil && code.Text(operator, source) == "+" {
+			return adapter.ReadOnly(start, end, code.AdditionReason(code.AddsStringLiteral(node, source, typeScriptStringLiteral)))
+		}
+	case "call_expression":
+		if function := node.ChildByFieldName("function"); function != nil {
+			return adapter.ReadOnly(start, end, code.CallReason(code.Text(function, source)))
+		}
 	}
-	return adapter.ReadOnly(start, end, "dynamic expression has no safe inverse")
+	return adapter.ReadOnly(start, end, code.DynamicReason(node.Kind()))
+}
+
+// typeScriptStringLiteral reports whether a node is a string or a template
+// literal.
+func typeScriptStringLiteral(node *sitter.Node) bool {
+	return node.Kind() == "string" || node.Kind() == "template_string"
 }
 
 // typeScriptMessages reads a message list: a literal array, or a constant or

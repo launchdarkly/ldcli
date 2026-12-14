@@ -78,6 +78,8 @@ const ARRAY = ["value", makeValue()];
 const MESSAGE = {};
 const NAMESPACE_VALUE = values.TEXT;
 const IDENTIFIER_VALUE = STATIC_VALUE;
+const JOINED = "Help " + name;
+const SUM = count + 1;
 `)}
 	tree, err := code.ParseTree(document, sitter.NewLanguage(typescriptlanguage.LanguageTypescript()))
 	require.NoError(t, err)
@@ -98,6 +100,21 @@ const IDENTIFIER_VALUE = STATIC_VALUE;
 	template := code.FindNode(tree.RootNode(), document.Data, "template_string", "`hello ${name}`")
 	require.NotNil(t, template)
 	assert.Equal(t, adapter.CapabilityReadOnly, typeScriptValue(template, document.Data, nil).Capability)
+	assert.Equal(t, "a template literal with ${} is built at run time. "+code.PlainStringFix, typeScriptValue(template, document.Data, nil).Reason,
+		"the reason names the construct and the fix")
+
+	joined := code.FindNode(tree.RootNode(), document.Data, "binary_expression", `"Help " + name`)
+	require.NotNil(t, joined)
+	assert.Equal(t, "a string built with + is computed at run time. "+code.PlainStringFix, typeScriptValue(joined, document.Data, nil).Reason)
+	unresolved := code.FindNode(tree.RootNode(), document.Data, "identifier", "name")
+	require.NotNil(t, unresolved)
+	assert.Equal(t, "name is not a constant with a literal value, so its value is known at run time only. "+code.PlainLiteralFix,
+		typeScriptValue(unresolved, document.Data, map[string]*adapter.Node{}).Reason,
+		"the adapter does not know the type of an unresolved name, so the fix does not ask for a string")
+	sum := code.FindNode(tree.RootNode(), document.Data, "binary_expression", `count + 1`)
+	require.NotNil(t, sum)
+	assert.Equal(t, "a value built with + is computed at run time. "+code.PlainLiteralFix, typeScriptValue(sum, document.Data, nil).Reason,
+		"an addition without a string literal operand is not called a string")
 
 	object := code.FindNode(tree.RootNode(), document.Data, "object", `{ "name": "one", "name": "two", ...dynamic }`)
 	require.NotNil(t, object)

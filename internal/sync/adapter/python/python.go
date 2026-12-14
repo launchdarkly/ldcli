@@ -1908,7 +1908,7 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 		for _, part := range code.NamedChildren(node) {
 			text, partQuote, err := code.DecodePythonString([]byte(code.Text(part, source)))
 			if part.Kind() != "string" || err != nil {
-				return adapter.ReadOnly(start, end, "string concatenation is not static")
+				return adapter.ReadOnly(start, end, "adjacent string parts are not all plain literals. "+code.PlainStringFix)
 			}
 			if quote == "" {
 				quote = partQuote
@@ -1937,7 +1937,10 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 			// A lambda parameter or a comprehension target is a value of
 			// the call, not a constant.
 			if pythonLocalBinding(node, string(source[start:end]), source) {
-				return adapter.ReadOnly(start, end, "dynamic expression has no safe inverse")
+				return adapter.ReadOnly(start, end, fmt.Sprintf(
+					"%s is a parameter or a loop variable, so its value is known at run time only. %s",
+					code.Text(node, source), code.PlainLiteralFix,
+				))
 			}
 			if value := pythonConstant(node, string(source[start:end]), start, source, constants); value != nil {
 				return value
@@ -1947,7 +1950,10 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 			// entry without a value, so the name is a dynamic local, not a
 			// name that a star import supplies.
 			if scoped := pythonScopedName(node, string(source[start:end]), source, declared); declared(scoped) && constants[scoped] == nil {
-				return adapter.ReadOnly(start, end, "dynamic expression has no safe inverse")
+				return adapter.ReadOnly(start, end, fmt.Sprintf(
+					"%s is not a constant with a literal value, so its value is known at run time only. %s",
+					code.Text(node, source), code.PlainLiteralFix,
+				))
 			}
 			if wildcard := constants[pythonScopedName(node, "*", source, declared)]; wildcard != nil {
 				value := *wildcard
@@ -1961,8 +1967,22 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 		return pythonDictionary(node, source, constants)
 	case "list", "tuple":
 		return pythonSequence(node, source, constants)
+	case "binary_operator":
+		if operator := node.ChildByFieldName("operator"); operator != nil && code.Text(operator, source) == "+" {
+			return adapter.ReadOnly(start, end, code.AdditionReason(code.AddsStringLiteral(node, source, pythonStringLiteral)))
+		}
+	case "call":
+		if function := node.ChildByFieldName("function"); function != nil {
+			return adapter.ReadOnly(start, end, code.CallReason(code.Text(function, source)))
+		}
 	}
-	return adapter.ReadOnly(start, end, "dynamic expression has no safe inverse")
+	return adapter.ReadOnly(start, end, code.DynamicReason(node.Kind()))
+}
+
+// pythonStringLiteral reports whether a node is a string literal, with or
+// without adjacent parts.
+func pythonStringLiteral(node *sitter.Node) bool {
+	return node.Kind() == "string" || node.Kind() == "concatenated_string"
 }
 
 // pythonNumber reads an integer or float literal, with a sign, digit

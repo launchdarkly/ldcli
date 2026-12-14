@@ -126,3 +126,22 @@ func TestMarkersInsideIndentedCodeDoNotCount(t *testing.T) {
 	require.Len(t, markers, 1)
 	assert.Equal(t, "real", markers[0].Fields["id"].Value)
 }
+
+// A selector that misses in the sections or the markers of a document gets
+// the plain advice. No framework call fills a Markdown document, so the
+// advice about frameworks does not apply.
+func TestMarkdownSelectorMissGetsThePlainAdvice(t *testing.T) {
+	root, err := parse(adapter.Document{Path: "README.md", Data: []byte("Plain text without a heading.\n")}, false)
+	require.NoError(t, err)
+
+	_, err = root.Resolve(`sections[heading="Intro"]`)
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, syncdomain.ErrorPathNotFound, problem.Code)
+	assert.Equal(t, "Update the selector or restore the source value.", problem.Suggestion)
+
+	_, err = root.Resolve(`markers[id="intro"]`)
+	problem, ok = syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, "Update the selector or restore the source value.", problem.Suggestion)
+}
