@@ -51,8 +51,9 @@ func fitColumns(widths []int, width int) ([]int, bool) {
 
 // rowLines lays out the cells of one row. When fits is true, the cells line
 // up in columns of the given widths, and a reason that is wider than its
-// column wraps under the column. When fits is false, each cell is on a line
-// of its own, and a cell that is wider than the terminal wraps.
+// column wraps under the column. When fits is false, or when one word of
+// the reason is wider than its column, each cell is on a line of its own,
+// and a cell that is wider than the terminal wraps.
 func rowLines(cells []string, widths []int, width int, fits bool) []string {
 	if !fits {
 		return stackedRowLines(cells, width)
@@ -60,6 +61,11 @@ func rowLines(cells []string, widths []int, width int, fits bool) []string {
 	var reasonLines []string
 	if len(cells) > reasonColumn {
 		reasonLines = strings.Split(syncconsole.Wrapped(cells[reasonColumn], widths[reasonColumn], 0), "\n")
+		for _, reasonLine := range reasonLines {
+			if lipgloss.Width(reasonLine) > widths[reasonColumn] {
+				return stackedRowLines(cells, width)
+			}
+		}
 	}
 	var line strings.Builder
 	line.WriteString(rowIndent)
@@ -87,7 +93,8 @@ func rowLines(cells []string, widths []int, width int, fits bool) []string {
 }
 
 // stackedRowLines puts each cell of a row on a line of its own. The first
-// cell keeps the row indent, and the other cells sit under it.
+// cell keeps the row indent, and the other cells sit under it. A cell line
+// that does not fit after the stacked indent starts at the first column.
 func stackedRowLines(cells []string, width int) []string {
 	lines := []string{rowIndent + cells[0]}
 	for _, cell := range cells[1:] {
@@ -96,6 +103,10 @@ func stackedRowLines(cells []string, width int) []string {
 		}
 		wrapped := syncconsole.Wrapped(cell, width-len(stackedIndent), 0)
 		for _, cellLine := range strings.Split(wrapped, "\n") {
+			if len(stackedIndent)+lipgloss.Width(cellLine) > width {
+				lines = append(lines, cellLine)
+				continue
+			}
 			lines = append(lines, stackedIndent+cellLine)
 		}
 	}

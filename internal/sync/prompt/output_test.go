@@ -850,3 +850,17 @@ func TestWritePlanReviewKeepsRowsThatFit(t *testing.T) {
 	assert.Equal(t, ansi.Strip(unlimited.String()), ansi.Strip(wide.String()))
 	assert.Contains(t, unlimited.String(), "  push   cliff-sot-playground/blitz-linked/python   instructions changed   +1 -1\n")
 }
+
+func TestWritePlanNotesWrapConflictFlagNotesAtTerminalWidth(t *testing.T) {
+	plan := Plan{flagNotes: []string{
+		"--conflict=push has no effect on variation cliff-sot-playground/blitz-linked/python: the repository owns it, so sync pushes.",
+	}}
+
+	var notes bytes.Buffer
+	writePlanNotes(&notes, plan, 50)
+
+	assert.Equal(t, "Note: --conflict=push has no effect on variation\n"+
+		"      cliff-sot-playground/blitz-linked/python:\n"+
+		"      the repository owns it, so sync pushes.\n", notes.String())
+	assertFitsWidth(t, notes.String(), 50, "--conflict=push", "cliff-sot-playground/blitz-linked/python:", "pushes.")
+}

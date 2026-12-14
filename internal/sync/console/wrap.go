@@ -10,8 +10,10 @@ import (
 // Wrapped word-wraps text to width columns. Each line after the first line
 // of a paragraph starts with indent spaces, so a label on the first line
 // hangs over the lines below it. A width of zero or less means that the
-// output is not a terminal, so the text returns unchanged. A word that is
-// wider than a line stays whole on a line of its own.
+// output is not a terminal, so the text returns unchanged. A word that does
+// not fit after the indent starts at the first column instead, so that no
+// line is wider than width when each word fits in width. A word that is
+// wider than width stays whole on a line of its own.
 func Wrapped(text string, width, indent int) string {
 	if width <= 0 {
 		return text
@@ -40,7 +42,10 @@ func wrapParagraph(text string, width, indent int) string {
 			continue
 		}
 		lines = append(lines, line)
-		line = strings.Repeat(" ", indent) + word
+		line = word
+		if indent+ansi.PrintableRuneWidth(word) <= width {
+			line = strings.Repeat(" ", indent) + word
+		}
 	}
 	return strings.Join(append(lines, line), "\n")
 }

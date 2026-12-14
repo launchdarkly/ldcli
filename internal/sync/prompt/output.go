@@ -306,7 +306,7 @@ func writePlanNotes(out io.Writer, plan Plan, width int) {
 		}
 	}
 	for _, note := range plan.flagNotes {
-		_ = console.Printf("Note: %s\n", note)
+		_ = console.Wrapf(width, noteIndent, "Note: %s\n", note)
 	}
 
 	var counts []string
