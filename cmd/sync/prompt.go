@@ -171,15 +171,20 @@ func syncCommandOutputError(err error, outputKind string) error {
 // API response and no problem, so that the output shows the code, the
 // message, and the suggestion of the response instead of "unknown error
 // occurred". A failure names its resource before the response, and that
-// name stays in front of the message. It returns nil for any other error.
+// name stays in front of the message. Every other leaf of the error keeps
+// its text, in order, so that the report names every failure. It returns nil
+// when no leaf holds an API response.
 func apiErrorReport(err error) any {
 	var messages []string
 	code, suggestion := "", ""
+	hasResponse := false
 	for _, leaf := range leafErrors(err) {
 		leafCode, message, leafSuggestion, ok := syncapi.ResponseDetails(leaf)
 		if !ok {
+			messages = append(messages, leaf.Error())
 			continue
 		}
+		hasResponse = true
 		if prefix, _, found := strings.Cut(leaf.Error(), "{"); found && strings.TrimSpace(prefix) != "" {
 			message = strings.TrimSuffix(strings.TrimSpace(prefix), ":") + ": " + message
 		}
@@ -188,7 +193,7 @@ func apiErrorReport(err error) any {
 			code, suggestion = leafCode, leafSuggestion
 		}
 	}
-	if len(messages) == 0 {
+	if !hasResponse {
 		return nil
 	}
 	return syncdomain.NewProblem(syncdomain.ErrorCode(code), strings.Join(messages, "; "), suggestion)

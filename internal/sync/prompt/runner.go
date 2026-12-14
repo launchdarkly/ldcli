@@ -275,9 +275,12 @@ func (runner Runner) bootstrapOptions(options Options, workspace syncWorkspace, 
 	}
 }
 
-// api returns the LaunchDarkly client for the command.
+// api returns the LaunchDarkly client for the command. The client stops a
+// retry wait when the context of the command ends.
 func (runner Runner) api(options Options) syncapi.Client {
-	return syncapi.NewClient(runner.client, options.AccessToken, options.BaseURI).WithSource(runner.source)
+	return syncapi.NewClient(runner.client, options.AccessToken, options.BaseURI).
+		WithSource(runner.source).
+		WithContext(options.Context)
 }
 
 // interactive reports whether the command can ask the user for input.

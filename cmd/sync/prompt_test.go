@@ -539,3 +539,19 @@ func TestSyncCommandOutputErrorReportsTheAPIResponse(t *testing.T) {
 	plain := syncCommandOutputError(errors.New("plain failure"), "plaintext")
 	assert.Equal(t, "plain failure", plain.Error())
 }
+
+// A joined failure that mixes an API response and a plain error reports
+// both, in order, so that no failure is hidden.
+func TestSyncCommandOutputErrorKeepsEveryLeafOfAJoinedError(t *testing.T) {
+	response := lderrors.NewError(`{"code":"invalid_request","message":"create tool \"cancel\": /properties/schema/type got null, want object.","statusCode":400}`)
+	err := errors.Join(
+		errors.New("write .launchdarkly/tools.yaml: disk full"),
+		fmt.Errorf("tool production/cancel: %w", response),
+	)
+
+	plaintext := syncCommandOutputError(err, "plaintext")
+	assert.Equal(t, `write .launchdarkly/tools.yaml: disk full; tool production/cancel: create tool "cancel": /properties/schema/type got null, want object. (code: invalid_request)`, plaintext.Error())
+
+	asJSON := syncCommandOutputError(err, "json")
+	assert.JSONEq(t, `{"code":"invalid_request","message":"write .launchdarkly/tools.yaml: disk full; tool production/cancel: create tool \"cancel\": /properties/schema/type got null, want object."}`, asJSON.Error())
+}

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -745,4 +746,59 @@ func TestRetryAfterReadsSecondsAndDates(t *testing.T) {
 	wait, ok = RetryAfter(errors.New(`{"statusCode":429,"retryAfter":"` + time.Now().Add(time.Minute).UTC().Format(http.TimeFormat) + `"}`))
 	assert.True(t, ok)
 	assert.Greater(t, wait, 50*time.Second)
+}
+
+// A Retry-After above the cap waits for the cap, so that one response cannot
+// stall the command.
+func TestClientCapsTheRateLimitWait(t *testing.T) {
+	limited := errors.New(`{"code":"rate_limited","message":"You've exceeded the API rate limit.","statusCode":429,"retryAfter":"600"}`)
+	transport := &recordingClient{
+		Errors:    []error{limited, nil},
+		Responses: [][]byte{nil, []byte(`{"key":"support"}`)},
+	}
+	client := NewClient(transport, "token", "https://example.test")
+	var waits []time.Duration
+	client.sleep = func(wait time.Duration) { waits = append(waits, wait) }
+
+	_, err := client.read("get config", "production", nil, "api/v2/projects/production/ai-configs/support")
+
+	require.NoError(t, err)
+	assert.Len(t, transport.Requests, 2)
+	assert.Equal(t, []time.Duration{maxRateLimitWait}, waits)
+}
+
+// When the context ends during the wait, the client returns the error of the
+// context and sends no retry.
+func TestClientStopsTheRateLimitRetryWhenTheContextEnds(t *testing.T) {
+	limited := errors.New(`{"code":"rate_limited","message":"You've exceeded the API rate limit.","statusCode":429,"retryAfter":"2"}`)
+	transport := &recordingClient{Err: limited}
+	ctx, cancel := context.WithCancel(context.Background())
+	client := NewClient(transport, "token", "https://example.test").WithContext(ctx)
+	client.sleep = func(time.Duration) { cancel() }
+
+	_, err := client.mutate(mutation{
+		method: http.MethodPost, action: "create", resource: "tool", key: "cancel", body: map[string]string{"key": "cancel"},
+	}, "api/v2/projects/production/ai-tools")
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Contains(t, err.Error(), `create tool "cancel": wait before a retry of the rate limited request: context canceled`)
+	assert.Len(t, transport.Requests, 1, "no retry after the context ended")
+}
+
+// The real wait ends with the context, before the Retry-After passes.
+func TestClientWaitEndsWithTheContext(t *testing.T) {
+	limited := errors.New(`{"code":"rate_limited","message":"You've exceeded the API rate limit.","statusCode":429,"retryAfter":"30"}`)
+	transport := &recordingClient{Err: limited}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	client := NewClient(transport, "token", "https://example.test").WithContext(ctx)
+
+	started := time.Now()
+	_, err := client.read("get config", "production", nil, "api/v2/projects/production/ai-configs/support")
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(started), 5*time.Second)
+	assert.Len(t, transport.Requests, 1)
 }

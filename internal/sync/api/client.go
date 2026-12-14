@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -27,7 +28,11 @@ type Client struct {
 	// source is the sync source that every request sends in SyncSourceHeader.
 	// An empty source sends no header.
 	source string
-	// sleep waits before a retry. Tests replace it. Nil means time.Sleep.
+	// ctx ends the wait before a retry when the command stops. Nil means
+	// context.Background.
+	ctx context.Context
+	// sleep waits before a retry. Tests replace it. Nil means a timer that
+	// the context can stop.
 	sleep func(time.Duration)
 }
 
@@ -43,6 +48,13 @@ func (client Client) WithSource(source string) Client {
 	return client
 }
 
+// WithContext returns a client that stops the wait before a retry when ctx
+// ends. The client then returns the error of ctx and sends no retry.
+func (client Client) WithContext(ctx context.Context) Client {
+	client.ctx = ctx
+	return client
+}
+
 // rateLimitRetries is the number of times that a request is sent again
 // after a 429 response. A 429 means that LaunchDarkly did not process the
 // request, so a write is as safe to repeat as a read.
@@ -52,13 +64,18 @@ const rateLimitRetries = 3
 // Retry-After.
 var rateLimitBackoff = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
 
+// maxRateLimitWait caps the wait before a retry. A Retry-After above the cap
+// waits for the cap, so that one response cannot stall the command.
+const maxRateLimitWait = 30 * time.Second
+
 // send makes one request. It adds the sync source header when the client
 // has a source and the transport can send headers. A rate limited request is
-// sent again after the wait that LaunchDarkly asked for, a few times.
+// sent again after the wait that LaunchDarkly asked for, a few times. When
+// the context of the client ends during the wait, send returns its error.
 func (client Client) send(method, endpoint, contentType string, query url.Values, body []byte) ([]byte, error) {
-	sleep := client.sleep
-	if sleep == nil {
-		sleep = time.Sleep
+	ctx := client.ctx
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	for attempt := 0; ; attempt++ {
 		response, err := client.sendOnce(method, endpoint, contentType, query, body)
@@ -69,7 +86,27 @@ func (client Client) send(method, endpoint, contentType string, query url.Values
 		if !ok {
 			wait = rateLimitBackoff[min(attempt, len(rateLimitBackoff)-1)]
 		}
-		sleep(wait)
+		if err := client.wait(ctx, min(wait, maxRateLimitWait)); err != nil {
+			return nil, fmt.Errorf("wait before a retry of the rate limited request: %w", err)
+		}
+	}
+}
+
+// wait sleeps for the duration, or until ctx ends. It returns the error of
+// ctx when ctx ended. A test sleep hook runs in place of the timer, and the
+// context check after it still applies.
+func (client Client) wait(ctx context.Context, duration time.Duration) error {
+	if client.sleep != nil {
+		client.sleep(duration)
+		return ctx.Err()
+	}
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
