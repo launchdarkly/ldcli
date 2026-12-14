@@ -218,6 +218,7 @@ func checkSourcePublications(repositoryRoot string, resources []PlannedResource)
 			}
 		}
 	}
+	store := synclocal.NewStore(repositoryRoot)
 	for _, indexes := range sourcePullGroups(repositoryRoot, resources) {
 		replacements := make([]synclocal.SourceReplacement, 0, len(indexes))
 		var groupErr error
@@ -229,18 +230,66 @@ func checkSourcePublications(repositoryRoot string, resources []PlannedResource)
 			}
 			replacements = append(replacements, replacement)
 		}
-		if groupErr == nil {
-			groupErr = synclocal.NewStore(repositoryRoot).CheckSources(replacements)
+		if groupErr == nil && len(indexes) > 1 {
+			// The rows of a group edit one file together, so the check runs
+			// on them as one unit. A single row gets its check from the
+			// preview below.
+			groupErr = store.CheckSources(replacements)
 		}
 		if groupErr != nil {
 			for _, index := range indexes {
-				if problem, ok := syncdomain.ProblemFrom(groupErr); ok {
-					setProblem(&resources[index], problem)
-				} else {
-					resources[index].Action, resources[index].Error = ActionError, groupErr.Error()
-				}
+				failSourcePull(&resources[index], groupErr)
 			}
+			continue
 		}
+		// Each row keeps the text of the files that its own pull writes, so
+		// that the review shows the file instead of the JSON of the fields.
+		for position, index := range indexes {
+			files, err := store.PreviewSources(replacements[position : position+1])
+			if err != nil {
+				failSourcePull(&resources[index], err)
+				continue
+			}
+			resources[index].Files = files
+		}
+	}
+	previewManagedPulls(store, resources)
+}
+
+// failSourcePull records the error of a pull into a source on its row.
+func failSourcePull(resource *PlannedResource, err error) {
+	if problem, ok := syncdomain.ProblemFrom(err); ok {
+		setProblem(resource, problem)
+		return
+	}
+	resource.Action, resource.Error = ActionError, err.Error()
+}
+
+// previewManagedPulls keeps the text of the managed file that each pull of a
+// variation writes, so that the review shows the file instead of its JSON.
+// The preview reads the repository only. If it fails, the row keeps its JSON
+// diff, and the apply reports the error.
+func previewManagedPulls(store synclocal.Store, resources []PlannedResource) {
+	for index := range resources {
+		resource := &resources[index]
+		if resource.Action != ActionUpdateLocal || resource.Source != nil ||
+			resource.ID.Kind != syncdomain.KindVariation || resource.Server == nil {
+			continue
+		}
+		configKey, _, err := resource.ID.VariationKeys()
+		if err != nil {
+			continue
+		}
+		files, err := store.PreviewVariations([]synclocal.VariationReplacement{{
+			ProjectKey:      resource.ID.ProjectKey,
+			ConfigKey:       configKey,
+			CreateIfMissing: resource.Local == nil,
+			Variation:       *resource.Server,
+		}})
+		if err != nil {
+			continue
+		}
+		resource.Files = files
 	}
 }
 

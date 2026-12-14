@@ -5845,3 +5845,90 @@ func TestPlanNamesTheConflictFlagsThatARuleOverrides(t *testing.T) {
 	assert.Contains(t, stdout, `"--conflict=local has no effect on variation production/support/default: a LaunchDarkly rule owns it, so sync pulls."`)
 	assert.Contains(t, stdout, `"action": "update_local"`)
 }
+
+// Blitz II row 20: the diff of a linked variation names the source file and
+// shows text. A push shows the mapped field as text, with the source file in
+// the header, because the push writes no file.
+func TestLinkedPushDiffShowsTheMappedFieldAsText(t *testing.T) {
+	root, api := linkedVariationForPush(t)
+
+	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--diff", "--output", "plaintext")
+
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "instructions changed   +1 -1")
+	assert.Contains(t, stdout, "\n      instructions (changed)\n")
+	assert.Contains(t, stdout, "--- LaunchDarkly now\n")
+	assert.Contains(t, stdout, "+++ LaunchDarkly after sync, from agents.py\n")
+	assert.Contains(t, stdout, "-Old text\n")
+	assert.Contains(t, stdout, "+Local text\n")
+	assert.NotContains(t, stdout, "projection")
+	assert.NotContains(t, stdout, `"instructions"`)
+}
+
+// A pull into a linked source shows the text of the source file before and
+// after the sync, under the repository path of the file.
+func TestLinkedPullDiffShowsTheSourceFileText(t *testing.T) {
+	root := initRepository(t)
+	source := "from agents import Agent\nsupport = Agent(instructions=\"Local text\")\n"
+	require.NoError(t, os.WriteFile(filepath.Join(root, "agents.py"), []byte(source), 0o644))
+	writeLocalFile(t, root, "configs/support/default.ref.yaml",
+		"formatVersion: 1\nfile: agents.py\nformat: python\nselect: 'agents[id=\"support\"]'\nmap:\n  prompt: instructions\n")
+	compiled, err := synclocal.CompileWorkspace(root)
+	require.NoError(t, err)
+	require.Len(t, compiled, 1)
+	server := variation("Server name")
+	server.Instructions = "Local text"
+	writeManifestResources(t, root)
+	lock := readLock(t, root)
+	projection, err := syncdomain.ProjectVariation(server, *compiled[0].Source)
+	require.NoError(t, err)
+	recorded, err := syncdomain.FingerprintProjection(compiled[0].ID(), projection)
+	require.NoError(t, err)
+	lock.SetFingerprint(compiled[0].ID(), recorded)
+	require.NoError(t, lock.SetSource(compiled[0].ID(), compiled[0].Source, "python/1", compiled[0].IndexedSelections))
+	require.NoError(t, syncmanifest.WriteLock(synclocal.NewStore(root), lock))
+	server.Instructions = "Server text"
+	api := &directAPI{
+		variation:  &server,
+		directions: map[string]syncdomain.SyncDirection{"variation:support/default": syncdomain.SyncDirectionBoth},
+	}
+
+	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--diff", "--output", "plaintext")
+
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "instructions changed in LaunchDarkly   +1 -1")
+	assert.Contains(t, stdout, "\n      agents.py (changed)\n")
+	assert.Contains(t, stdout, "--- agents.py (now)\n")
+	assert.Contains(t, stdout, "+++ agents.py (after sync)\n")
+	assert.Contains(t, stdout, "-support = Agent(instructions=\"Local text\")\n")
+	assert.Contains(t, stdout, "+support = Agent(instructions=\"Server text\")\n")
+	assert.NotContains(t, stdout, "Local file now")
+	assert.NotContains(t, stdout, `"instructions"`)
+	onDisk, err := os.ReadFile(filepath.Join(root, "agents.py"))
+	require.NoError(t, err)
+	assert.Equal(t, source, string(onDisk), "a dry run writes nothing")
+}
+
+// A pull into a managed file shows the rendered file text, not the JSON of
+// the variation.
+func TestManagedPullDiffShowsTheRenderedFileText(t *testing.T) {
+	root := initRepository(t)
+	local := variation("Support")
+	writeVariation(t, root, local, false)
+	writeManifest(t, root, local)
+	server := local
+	server.Instructions = "Help briefly"
+	api := &directAPI{variation: &server}
+
+	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--diff", "--output", "plaintext")
+
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "instructions changed in LaunchDarkly   +1 -1")
+	assert.Contains(t, stdout, "\n      .launchdarkly/production/configs/support/default.prompt.md (changed)\n")
+	assert.Contains(t, stdout, "--- .launchdarkly/production/configs/support/default.prompt.md (now)\n")
+	assert.Contains(t, stdout, "+++ .launchdarkly/production/configs/support/default.prompt.md (after sync)\n")
+	assert.Contains(t, stdout, "-Help\n")
+	assert.Contains(t, stdout, "+Help briefly\n")
+	assert.NotContains(t, stdout, "Variation content")
+	assert.NotContains(t, stdout, `"instructions"`)
+}

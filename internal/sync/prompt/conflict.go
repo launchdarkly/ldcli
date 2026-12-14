@@ -180,7 +180,7 @@ func writeConflict(output io.Writer, group conflictGroup) error {
 		if len(group.resources) > 1 {
 			_ = console.Printf("\n  %s\n", resource.ID.Label())
 		}
-		rendered, err := renderVariationDiff(resource.Diff, outputPlaintext, width, diffPresentation(resource.Action))
+		rendered, err := renderVariationDiff(resource.Diff, resource.Files, outputPlaintext, width, diffPresentation(resource))
 		if err != nil {
 			return err
 		}

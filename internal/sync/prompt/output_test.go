@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
+	synclocal "github.com/launchdarkly/ldcli/internal/sync/local"
 )
 
 func TestWritePlanAndOutcomeJSON(t *testing.T) {
@@ -668,4 +669,112 @@ func reviewTestPlan() Plan {
 
 func pointerTo[T any](value T) *T {
 	return &value
+}
+
+// linkedReviewRow is a plan row for a variation that agents.py defines. The
+// row has the projection diff of the mapped field, as a linked row has.
+func linkedReviewRow(action Action, serverText, localText string) PlannedResource {
+	server := syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: pointerTo(serverText)}
+	local := syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: pointerTo(localText)}
+	variation := testVariation("Support")
+	variation.Instructions = localText
+	return PlannedResource{
+		ID:     testResourceID(),
+		Action: action,
+		Local:  &variation,
+		Source: &syncdomain.Reference{File: "agents.py", Format: "python", Map: map[string]string{"prompt": "instructions"}},
+		Diff:   projectionDiff(server, local),
+	}
+}
+
+func TestWritePlanReviewShowsTheSourceFileTextOfALinkedPull(t *testing.T) {
+	row := linkedReviewRow(ActionUpdateLocal, "Help briefly", "Help")
+	row.Files = []synclocal.FilePreview{{
+		Path:   "agents.py",
+		Before: []byte("from agents import Agent\nsupport = Agent(instructions=\"Help\")\n"),
+		After:  []byte("from agents import Agent\nsupport = Agent(instructions=\"Help briefly\")\n"),
+		Exists: true,
+	}}
+
+	var output bytes.Buffer
+	require.NoError(t, writePlanReview(&output, "plaintext", Plan{Resources: []PlannedResource{row}}, 0, true))
+
+	assert.Equal(t, `1 change: 1 prompt pull.
+
+Prompts
+  pull   production/support/default   instructions changed in LaunchDarkly   +1 -1
+
+      agents.py (changed)
+
+        --- agents.py (now)
+        +++ agents.py (after sync)
+        @@ -1,2 +1,2 @@
+         from agents import Agent
+        -support = Agent(instructions="Help")
+        +support = Agent(instructions="Help briefly")
+`, output.String())
+}
+
+func TestWritePlanReviewShowsTheMappedFieldOfALinkedPushAsText(t *testing.T) {
+	row := linkedReviewRow(ActionUpdateServer, "Help", "Help briefly")
+
+	var output bytes.Buffer
+	require.NoError(t, writePlanReview(&output, "plaintext", Plan{Resources: []PlannedResource{row}}, 0, true))
+
+	rendered := output.String()
+	assert.Contains(t, rendered, "  push   production/support/default   instructions changed   +1 -1\n")
+	assert.Contains(t, rendered, "\n      instructions (changed)\n")
+	assert.Contains(t, rendered, "        --- LaunchDarkly now\n        +++ LaunchDarkly after sync, from agents.py\n")
+	assert.Contains(t, rendered, "        -Help\n        +Help briefly\n")
+	assert.NotContains(t, rendered, `"instructions"`)
+	assert.NotContains(t, rendered, "projection")
+}
+
+func TestWritePlanReviewMarksAFileThatAPullCreates(t *testing.T) {
+	row := PlannedResource{ID: testResourceID(), Action: ActionUpdateLocal, Diff: variationDiff(nil, pointerTo(testVariation("Support")))}
+	row.Files = []synclocal.FilePreview{{
+		Path: ".launchdarkly/production/configs/support/default.prompt.md", After: []byte("---\nkey: default\n---\n\nHelp\n"),
+	}}
+
+	var output bytes.Buffer
+	require.NoError(t, writePlanReview(&output, "plaintext", Plan{Resources: []PlannedResource{row}}, 0, true))
+
+	rendered := output.String()
+	assert.Contains(t, rendered, "local file missing   +5\n", "the placeholder line does not count")
+	assert.Contains(t, rendered, "\n      .launchdarkly/production/configs/support/default.prompt.md (added)\n")
+	assert.Contains(t, rendered, "        -(does not exist locally)\n        +---\n")
+	assert.NotContains(t, rendered, "Variation content")
+}
+
+func TestWritePlanOutputJSONCarriesTheFilesOfAPull(t *testing.T) {
+	row := linkedReviewRow(ActionUpdateLocal, "Help briefly", "Help")
+	row.Files = []synclocal.FilePreview{
+		{Path: "agents.py", Before: []byte("old\n"), After: []byte("new\n"), Exists: true},
+		{Path: ".launchdarkly/production/tools/search.json", After: []byte("{}\n")},
+	}
+
+	var output bytes.Buffer
+	require.NoError(t, writePlanOutput(&output, outputJSON, Plan{Resources: []PlannedResource{row}}, false))
+
+	var document struct {
+		Resources []struct {
+			Diff  map[string]any `json:"diff"`
+			Files []struct {
+				Path   string  `json:"path"`
+				Before *string `json:"before"`
+				After  string  `json:"after"`
+			} `json:"files"`
+		} `json:"resources"`
+	}
+	require.NoError(t, json.Unmarshal(output.Bytes(), &document))
+	require.Len(t, document.Resources, 1)
+	assert.Contains(t, document.Resources[0].Diff, "projection", "the diff field stays")
+	files := document.Resources[0].Files
+	require.Len(t, files, 2)
+	assert.Equal(t, "agents.py", files[0].Path)
+	require.NotNil(t, files[0].Before)
+	assert.Equal(t, "old\n", *files[0].Before)
+	assert.Equal(t, "new\n", files[0].After)
+	assert.Nil(t, files[1].Before, "a created file has no content before the sync")
+	assert.Equal(t, "{}\n", files[1].After)
 }

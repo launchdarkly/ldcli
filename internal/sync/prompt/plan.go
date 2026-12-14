@@ -9,6 +9,7 @@ import (
 
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 	syncadapter "github.com/launchdarkly/ldcli/internal/sync/adapter"
+	synclocal "github.com/launchdarkly/ldcli/internal/sync/local"
 	syncmanifest "github.com/launchdarkly/ldcli/internal/sync/manifest"
 )
 
@@ -80,8 +81,12 @@ type PlannedResource struct {
 	// version of a tool or skill than its latest version.
 	ServerHasStaleAttachmentPins bool
 	Diff                         variationDiffFields
-	Error                        string
-	Problem                      *syncdomain.Problem
+	// Files is the content of each repository file that a pull writes,
+	// before and after the sync. The review shows this text in place of the
+	// JSON of the variation. A push has no entry, because it writes no file.
+	Files   []synclocal.FilePreview
+	Error   string
+	Problem *syncdomain.Problem
 	// changedAttachments are the tools and skills whose content differs
 	// between the local file and LaunchDarkly.
 	changedAttachments []ResourceID
