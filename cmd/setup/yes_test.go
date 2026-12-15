@@ -82,6 +82,13 @@ func (r *recordingInstaller) Install(_ string, detection *setup.DetectResult) (*
 	return &setup.InstallResult{SDKID: detection.SDKID, Package: pkg, Command: args[0] + " ...", Success: true}, nil
 }
 
+// TestMain clears LAUNCHDARKLY_SDK_KEY, so that a key in the environment of the
+// test process does not change the results. A test sets it with t.Setenv.
+func TestMain(m *testing.M) {
+	_ = os.Unsetenv("LAUNCHDARKLY_SDK_KEY")
+	os.Exit(m.Run())
+}
+
 func writeFixture(t *testing.T, dir string, files map[string]string) {
 	t.Helper()
 	for name, content := range files {
@@ -218,10 +225,18 @@ func TestSetupYes_PerDetector(t *testing.T) {
 				assert.Contains(t, string(data), "my-new-flag")
 			}
 			assert.NotEmpty(t, res.NextSteps)
-			// The output must not carry the SDK key outside the snippet.
-			res.Init.Snippet = ""
-			again, _ := json.Marshal(res)
-			assert.NotContains(t, string(again), yesSDKKey)
+			// The output never shows the key, also not in the snippet.
+			assert.NotContains(t, string(out), yesSDKKey)
+			assert.NotContains(t, string(out), "mob-key")
+			require.NotNil(t, res.EnvFile)
+			assert.Equal(t, "api", res.EnvFile.Source)
+			assert.Equal(t, "sdk-****-key", res.EnvFile.SDKKey)
+			envData, readErr := os.ReadFile(filepath.Join(dir, ".env"))
+			require.NoError(t, readErr)
+			assert.Equal(t, "LAUNCHDARKLY_SDK_KEY="+yesSDKKey+"\n", string(envData))
+			ignoreData, readErr := os.ReadFile(filepath.Join(dir, ".gitignore"))
+			require.NoError(t, readErr)
+			assert.Equal(t, ".env\n", string(ignoreData))
 		})
 	}
 }
@@ -402,4 +417,64 @@ func TestSetupYes_Plaintext(t *testing.T) {
 	assert.Contains(t, string(stdout), "Next steps:")
 	// The wizard notice is not for --yes.
 	assert.NotContains(t, string(stderr), "guided setup wizard")
+}
+
+func TestSetupYes_SDKKeyFromEnvVar(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{
+		"package.json":      `{"name":"app"}`,
+		"package-lock.json": "{}",
+		"index.js":          "console.log('hi')\n",
+		".env":              "PORT=3000\nLAUNCHDARKLY_SDK_KEY=sdk-old-value-0000\nDEBUG=1\n",
+		".gitignore":        "node_modules\n.env\n",
+	})
+	const fromEnv = "sdk-from-the-env-var-9876"
+	t.Setenv("LAUNCHDARKLY_SDK_KEY", fromEnv)
+
+	res, out, err := runYes(t, newYesAPI().clients(&recordingInstaller{}), "--path", dir)
+
+	require.NoError(t, err, string(out))
+	assert.NotContains(t, string(out), fromEnv)
+	assert.NotContains(t, string(out), yesSDKKey)
+	require.NotNil(t, res.EnvFile)
+	assert.Equal(t, "env", res.EnvFile.Source)
+	assert.Equal(t, "sdk-****9876", res.EnvFile.SDKKey)
+	assert.False(t, res.EnvFile.GitignoreUpdated)
+
+	envData, err := os.ReadFile(filepath.Join(dir, ".env"))
+	require.NoError(t, err)
+	assert.Equal(t, "PORT=3000\nLAUNCHDARKLY_SDK_KEY="+fromEnv+"\nDEBUG=1\n", string(envData))
+	ignoreData, err := os.ReadFile(filepath.Join(dir, ".gitignore"))
+	require.NoError(t, err)
+	assert.Equal(t, "node_modules\n.env\n", string(ignoreData), "no second .env entry")
+	// The init code uses the key from the variable too.
+	entry, err := os.ReadFile(filepath.Join(dir, "index.js"))
+	require.NoError(t, err)
+	assert.Contains(t, string(entry), fromEnv)
+}
+
+func TestSetupYes_SnippetMasksKeys(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{"go.mod": "module example.com/app\n", "main.go": "package main\n"})
+
+	res, out, err := runYes(t, newYesAPI().clients(&recordingInstaller{}), "--path", dir)
+
+	require.NoError(t, err, string(out))
+	require.NotEmpty(t, res.Init.Snippet)
+	assert.Contains(t, res.Init.Snippet, "sdk-****-key")
+	assert.NotContains(t, string(out), yesSDKKey)
+}
+
+func TestSetupYes_Plaintext_MasksKey(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{"go.mod": "module example.com/app\n", "main.go": "package main\n"})
+	args := []string{"setup", "--yes", "--access-token", yesToken, "--base-uri", yesBaseURI, "--path", dir}
+
+	stdout, stderr, err := cmd.CallCmdCapturingStderr(t, newYesAPI().clients(&recordingInstaller{}),
+		analytics.NoopClientFn{}.Tracker(), args)
+
+	require.NoError(t, err)
+	assert.Contains(t, string(stdout), "SDK key: LAUNCHDARKLY_SDK_KEY=sdk-****-key in "+filepath.Join(dir, ".env"))
+	assert.NotContains(t, string(stdout), yesSDKKey)
+	assert.NotContains(t, string(stderr), yesSDKKey)
 }

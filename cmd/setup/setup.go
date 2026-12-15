@@ -41,14 +41,19 @@ script, in CI, or from a coding agent. It does these steps in order:
 
   1. Detect the language, the SDK, and the package manager of the project.
   2. Choose the project and the environment.
-  3. Install the SDK package.
-  4. Create the flag "my-new-flag". If the flag exists, setup uses it.
-  5. Write the SDK initialization code into the entry file.
+  3. Write the SDK key to .env as LAUNCHDARKLY_SDK_KEY, and add .env to
+     .gitignore.
+  4. Install the SDK package.
+  5. Create the flag "my-new-flag". If the flag exists, setup uses it.
+  6. Write the SDK initialization code into the entry file.
 
 If you do not give --project, setup uses the only project, or the project
 "default". If you do not give --environment, setup uses the only environment,
 or the environment "test". If the project does not show which package manager
 it uses, setup stops and lists the values for --package-manager.
+
+If the environment variable LAUNCHDARKLY_SDK_KEY is set, setup uses its value
+as the SDK key. The output never shows the key, only a masked form.
 
 When stdout is not a terminal, the output is JSON. You can run setup --yes
 again. It skips the steps that are complete.

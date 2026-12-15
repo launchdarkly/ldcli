@@ -41,8 +41,8 @@ type yesPins struct {
 	packageManager string
 }
 
-// YesResult is the JSON output of `setup --yes`. Only init.snippet can hold an
-// SDK credential, as it does in the output of `setup init`.
+// YesResult is the JSON output of `setup --yes`. It never holds the SDK key or
+// the mobile key. The output masks them, also in init.snippet.
 type YesResult struct {
 	Project        string               `json:"project"`
 	Environment    string               `json:"environment"`
@@ -51,6 +51,7 @@ type YesResult struct {
 	Install        *setup.InstallResult `json:"install"`
 	FlagKey        string               `json:"flag_key"`
 	Init           *setup.InitResult    `json:"init"`
+	EnvFile        *EnvFileResult       `json:"env_file"`
 	// NextSteps lists what the user or the agent must still do by hand.
 	NextSteps []string `json:"next_steps"`
 	// Success is false when a step failed. The command then exits with an error
@@ -138,6 +139,11 @@ func runSetupYes(cmd *cobra.Command, svc setup.Service) error {
 			fmt.Sprintf("cannot read the SDK keys of environment %q in project %q: %s", env, project, err),
 			err)
 	}
+	keySource := "api"
+	if fromEnv := strings.TrimSpace(os.Getenv(sdkKeyEnvVar)); fromEnv != "" {
+		keys.SDKKey = fromEnv
+		keySource = "env"
+	}
 
 	res := YesResult{
 		Project:        project,
@@ -145,6 +151,15 @@ func runSetupYes(cmd *cobra.Command, svc setup.Service) error {
 		Detect:         detection,
 		PackageManager: detection.PackageManager,
 		Success:        true,
+	}
+
+	// Write the key before the install, so that a failed install still leaves it.
+	if keys.SDKKey != "" {
+		envFile, err := saveSDKKey(pins.dir, keys.SDKKey, keySource)
+		if err != nil {
+			return err
+		}
+		res.EnvFile = envFile
 	}
 
 	install, err := svc.Install(pins.dir, detection)
@@ -191,6 +206,8 @@ func runSetupYes(cmd *cobra.Command, svc setup.Service) error {
 	if err != nil {
 		return fmt.Errorf("cannot write the initialization code: %w", err)
 	}
+	// The snippet has the keys in it. The output must not show them.
+	initRes.Snippet = maskSecrets(initRes.Snippet, keys.SDKKey, keys.MobileKey)
 	res.Init = initRes
 	switch {
 	case initRes.Success && !initRes.AlreadyInitialized && !detection.EntryPointExists:
@@ -198,8 +215,9 @@ func runSetupYes(cmd *cobra.Command, svc setup.Service) error {
 			"Setup found no entry file and created %s. Make sure that your app loads this file.", initRes.FilePath))
 	case !initRes.Success && initRes.Snippet != "":
 		res.NextSteps = append(res.NextSteps, fmt.Sprintf(
-			"Add the initialization snippet in the output (init.snippet in JSON) to %s. %s",
-			initRes.FilePath, initRes.DocsURL))
+			"Add the initialization snippet in the output (init.snippet in JSON) to %s. "+
+				"The output masks the keys. Use the SDK key from %s in %s. %s",
+			initRes.FilePath, sdkKeyEnvVar, envFileName, initRes.DocsURL))
 	case !initRes.Success:
 		res.NextSteps = append(res.NextSteps, "Add the SDK initialization code by hand. "+initRes.DocsURL)
 	}
@@ -214,6 +232,27 @@ func runSetupYes(cmd *cobra.Command, svc setup.Service) error {
 		return errors.NewError("setup did not finish: the SDK install failed. Read the next steps above")
 	}
 	return nil
+}
+
+// saveSDKKey writes the SDK key to dir/.env and makes sure that .gitignore lists
+// .env. The result holds only the masked key.
+func saveSDKKey(dir, key, source string) (*EnvFileResult, error) {
+	envPath, err := writeSDKKeyToEnvFile(dir, key)
+	if err != nil {
+		return nil, fmt.Errorf("cannot write %s to %s: %w", sdkKeyEnvVar, envPath, err)
+	}
+	ignorePath, updated, err := ensureEnvFileIgnored(dir)
+	if err != nil {
+		return nil, fmt.Errorf("cannot add %s to %s: %w", envFileName, ignorePath, err)
+	}
+	return &EnvFileResult{
+		Path:             envPath,
+		Variable:         sdkKeyEnvVar,
+		SDKKey:           maskKey(key),
+		Source:           source,
+		Gitignore:        ignorePath,
+		GitignoreUpdated: updated,
+	}, nil
 }
 
 // detectForYes detects the project and applies the --sdk-id and
@@ -370,6 +409,9 @@ func writeYesPlaintext(out io.Writer, res YesResult) {
 		fmt.Fprintf(out, "Initialization: add this code to %s:\n\n%s\n\n", res.Init.FilePath, res.Init.Snippet)
 	default:
 		fmt.Fprintf(out, "Initialization: manual\n")
+	}
+	if res.EnvFile != nil {
+		fmt.Fprintf(out, "SDK key: %s=%s in %s\n", res.EnvFile.Variable, res.EnvFile.SDKKey, res.EnvFile.Path)
 	}
 	if len(res.NextSteps) > 0 {
 		fmt.Fprintln(out, "Next steps:")
