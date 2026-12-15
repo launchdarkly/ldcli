@@ -205,6 +205,11 @@ func (c *Client) SendSignupCompletedEvent(newAccount bool) {
 	)
 }
 
+// SendClaimCompletedEvent tracks a claim of a pending account.
+func (c *Client) SendClaimCompletedEvent() {
+	c.sendEvent("CLI Claim Completed", map[string]interface{}{}, nil)
+}
+
 func (c *Client) SendDevServerUIEvent(name string, properties map[string]interface{}) {
 	if !c.reserveUIAnalyticsSlot() {
 		return

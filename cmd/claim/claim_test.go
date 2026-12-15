@@ -1,0 +1,291 @@
+package claim
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/spf13/viper"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+
+	"github.com/launchdarkly/ldcli/cmd/cliflags"
+	signupcmd "github.com/launchdarkly/ldcli/cmd/signup"
+	"github.com/launchdarkly/ldcli/internal/analytics"
+	"github.com/launchdarkly/ldcli/internal/signup"
+)
+
+const (
+	baseURI      = "https://app.example.com"
+	email        = "dev@example.com"
+	pendingToken = "api-pending"
+)
+
+type harness struct {
+	client   *signup.MockClient
+	tracker  *analytics.MockTracker
+	token    string
+	stdin    string
+	terminal bool
+	output   string
+	setToken string
+}
+
+type result struct {
+	stdout string
+	stderr string
+	err    error
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	t.Setenv("LD_ACCESS_TOKEN", "")
+	client := &signup.MockClient{}
+	client.Test(t)
+	tracker := &analytics.MockTracker{}
+	tracker.On("sendEvent", mock.Anything, mock.Anything)
+
+	return &harness{client: client, tracker: tracker, output: "plaintext", setToken: pendingToken}
+}
+
+func (h *harness) run(t *testing.T, args ...string) result {
+	t.Helper()
+	viper.Set(cliflags.BaseURIFlag, baseURI)
+	viper.Set(cliflags.OutputFlag, h.output)
+	if h.setToken != "" {
+		viper.Set(cliflags.AccessTokenFlag, h.setToken)
+	}
+
+	cmd := newClaimCmd(signupcmd.Deps{
+		Client:          h.client,
+		TrackerFn:       func(string, string, bool) analytics.Tracker { return h.tracker },
+		OpenURL:         func(string) error { t.Fatal("claim must not open the browser"); return nil },
+		Stdin:           strings.NewReader(h.stdin),
+		StdinIsTerminal: func() bool { return h.terminal },
+		DeviceName:      func() string { return "laptop" },
+		WriteToken:      func(token string) error { h.token = token; return nil },
+	})
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs(args)
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+	err := cmd.Execute()
+	h.client.AssertExpectations(t)
+
+	return result{stdout: stdout.String(), stderr: stderr.String(), err: err}
+}
+
+func (h *harness) events() []string {
+	var names []string
+	for _, c := range h.tracker.Calls {
+		if name := c.Arguments.String(0); strings.HasPrefix(name, "CLI Claim") {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+var claimedAccount = signup.Account{
+	AccessToken:      "api-claimed",
+	AccountID:        "acct-1",
+	ProjectKey:       "default",
+	Environments:     []signup.Environment{{Key: "test"}, {Key: "production"}},
+	PasswordResetURL: "https://app.example.com/reset/abc",
+}
+
+func startInput() signup.ClaimStartInput {
+	return signup.ClaimStartInput{Email: email, DeviceName: "laptop"}
+}
+
+func verifyInput(code string) signup.ClaimVerifyInput {
+	return signup.ClaimVerifyInput{Email: email, Code: code, DeviceName: "laptop"}
+}
+
+func TestClaimHelp(t *testing.T) {
+	cmd := NewClaimCmd(analytics.NoopClientFn{}.Tracker(), &signup.MockClient{})
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"--help"})
+
+	require.NoError(t, cmd.Execute())
+	assert.Equal(t, "claim", cmd.Use)
+	assert.Equal(t, "Claim a pending LaunchDarkly account", cmd.Short)
+	assert.Contains(t, out.String(), "--email")
+	assert.Contains(t, out.String(), "--code")
+	assert.Contains(t, out.String(), "ldcli claim --email <address> --code <code>")
+	assert.Contains(t, out.String(), "claim link")
+}
+
+func TestClaimNeedsEmail(t *testing.T) {
+	h := newHarness(t)
+
+	r := h.run(t)
+
+	assert.ErrorContains(t, r.err, `required flag(s) "email" not set`)
+}
+
+func TestClaimNeedsToken(t *testing.T) {
+	h := newHarness(t)
+	h.setToken = ""
+
+	r := h.run(t, "--email", email)
+
+	require.Error(t, r.err)
+	assert.Contains(t, r.err.Error(), "No access token is set")
+	assert.Contains(t, r.err.Error(), "ldcli signup")
+	h.client.AssertNotCalled(t, "ClaimStart", mock.Anything, mock.Anything, mock.Anything)
+}
+
+func TestClaimStart(t *testing.T) {
+	t.Run("sends the code with the pending token and exits", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimStart", baseURI, pendingToken, startInput()).Return(nil).Once()
+
+		r := h.run(t, "--email", email)
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stdout, "Code sent.")
+		assert.Contains(t, r.stdout, "ldcli claim --email dev@example.com --code <code>")
+		assert.Empty(t, h.token)
+		h.client.AssertNotCalled(t, "ClaimVerify", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("writes JSON when the output is json", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("ClaimStart", baseURI, pendingToken, startInput()).Return(nil).Once()
+
+		r := h.run(t, "--email", email)
+
+		require.NoError(t, r.err)
+		assert.JSONEq(t, `{"status":"code_sent","email":"dev@example.com","nextCommand":"ldcli claim --email dev@example.com --code <code>"}`, r.stdout)
+	})
+
+	t.Run("asks for the code when stdin is a terminal", func(t *testing.T) {
+		h := newHarness(t)
+		h.terminal = true
+		h.stdin = "654321\n"
+		h.client.On("ClaimStart", baseURI, pendingToken, startInput()).Return(nil).Once()
+		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("654321")).Return(claimedAccount, nil).Once()
+
+		r := h.run(t, "--email", email)
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stderr, "Enter the code:")
+		assert.Equal(t, "api-claimed", h.token)
+		assert.Equal(t, []string{"CLI Claim Completed"}, h.events())
+	})
+
+	t.Run("tells the user to open the claim link when the server returns 404", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimStart", baseURI, pendingToken, startInput()).Return(signup.ErrNotAvailable).Once()
+
+		r := h.run(t, "--email", email)
+
+		assert.ErrorContains(t, r.err, "Open the claim link")
+	})
+
+	t.Run("explains a token that the server does not accept", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimStart", baseURI, pendingToken, startInput()).
+			Return(&signup.APIError{StatusCode: 401, Code: "unauthorized", Message: "Invalid token"}).Once()
+
+		r := h.run(t, "--email", email)
+
+		assert.ErrorContains(t, r.err, "LaunchDarkly did not accept the access token.")
+	})
+}
+
+func TestClaimVerify(t *testing.T) {
+	t.Run("replaces the token and shows the account", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("123456")).Return(claimedAccount, nil).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		require.NoError(t, r.err)
+		assert.Equal(t, "api-claimed", h.token)
+		assert.Contains(t, r.stdout, "You claimed the account")
+		assert.Contains(t, r.stdout, "replaced the access token")
+		assert.Contains(t, r.stdout, "Account ID: acct-1")
+		assert.Contains(t, r.stdout, "https://app.example.com/reset/abc")
+		assert.NotContains(t, r.stdout, "api-claimed")
+		assert.Empty(t, r.stderr)
+		assert.Equal(t, []string{"CLI Claim Completed"}, h.events())
+		h.client.AssertNotCalled(t, "ClaimStart", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("writes JSON with no token in it", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("123456")).Return(claimedAccount, nil).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		require.NoError(t, r.err)
+		assert.JSONEq(t, `{
+			"status": "claimed",
+			"accountId": "acct-1",
+			"projectKey": "default",
+			"environments": [{"key": "test"}, {"key": "production"}],
+			"passwordResetUrl": "https://app.example.com/reset/abc",
+			"tokenWritten": true
+		}`, r.stdout)
+	})
+
+	t.Run("warns when LD_ACCESS_TOKEN hides the new token", func(t *testing.T) {
+		h := newHarness(t)
+		t.Setenv("LD_ACCESS_TOKEN", pendingToken)
+		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("123456")).Return(claimedAccount, nil).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stderr, "Warning: LD_ACCESS_TOKEN sets the old access token")
+	})
+
+	t.Run("points to login when somebody claimed the account already", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("123456")).
+			Return(signup.Account{}, &signup.APIError{StatusCode: 409, Code: signup.CodeAlreadyClaimed}).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		require.Error(t, r.err)
+		assert.Contains(t, r.err.Error(), "Somebody claimed this account already.")
+		assert.Contains(t, r.err.Error(), "ldcli login")
+		assert.Empty(t, h.token)
+	})
+
+	t.Run("explains an expired pending account", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("123456")).
+			Return(signup.Account{}, &signup.APIError{StatusCode: 410, Code: signup.CodePendingExpired}).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		require.Error(t, r.err)
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(r.err.Error()), &out))
+		assert.Equal(t, "pending_account_expired", out["code"])
+		assert.Contains(t, out["message"], "expired")
+	})
+
+	t.Run("shows the server error for a wrong code", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("000000")).
+			Return(signup.Account{}, &signup.APIError{StatusCode: 400, Code: "invalid_code", Message: "The code is not correct."}).Once()
+
+		r := h.run(t, "--email", email, "--code", "000000")
+
+		assert.EqualError(t, r.err, "The code is not correct. (code: invalid_code)")
+		assert.Empty(t, h.events())
+	})
+}

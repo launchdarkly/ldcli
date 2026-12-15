@@ -109,9 +109,9 @@ LaunchDarkly CLI commands:
 
 ### Signup Commands
 
-The `signup` command creates a new LaunchDarkly account. With no flags, it opens the signup page in your browser.
+The `signup` command creates a new LaunchDarkly account. An agent can run it for you. You can sign up with your email address, or the agent can create a pending account with no email address.
 
-To sign up from the terminal, give your email address. An agent can run these steps for you:
+To sign up with your email address, run these steps:
 
 ```sh-session
 # Step 1: LaunchDarkly sends a six-digit code to the email address.
@@ -127,7 +127,29 @@ If stdin is a terminal, step 1 asks for the code and then does step 2.
 
 If your email domain matches an existing account, step 2 creates nothing. It shows a link to join that account. To create a new account, run step 2 again with `--new-account`.
 
-If an access token is already set, `signup --email` stops and tells you to run `ldcli login`. If the server does not support signup from the terminal, step 1 opens the signup page in your browser.
+To create a pending account, run `signup` with no flags:
+
+```sh-session
+ldcli signup
+```
+
+A pending account has no email address and is on the Developer plan. The command writes its access token to the configuration file. It shows an SDK key, a claim link, and an expiry date.
+
+LaunchDarkly deletes a pending account at the expiry date, 7 days after creation, unless somebody claims it. Then the SDK key stops working, and your app gets the default values in your code.
+
+To claim a pending account from the terminal, run these steps. The command uses the access token of the pending account.
+
+```sh-session
+# Step 1: LaunchDarkly sends a six-digit code to the email address.
+ldcli claim --email dev@example.com
+
+# Step 2: Give the code. You become the Owner, and the trial starts.
+ldcli claim --email dev@example.com --code 123456
+```
+
+Step 2 replaces the access token in the configuration file with a new token. The SDK keys do not change. You can also claim the account in your browser with the claim link. Then run `ldcli login` to get a new access token.
+
+If an access token is already set, `signup` stops and tells you to run `ldcli login`. If the server does not support signup from the terminal, `signup` opens the signup page in your browser.
 
 ### Observability Commands
 

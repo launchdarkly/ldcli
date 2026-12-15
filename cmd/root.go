@@ -18,6 +18,7 @@ import (
 
 	cmdAnalytics "github.com/launchdarkly/ldcli/cmd/analytics"
 	awsdevopsagentcmd "github.com/launchdarkly/ldcli/cmd/aws_devops_agent"
+	claimcmd "github.com/launchdarkly/ldcli/cmd/claim"
 	"github.com/launchdarkly/ldcli/cmd/cliflags"
 	configcmd "github.com/launchdarkly/ldcli/cmd/config"
 	devcmd "github.com/launchdarkly/ldcli/cmd/dev_server"
@@ -120,6 +121,7 @@ func forceTTYDefaultOutput(getenv func(string) string) bool {
 // LaunchDarkly API and so don't require --access-token.
 var authExemptCommands = map[string]bool{
 	"aws-devops-agent": true,
+	"claim":            true,
 	"completion":       true,
 	"config":           true,
 	"help":             true,
@@ -312,6 +314,7 @@ func NewRootCommand(
 		signupClient = signup.NewClient(clients.ResourcesClient)
 	}
 	cmd.AddCommand(signupcmd.NewSignupCmd(analyticsTrackerFn, signupClient))
+	cmd.AddCommand(claimcmd.NewClaimCmd(analyticsTrackerFn, signupClient))
 	cmd.AddCommand(resourcecmd.NewResourcesCmd())
 	cmd.AddCommand(devcmd.NewDevServerCmd(clients.ResourcesClient, analyticsTrackerFn, clients.DevClient))
 	cmd.AddCommand(awsdevopsagentcmd.NewAWSDevOpsAgentCmd(analyticsTrackerFn))

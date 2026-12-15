@@ -20,3 +20,21 @@ func (c *MockClient) Verify(baseURI string, input VerifyInput) (VerifyResult, er
 
 	return args.Get(0).(VerifyResult), args.Error(1)
 }
+
+func (c *MockClient) CreatePending(baseURI string, input PendingInput) (PendingAccount, error) {
+	args := c.Called(baseURI, input)
+
+	return args.Get(0).(PendingAccount), args.Error(1)
+}
+
+func (c *MockClient) ClaimStart(baseURI, accessToken string, input ClaimStartInput) error {
+	args := c.Called(baseURI, accessToken, input)
+
+	return args.Error(0)
+}
+
+func (c *MockClient) ClaimVerify(baseURI, accessToken string, input ClaimVerifyInput) (Account, error) {
+	args := c.Called(baseURI, accessToken, input)
+
+	return args.Get(0).(Account), args.Error(1)
+}

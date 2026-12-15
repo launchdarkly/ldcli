@@ -58,14 +58,14 @@ func (h *harness) run(t *testing.T, args ...string) result {
 		viper.Set(cliflags.AccessTokenFlag, h.setToken)
 	}
 
-	cmd := newSignupCmd(deps{
-		client:          h.client,
-		trackerFn:       func(string, string, bool) analytics.Tracker { return h.tracker },
-		openURL:         func(u string) error { h.opened = append(h.opened, u); return nil },
-		stdin:           strings.NewReader(h.stdin),
-		stdinIsTerminal: func() bool { return h.terminal },
-		deviceName:      func() string { return "laptop" },
-		writeToken:      func(token string) error { h.token = token; return nil },
+	cmd := newSignupCmd(Deps{
+		Client:          h.client,
+		TrackerFn:       func(string, string, bool) analytics.Tracker { return h.tracker },
+		OpenURL:         func(u string) error { h.opened = append(h.opened, u); return nil },
+		Stdin:           strings.NewReader(h.stdin),
+		StdinIsTerminal: func() bool { return h.terminal },
+		DeviceName:      func() string { return "laptop" },
+		WriteToken:      func(token string) error { h.token = token; return nil },
 	})
 	var stdout, stderr bytes.Buffer
 	cmd.SetOut(&stdout)
@@ -120,18 +120,106 @@ func TestSignupHelp(t *testing.T) {
 	assert.Contains(t, out.String(), "--code")
 	assert.Contains(t, out.String(), "--new-account")
 	assert.Contains(t, out.String(), "ldcli signup --email <address> --code <code>")
+	assert.Contains(t, out.String(), "ldcli claim --email <address>")
 }
 
-func TestSignupNoFlags(t *testing.T) {
-	h := newHarness(t)
+var pendingAccount = signup.PendingAccount{
+	AccessToken: "api-pending",
+	SDKKey:      "sdk-123",
+	ClaimURL:    "https://app.example.com/claim/tok",
+	ExpiresAt:   "2026-12-22T10:00:00Z",
+}
 
-	r := h.run(t)
+func TestSignupPending(t *testing.T) {
+	t.Run("creates a pending account and writes the token", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("CreatePending", baseURI, signup.PendingInput{DeviceName: "laptop"}).Return(pendingAccount, nil).Once()
 
-	require.NoError(t, r.err)
-	assert.Equal(t, []string{baseURI + "/signup"}, h.opened)
-	assert.Contains(t, r.stdout, "Opening your browser to https://app.example.com/signup")
-	assert.Equal(t, []string{"CLI Signup Started"}, h.events())
-	h.client.AssertNotCalled(t, "Start", mock.Anything, mock.Anything)
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		assert.Equal(t, "api-pending", h.token)
+		assert.Contains(t, r.stdout, "LaunchDarkly created a pending account.")
+		assert.Contains(t, r.stdout, "SDK key: sdk-123")
+		assert.Contains(t, r.stdout, "Claim link: https://app.example.com/claim/tok")
+		assert.Contains(t, r.stdout, "Expires: 2026-12-22 10:00 UTC")
+		assert.Contains(t, r.stdout, "LaunchDarkly deletes this account on 2026-12-22 10:00 UTC unless somebody claims it.")
+		assert.Contains(t, r.stdout, "default values in your code")
+		assert.Contains(t, r.stdout, "ldcli claim --email <address>")
+		assert.NotContains(t, r.stdout, "api-pending")
+		assert.Empty(t, h.opened)
+		assert.Equal(t, []string{"CLI Signup Started"}, h.events())
+		started := h.tracker.Calls[len(h.tracker.Calls)-1]
+		assert.Equal(t, "pending", started.Arguments.Get(1).(map[string]interface{})["method"])
+	})
+
+	t.Run("writes JSON with no token in it", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("CreatePending", baseURI, signup.PendingInput{DeviceName: "laptop"}).Return(pendingAccount, nil).Once()
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(r.stdout), &out))
+		assert.Equal(t, "pending", out["status"])
+		assert.Equal(t, "sdk-123", out["sdkKey"])
+		assert.Equal(t, "https://app.example.com/claim/tok", out["claimUrl"])
+		assert.Equal(t, "2026-12-22T10:00:00Z", out["expiresAt"])
+		assert.Equal(t, "ldcli claim --email <address>", out["nextCommand"])
+		assert.Contains(t, out["warning"], "deletes this account")
+		assert.NotContains(t, r.stdout, "api-pending")
+	})
+
+	t.Run("shows an expiry that is not RFC 3339 as it is", func(t *testing.T) {
+		h := newHarness(t)
+		odd := pendingAccount
+		odd.ExpiresAt = "in 7 days"
+		h.client.On("CreatePending", baseURI, mock.Anything).Return(odd, nil).Once()
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stdout, "Expires: in 7 days")
+	})
+
+	t.Run("opens the browser when the server returns 404", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("CreatePending", baseURI, mock.Anything).Return(signup.PendingAccount{}, signup.ErrNotAvailable).Once()
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		assert.Equal(t, []string{baseURI + "/signup"}, h.opened)
+		assert.Contains(t, r.stderr, "Pending accounts are not available on this server.")
+		assert.Contains(t, r.stdout, "Opening your browser to https://app.example.com/signup")
+		assert.Empty(t, h.token)
+		assert.Equal(t, []string{"CLI Signup Started"}, h.events())
+	})
+
+	t.Run("refuses when an access token is set", func(t *testing.T) {
+		h := newHarness(t)
+		h.setToken = "existing-token"
+
+		r := h.run(t)
+
+		require.Error(t, r.err)
+		assert.Contains(t, r.err.Error(), "An access token is already set")
+		assert.Contains(t, r.err.Error(), "ldcli login")
+		h.client.AssertNotCalled(t, "CreatePending", mock.Anything, mock.Anything)
+	})
+
+	t.Run("shows the server error", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("CreatePending", baseURI, mock.Anything).
+			Return(signup.PendingAccount{}, &signup.APIError{StatusCode: 429, Code: "rate_limited", Message: "Too many requests"}).Once()
+
+		r := h.run(t)
+
+		assert.EqualError(t, r.err, "Too many requests (code: rate_limited)")
+		assert.Empty(t, h.token)
+	})
 }
 
 func TestSignupCodeWithoutEmail(t *testing.T) {
@@ -368,7 +456,7 @@ func TestSignupVerify(t *testing.T) {
 
 		r := h.run(t, "--email", email, "--code", "123456")
 
-		assert.ErrorContains(t, r.err, "Run `ldcli signup` with no flags")
+		assert.ErrorContains(t, r.err, "Open the signup page in your browser")
 		assert.Empty(t, h.opened)
 	})
 }

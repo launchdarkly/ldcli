@@ -1,7 +1,9 @@
-// Package signup calls the LaunchDarkly routes that create an account from the CLI.
+// Package signup calls the LaunchDarkly routes that create and claim an account from the CLI.
 //
-// The routes are unauthenticated. The server returns 404 for them while the
-// enable-cli-signup flag is off, or when the server is older than the routes.
+// The signup and pending-account routes are unauthenticated. The claim routes
+// use the access token of the pending account. The server returns 404 for the
+// routes while their flag (enable-cli-signup or enable-cli-pending-accounts) is
+// off, or when the server is older than the routes.
 package signup
 
 import (
@@ -16,8 +18,11 @@ import (
 
 // Paths of the CLI signup routes, relative to the base URI.
 const (
-	StartPath  = "/internal/account/cli-signup"
-	VerifyPath = "/internal/account/cli-signup/verify"
+	StartPath       = "/internal/account/cli-signup"
+	VerifyPath      = "/internal/account/cli-signup/verify"
+	PendingPath     = "/internal/account/cli-pending"
+	ClaimStartPath  = "/internal/account/cli-claim"
+	ClaimVerifyPath = "/internal/account/cli-claim/verify"
 )
 
 // Error codes that the verify route can return. The CLI gives a next step for each one.
@@ -29,6 +34,10 @@ const (
 	CodeTrialLimit = "trial_limit_reached"
 	// CodeAccountExists means that the email address already has an account.
 	CodeAccountExists = "account_exists"
+	// CodeAlreadyClaimed means that somebody claimed the pending account already.
+	CodeAlreadyClaimed = "already_claimed"
+	// CodePendingExpired means that the pending account expired.
+	CodePendingExpired = "pending_account_expired"
 )
 
 // ErrNotAvailable means that the server does not have the CLI signup routes,
@@ -71,6 +80,33 @@ type VerifyResult struct {
 	JoinURL string
 }
 
+// PendingInput is the body of the pending-account request.
+type PendingInput struct {
+	DeviceName string `json:"deviceName"`
+}
+
+// PendingAccount is the result of a pending-account request.
+type PendingAccount struct {
+	AccessToken string `json:"accessToken"`
+	SDKKey      string `json:"sdkKey"`
+	ClaimURL    string `json:"claimUrl"`
+	// ExpiresAt is an RFC 3339 time. LaunchDarkly deletes the account then unless somebody claims it.
+	ExpiresAt string `json:"expiresAt"`
+}
+
+// ClaimStartInput is the body of the claim start request.
+type ClaimStartInput struct {
+	Email      string `json:"email"`
+	DeviceName string `json:"deviceName"`
+}
+
+// ClaimVerifyInput is the body of the claim verify request.
+type ClaimVerifyInput struct {
+	Email      string `json:"email"`
+	Code       string `json:"code"`
+	DeviceName string `json:"deviceName"`
+}
+
 // APIError is an error response from a CLI signup route.
 type APIError struct {
 	StatusCode int
@@ -90,20 +126,28 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("the server returned status %d", e.StatusCode)
 }
 
-// Client calls the CLI signup routes. Stage 2 (pending accounts and claims) can add methods here.
+// Client calls the CLI signup and claim routes.
 type Client interface {
 	// Start asks the server to send a six-digit code to the email address.
 	Start(baseURI string, input StartInput) error
 	// Verify sends the code. If the code is correct, the server creates the account.
 	Verify(baseURI string, input VerifyInput) (VerifyResult, error)
+	// CreatePending creates a pending account with no email address.
+	CreatePending(baseURI string, input PendingInput) (PendingAccount, error)
+	// ClaimStart asks the server to send a six-digit code to the email address.
+	// The access token is the token of the pending account.
+	ClaimStart(baseURI, accessToken string, input ClaimStartInput) error
+	// ClaimVerify sends the code. If the code is correct, the person with the
+	// email address owns the account, and the server returns a new access token.
+	ClaimVerify(baseURI, accessToken string, input ClaimVerifyInput) (Account, error)
 }
 
 type client struct {
-	http resources.UnauthenticatedClient
+	http resources.Client
 }
 
 // NewClient returns a Client that sends requests with the given HTTP client.
-func NewClient(httpClient resources.UnauthenticatedClient) Client {
+func NewClient(httpClient resources.Client) Client {
 	return client{http: httpClient}
 }
 
@@ -140,7 +184,51 @@ func (c client) Verify(baseURI string, input VerifyInput) (VerifyResult, error) 
 	return VerifyResult{}, stderrors.New("the signup response has no access token")
 }
 
+func (c client) CreatePending(baseURI string, input PendingInput) (PendingAccount, error) {
+	body, err := c.post(baseURI, PendingPath, input)
+	if err != nil {
+		return PendingAccount{}, err
+	}
+
+	var res PendingAccount
+	if err := json.Unmarshal(body, &res); err != nil {
+		return PendingAccount{}, fmt.Errorf("could not read the pending account response: %w", err)
+	}
+	if res.AccessToken == "" {
+		return PendingAccount{}, stderrors.New("the pending account response has no access token")
+	}
+
+	return res, nil
+}
+
+func (c client) ClaimStart(baseURI, accessToken string, input ClaimStartInput) error {
+	_, err := c.postWithToken(baseURI, ClaimStartPath, accessToken, input)
+	return err
+}
+
+func (c client) ClaimVerify(baseURI, accessToken string, input ClaimVerifyInput) (Account, error) {
+	body, err := c.postWithToken(baseURI, ClaimVerifyPath, accessToken, input)
+	if err != nil {
+		return Account{}, err
+	}
+
+	var res Account
+	if err := json.Unmarshal(body, &res); err != nil {
+		return Account{}, fmt.Errorf("could not read the claim response: %w", err)
+	}
+	if res.AccessToken == "" {
+		return Account{}, stderrors.New("the claim response has no access token")
+	}
+
+	return res, nil
+}
+
 func (c client) post(baseURI, path string, input interface{}) ([]byte, error) {
+	return c.postWithToken(baseURI, path, "", input)
+}
+
+// postWithToken sends a POST request. If accessToken is empty, the request has no authorization.
+func (c client) postWithToken(baseURI, path, accessToken string, input interface{}) ([]byte, error) {
 	endpoint, err := url.JoinPath(baseURI, path)
 	if err != nil {
 		return nil, fmt.Errorf("could not make the signup URL: %w", err)
@@ -150,7 +238,7 @@ func (c client) post(baseURI, path string, input interface{}) ([]byte, error) {
 		return nil, err
 	}
 
-	body, err := c.http.MakeUnauthenticatedRequest(http.MethodPost, endpoint, data)
+	body, err := c.http.MakeRequest(accessToken, http.MethodPost, endpoint, "application/json", nil, data, false)
 	if err != nil {
 		return nil, toAPIError(err)
 	}

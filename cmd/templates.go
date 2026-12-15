@@ -18,6 +18,7 @@ Commands:
   {{rpad "completion" 29}} Enable command autocompletion within supported shells
   {{rpad "login" 29}} Log in to your LaunchDarkly account
   {{rpad "signup" 29}} Create a new LaunchDarkly account
+  {{rpad "claim" 29}} Claim a pending LaunchDarkly account
   {{rpad "dev-server" 29}} Run a development server to serve flags locally
   {{rpad "sync" 29}} Synchronize local resources with LaunchDarkly
   {{rpad "aws-devops-agent" 29}} Set up the AWS DevOps Agent in your AWS account

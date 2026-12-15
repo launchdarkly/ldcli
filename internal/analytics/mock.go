@@ -75,6 +75,10 @@ func (m *MockTracker) SendSignupCompletedEvent(newAccount bool) {
 	)
 }
 
+func (m *MockTracker) SendClaimCompletedEvent() {
+	m.sendEvent("CLI Claim Completed", map[string]interface{}{})
+}
+
 func (m *MockTracker) SendDevServerUIEvent(name string, properties map[string]interface{}) {
 	m.sendEvent(name, properties)
 }
