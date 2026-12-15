@@ -593,7 +593,7 @@ func TestSignupVerify(t *testing.T) {
 
 		r := h.run(t, "--email", email, "--code", "000000")
 
-		assert.EqualError(t, r.err, "Maximum verification attempts exceeded. Please request a new code. To get a new code, run: ldcli signup --email dev@example.com")
+		assert.EqualError(t, r.err, "Maximum verification attempts exceeded. To get a new code, run: ldcli signup --email dev@example.com")
 	})
 
 	t.Run("tells the user to get a new code for an expired code", func(t *testing.T) {
@@ -608,6 +608,7 @@ func TestSignupVerify(t *testing.T) {
 		var out map[string]interface{}
 		require.NoError(t, json.Unmarshal([]byte(r.err.Error()), &out))
 		assert.Equal(t, "ldcli signup --email dev@example.com", out["nextCommand"])
+		assert.Equal(t, "Verification code has expired. To get a new code, run: ldcli signup --email dev@example.com", out["message"])
 		assert.NotContains(t, out, "attemptsRemaining")
 	})
 
@@ -663,7 +664,21 @@ func TestSignupVerify(t *testing.T) {
 
 		r := h.run(t, "--email", email, "--code", "123456")
 
-		assert.ErrorContains(t, r.err, "too many signup requests")
+		assert.EqualError(t, r.err, "LaunchDarkly got too many verify requests from this network. "+
+			"Too many wrong codes from one network cause a short lockout. Wait one minute, then try again.")
+	})
+
+	t.Run("gives the Retry-After seconds for the IP lockout", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("Verify", baseURI, verifyInput("123456", false)).
+			Return(signup.VerifyResult{}, &signup.APIError{StatusCode: 429, Code: signup.CodeRateLimited, RetryAfter: "42"}).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		require.Error(t, r.err)
+		assert.JSONEq(t, `{"code":"rate_limited","message":"LaunchDarkly got too many verify requests from this network. `+
+			`Too many wrong codes from one network cause a short lockout. Try again in 42 seconds.","retryAfter":"42","statusCode":429}`, r.err.Error())
 	})
 
 	t.Run("shows the server message when the token could not be made", func(t *testing.T) {

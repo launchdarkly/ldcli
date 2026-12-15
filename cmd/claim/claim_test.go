@@ -305,7 +305,7 @@ func TestClaimVerify(t *testing.T) {
 
 		r := h.run(t, "--email", email, "--code", "123456")
 
-		assert.EqualError(t, r.err, "Verification code has expired. Please request a new code. To get a new code, run: ldcli claim --email dev@example.com")
+		assert.EqualError(t, r.err, "Verification code has expired. To get a new code, run: ldcli claim --email dev@example.com")
 	})
 
 	t.Run("shows the server message for a 403", func(t *testing.T) {
@@ -334,6 +334,17 @@ func TestClaimServerShapes(t *testing.T) {
 		assert.NotContains(t, r.err.Error(), "deleted it")
 		assert.Contains(t, r.err.Error(), "ldcli config --unset access-token")
 		assert.Contains(t, r.err.Error(), "ldcli signup --email <address>")
+	})
+
+	t.Run("explains the IP lockout at claim verify", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("123456")).
+			Return(signup.Account{}, &signup.APIError{StatusCode: 429, Code: signup.CodeRateLimited}).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		assert.EqualError(t, r.err, "LaunchDarkly got too many verify requests from this network. "+
+			"Too many wrong codes from one network cause a short lockout. Wait one minute, then try again.")
 	})
 
 	t.Run("reads a 410 with no code as expired", func(t *testing.T) {
