@@ -2984,3 +2984,44 @@ func TestPythonAttributeChainsRecordTheConstantsThatTheyRead(t *testing.T) {
 		resolve(`agents[name="S"].instructions`).References, "self reads the field of its class")
 	assert.Empty(t, resolve(`agents[id="c"].instructions`).References, "a chain on another object reads no constant")
 }
+
+// A module that an import statement binds keeps its constants apart from a
+// local function or class of the same name, so prompts.NAME reads the
+// module constant and not the local NAME of a function named prompts. A
+// parameter or a local assignment of the first name of a chain hides the
+// module or the class, so the chain reads no constant.
+func TestPythonAttributeChainsRespectLocalNamesAndModuleBindings(t *testing.T) {
+	bundle := adapter.SourceBundle{
+		Primary: adapter.Document{Path: "app/agents.py", Data: []byte(
+			"from agents import Agent\n" +
+				"def prompts():\n" +
+				"    NAME = \"Local.\"\n" +
+				"    return NAME\n" +
+				"import prompts\n" +
+				"class Prompts:\n" +
+				"    SYSTEM = \"System.\"\n" +
+				"a = Agent(name=\"A\", instructions=f\"{prompts.NAME} Be brief.\")\n" +
+				"def make(prompts, Prompts):\n" +
+				"    return Agent(name=\"M\", instructions=f\"{prompts.NAME} {Prompts.SYSTEM}\")\n" +
+				"def build():\n" +
+				"    prompts = load()\n" +
+				"    return Agent(name=\"L\", instructions=f\"{prompts.NAME} Be brief.\")\n")},
+		Dependencies: map[string]adapter.Document{
+			"prompts.py": {Path: "prompts.py", Data: []byte("NAME = \"Sort.\"\n")},
+		},
+	}
+	root, err := adapter.Parse(bundle, "python")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	local := resolve(`constants[id="prompts.NAME"]`)
+	assert.Equal(t, "Local.", local.Value, "the function named prompts keeps its own constant")
+
+	assert.Equal(t, []adapter.ConstantReference{{File: "prompts.py", Start: 7, End: 14}},
+		resolve(`agents[id="a"].instructions`).References, "the chain reads the module constant, not the local one")
+	assert.Empty(t, resolve(`agents[name="M"].instructions`).References, "parameters hide the module and the class")
+	assert.Empty(t, resolve(`agents[name="L"].instructions`).References, "a local assignment hides the module")
+}

@@ -844,9 +844,9 @@ func pythonImportedValues(bundle adapter.SourceBundle) map[string]*adapter.Node 
 	}
 	// `import prompts` or `import prompts as p` binds the module, so each
 	// constant NAME of the module is reachable as p.NAME. The chain is keyed
-	// with the alias in front, as a from-import of the name is keyed, so
-	// that an expression that reads the chain resolves it. A plain read of
-	// the chain stays read-only.
+	// with the alias in front and a module marker, so that an expression
+	// that reads the chain resolves it and a local function or class named
+	// p cannot take its key. A plain read of the chain stays read-only.
 	for _, site := range pythonModuleAliasSites(tree.RootNode(), bundle.Primary.Data) {
 		if pythonAllowedImports(site.module) != nil {
 			continue
@@ -868,7 +868,7 @@ func pythonImportedValues(bundle adapter.SourceBundle) map[string]*adapter.Node 
 			if value == nil || strings.Contains(name, " ") {
 				continue
 			}
-			key := pythonQualifiedID(site.node, site.alias+"."+name, bundle.Primary.Data)
+			key := pythonModuleMemberKey(pythonQualifiedID(site.node, site.alias+"."+name, bundle.Primary.Data))
 			code.RecordImportSite(result, key, int(site.node.EndByte()))
 			if _, bound := result[key]; !bound {
 				result[key] = value
@@ -876,6 +876,47 @@ func pythonImportedValues(bundle adapter.SourceBundle) map[string]*adapter.Node 
 		}
 	}
 	return result
+}
+
+// pythonModuleMemberKey is the key under which the constants of a file hold
+// a constant of an imported module, by the chain that reads it, such as
+// prompts.NAME. The space keeps it apart from every qualified id, so a local
+// function or class named prompts cannot take the key.
+func pythonModuleMemberKey(chain string) string { return "module " + chain }
+
+// pythonModuleMember returns the constant of an imported module that a
+// chain such as prompts.NAME reads at a byte offset, or nil. The import
+// statement binds the module from its position on, and a function body sees
+// a module that the file imports after it.
+func pythonModuleMember(node *sitter.Node, chain string, use int, source []byte, constants map[string]*adapter.Node) *adapter.Node {
+	declared := func(id string) bool { _, ok := constants[pythonModuleMemberKey(id)]; return ok }
+	scoped := pythonScopedName(node, chain, source, declared)
+	key := pythonModuleMemberKey(scoped)
+	value := constants[key]
+	if value == nil {
+		return nil
+	}
+	// The scopes in front of the chain are the scope of the import.
+	depth := strings.Count(scoped, ".") - strings.Count(chain, ".")
+	if !pythonDeferredUseAt(node, depth, source) && !code.ImportBound(constants, key, use) {
+		return nil
+	}
+	return value.Clone()
+}
+
+// pythonHiddenName reports whether a local binding hides what the first
+// name of a chain names at module level, such as a module or a class: a
+// parameter of a lambda or a target of a comprehension around the use, or a
+// parameter, a target, or an assignment of an enclosing function. A binding
+// of the module itself does not hide the name, because the def or class
+// statement that defines the class is such a binding.
+func pythonHiddenName(node *sitter.Node, name string, source []byte, constants map[string]*adapter.Node) bool {
+	if pythonLocalBinding(node, name, source) {
+		return true
+	}
+	declared := func(id string) bool { _, ok := constants[id]; return ok }
+	scoped := pythonScopedName(node, name, source, declared)
+	return scoped != name && declared(scoped)
 }
 
 // pythonDeclaration is one binding of a name in the file: an assignment
@@ -1504,8 +1545,14 @@ func pythonConstantWith(
 // constant and the use runs later, so it sees a constant that the file
 // declares after it.
 func pythonDeferredUse(node *sitter.Node, scoped string, source []byte) bool {
+	return pythonDeferredUseAt(node, strings.Count(scoped, "."), source)
+}
+
+// pythonDeferredUseAt reports whether a use runs after the scope at depth
+// finished. depth counts the scopes around the constant: 0 for the module.
+func pythonDeferredUseAt(node *sitter.Node, depth int, source []byte) bool {
 	// The scopes between the scope of the constant and the use.
-	remaining := len(pythonScopeChain(node, source)) - strings.Count(scoped, ".")
+	remaining := len(pythonScopeChain(node, source)) - depth
 	for parent := node.Parent(); parent != nil; parent = parent.Parent() {
 		switch parent.Kind() {
 		case "lambda":
@@ -1976,14 +2023,25 @@ func pythonAttributeConstant(node *sitter.Node, source []byte, constants map[str
 	if len(parts) < 2 {
 		return nil
 	}
+	use := int(node.StartByte())
 	if parts[0] == "self" || parts[0] == "cls" {
 		class := pythonEnclosingClass(node, source)
 		if class == "" {
 			return nil
 		}
 		parts = append([]string{class}, parts[1:]...)
+		return pythonConstant(node, strings.Join(parts, "."), use, source, constants)
 	}
-	return pythonConstant(node, strings.Join(parts, "."), int(node.StartByte()), source, constants)
+	// A parameter or a local assignment named like the module or the class
+	// hides it, so the chain reads a value of the program.
+	if pythonHiddenName(node, parts[0], source, constants) {
+		return nil
+	}
+	chain := strings.Join(parts, ".")
+	if value := pythonModuleMember(node, chain, use, source, constants); value != nil {
+		return value
+	}
+	return pythonConstant(node, chain, use, source, constants)
 }
 
 // pythonChainParts returns the names of a chain of identifiers, such as

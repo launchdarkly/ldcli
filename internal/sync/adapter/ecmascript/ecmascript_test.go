@@ -2733,3 +2733,28 @@ func TestTypeScriptNamespaceMembersRecordTheConstantsThatTheyRead(t *testing.T) 
 	assert.Contains(t, resolve(`agents[id="b"].instructions`).References,
 		adapter.ConstantReference{File: "app/prompts.ts", Start: 53, End: 78}, "the chain reads the object export")
 }
+
+// A parameter or a local variable named like a class hides the class in its
+// function, so a chain on the name reads no class field there. The chain at
+// module level still reads the field.
+func TestTypeScriptClassFieldChainsRespectLocalNames(t *testing.T) {
+	document := adapter.Document{Path: "app/agents.ts", Data: []byte(
+		"import { Agent } from \"@openai/agents\";\n" +
+			"class Prompts { static system = \"System.\"; }\n" +
+			"export const a = new Agent({ name: \"A\", instructions: `${Prompts.system} Be brief.` });\n" +
+			"function make(Prompts: unknown) { return new Agent({ name: \"M\", instructions: `${Prompts.system} Be brief.` }); }\n" +
+			"function build() { const Prompts = load(); return new Agent({ name: \"L\", instructions: `${Prompts.system} Be brief.` }); }\n")}
+	root, err := adapter.ParseDocument(document, "typescript")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	system := resolve(`constants[id="Prompts.static.system"]`)
+
+	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
+		resolve(`agents[id="a"].instructions`).References, "the chain at module level reads the class field")
+	assert.Empty(t, resolve(`agents[name="M"].instructions`).References, "a parameter hides the class")
+	assert.Empty(t, resolve(`agents[name="L"].instructions`).References, "a local variable hides the class")
+}

@@ -2135,11 +2135,20 @@ func typeScriptMemberConstant(node *sitter.Node, source []byte, constants map[st
 	switch object.Kind() {
 	case "identifier":
 		declared := func(id string) bool { _, ok := constants[id]; return ok }
-		name := code.Text(object, source) + ".static." + code.Text(property, source)
-		if id := typeScriptScopedName(node, name, source, declared); declared(id) {
-			if value := constants[id]; value != nil {
-				return value.Clone()
-			}
+		first, field := code.Text(object, source), code.Text(property, source)
+		id := typeScriptScopedName(node, first+".static."+field, source, declared)
+		if !declared(id) {
+			return nil
+		}
+		// A parameter, a variable, or a local class of the same name in a
+		// nearer scope hides the class, so the bare name must resolve to
+		// the class itself.
+		class := strings.TrimSuffix(id, ".static."+field)
+		if bound := typeScriptScopedName(node, first, source, declared); declared(bound) && bound != class {
+			return nil
+		}
+		if value := constants[id]; value != nil {
+			return value.Clone()
 		}
 	case "this":
 		id := strings.Join(append(typeScriptMemberScopes(node, source), code.Text(property, source)), ".")
