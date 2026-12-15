@@ -116,6 +116,10 @@ type PlannedResource struct {
 	// another working copy synced it after this copy wrote its lock, so the
 	// row keeps its pull or its conflict. --force turns it into a push.
 	staleUnderCode bool
+	// pushOverNewer marks a push of a resource that the repository owns over
+	// a LaunchDarkly version newer than the last sync of this working copy.
+	// holdNewerPushes turns it into a conflict unless --force.
+	pushOverNewer bool
 	// createsConfig is true when the create of the variation also creates
 	// its config, because LaunchDarkly has none.
 	createsConfig bool

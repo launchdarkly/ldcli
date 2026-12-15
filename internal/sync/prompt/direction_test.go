@@ -200,6 +200,11 @@ func TestCodeCanonicalPushChecksTheBaseline(t *testing.T) {
 			}
 
 			enforceDirection(&resource, syncdomain.SyncDirectionCodeCanonical)
+			forced := []PlannedResource{resource}
+			holdNewerPushes(forced, true)
+			resources := []PlannedResource{resource}
+			holdNewerPushes(resources, false)
+			resource = resources[0]
 
 			assert.Equal(t, test.want, resource.Action)
 			assert.Equal(t, test.serverNewer, resource.serverNewer)
@@ -215,12 +220,11 @@ func TestCodeCanonicalPushChecksTheBaseline(t *testing.T) {
 				resource.Problem.Error(),
 			)
 
-			resources := []PlannedResource{resource}
-			forcePushes(resources)
-			assert.Equal(t, ActionUpdateServer, resources[0].Action, "--force pushes as before")
-			assert.True(t, resources[0].directionOverride)
-			assert.Nil(t, resources[0].Problem)
-			assert.Empty(t, resources[0].Error)
+			assert.Equal(t, ActionUpdateServer, forced[0].Action, "--force pushes as before")
+			assert.True(t, forced[0].directionOverride)
+			assert.False(t, forced[0].serverNewer)
+			assert.Nil(t, forced[0].Problem)
+			assert.Empty(t, forced[0].Error)
 		})
 	}
 }
@@ -245,4 +249,21 @@ func TestBaselineCheckKeepsOtherDirectionsAndAttachmentConflicts(t *testing.T) {
 	assert.Equal(t, ActionConflict, attachment.Action)
 	assert.False(t, attachment.serverNewer, "the user still chooses a side for the attachment")
 	assert.Nil(t, attachment.Problem)
+
+	// A shared tool that changed in LaunchDarkly also changes the
+	// fingerprint of the variation, so the direction pushes over a newer
+	// version first. The attachment check then makes the row a conflict over
+	// the tool, and the hold keeps that conflict a choice of sides.
+	shared := PlannedResource{
+		ID: testResourceID(), Action: ActionUpdateLocal, Local: &local, Server: &server,
+		BaselineFingerprint: "base", LocalFingerprint: "base", ServerFingerprint: "server",
+	}
+	enforceDirection(&shared, syncdomain.SyncDirectionCodeCanonical)
+	require.Equal(t, ActionUpdateServer, shared.Action)
+	shared.Action, shared.attachmentConflict = ActionConflict, true
+	rows := []PlannedResource{shared}
+	holdNewerPushes(rows, false)
+	assert.Equal(t, ActionConflict, rows[0].Action)
+	assert.False(t, rows[0].serverNewer, "the attachment conflict is not a newer LaunchDarkly version")
+	assert.Nil(t, rows[0].Problem)
 }
