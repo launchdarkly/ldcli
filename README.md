@@ -46,10 +46,14 @@ npx @launchdarkly/ldcli --version
 
 The npm package does not hold the binary. It downloads the binary for your platform from the GitHub release of the same version and makes sure that the SHA-256 checksum is correct. If npm runs with install scripts turned off, the first run of `ldcli` downloads the binary. Node.js 18 or later is necessary.
 
-If you installed version 3.16.0 or earlier with `npm install -g`, the first upgrade fails with `EEXIST: file already exists`. The cause is the binary that the earlier version put in the npm bin folder. Run the upgrade one time with `--force` to replace it:
+##### Upgrade from 3.16.0 or earlier
+
+If you installed ldcli 3.16.0 or earlier with `npm install -g`, you must upgrade one time with `--force`:
 ```shell
 npm install -g --force @launchdarkly/ldcli
 ```
+
+Without `--force`, the upgrade fails with `EEXIST: file already exists`. The cause is the binary that the earlier version put in the npm bin folder. After this one upgrade, `npm install -g @launchdarkly/ldcli` works with no `--force`.
 
 #### Docker
 Pull from Docker:
@@ -125,9 +129,10 @@ LaunchDarkly CLI commands:
 
 1. Detect the language, the SDK, and the package manager of the project.
 2. Choose the project and the environment.
-3. Install the SDK package.
-4. Create the flag `my-new-flag`. If the flag exists, setup uses it.
-5. Write the SDK initialization code into the entry file.
+3. Write the SDK key to `.env`, and add `.env` to `.gitignore`.
+4. Install the SDK package.
+5. Create the flag `my-new-flag`. If the flag exists, setup uses it.
+6. Write the SDK initialization code into the entry file.
 
 ```sh-session
 ldcli setup --yes
@@ -145,6 +150,8 @@ These flags are optional. Each flag sets one value that setup otherwise chooses:
 | `--path` | The current directory |
 
 If the project does not show which package manager it uses, setup stops before it changes anything. The error lists the values for `--package-manager`. If the account has more than one project and no project `default`, setup stops and lists the values for `--project`.
+
+Setup writes the SDK key to `.env` in the project directory as `LAUNCHDARKLY_SDK_KEY`. If `.env` exists, setup changes only that line, or adds it. If you set the environment variable `LAUNCHDARKLY_SDK_KEY`, setup uses its value. Else setup reads the key of the environment from LaunchDarkly. Setup adds `.env` to `.gitignore`. If `.gitignore` does not exist, setup creates it. The output never shows the key. It shows a masked form, for example `sdk-****1234`.
 
 When stdout is not a terminal, the output is JSON. The `next_steps` field lists the work that you must do by hand, for example a manual install for Java. If the SDK install fails, setup exits with status 1. You can run `setup --yes` again. It skips the steps that are complete.
 
