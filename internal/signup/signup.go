@@ -20,15 +20,23 @@ const (
 	VerifyPath = "/internal/account/cli-signup/verify"
 )
 
-// Error codes that the verify route can return. The CLI gives a next step for each one.
+// Values of the outcome field in a 2xx response of the verify route.
 const (
-	// CodeDomainMatch means that an account with the same email domain exists.
-	// The server created nothing. The response has a joinUrl.
-	CodeDomainMatch = "domain_match"
-	// CodeTrialLimit means that the email address has too many trial accounts.
-	CodeTrialLimit = "trial_limit_reached"
-	// CodeAccountExists means that the email address already has an account.
-	CodeAccountExists = "account_exists"
+	OutcomeAccountCreated = "account_created"
+	// OutcomeDomainMatch means that an account with the same email domain exists.
+	// The server created nothing. The response has a joinUrl. The code stays
+	// valid, so the CLI can send it again with newAccount.
+	OutcomeDomainMatch = "domain_match"
+)
+
+// Error codes that the routes can return. The CLI gives a next step for each one.
+const (
+	// CodeTrialLimit (403) means that the email address has too many trial accounts.
+	CodeTrialLimit = "trial_account_limit"
+	// CodeSSOEnforced (409) means that the email domain belongs to a team that uses SSO.
+	CodeSSOEnforced = "sso_enforced"
+	// CodeRateLimited (429) means that the server got too many requests.
+	CodeRateLimited = "rate_limited"
 )
 
 // ErrNotAvailable means that the server does not have the CLI signup routes,
@@ -51,8 +59,9 @@ type VerifyInput struct {
 
 // Environment is one environment of the new account.
 type Environment struct {
-	Key  string `json:"key"`
-	Name string `json:"name,omitempty"`
+	Key          string `json:"key"`
+	Name         string `json:"name,omitempty"`
+	ClientSideID string `json:"clientSideId,omitempty"`
 }
 
 // Account is the result of a verify request that created an account.
@@ -74,10 +83,13 @@ type VerifyResult struct {
 // APIError is an error response from a CLI signup route.
 type APIError struct {
 	StatusCode int
-	Code       string
-	Message    string
-	// JoinURL is set when Code is CodeDomainMatch.
-	JoinURL string
+	// Code is empty for the code errors of the verify route, for example a wrong code.
+	Code    string
+	Message string
+	// AttemptsRemaining is set for a wrong code and for too many attempts.
+	AttemptsRemaining *int
+	// RetryAfter is the Retry-After header of a 429 response, if it has one.
+	RetryAfter string
 }
 
 func (e *APIError) Error() string {
@@ -115,29 +127,49 @@ func (c client) Start(baseURI string, input StartInput) error {
 func (c client) Verify(baseURI string, input VerifyInput) (VerifyResult, error) {
 	body, err := c.post(baseURI, VerifyPath, input)
 	if err != nil {
-		var apiErr *APIError
-		if stderrors.As(err, &apiErr) && apiErr.Code == CodeDomainMatch && apiErr.JoinURL != "" {
-			return VerifyResult{JoinURL: apiErr.JoinURL}, nil
-		}
 		return VerifyResult{}, err
 	}
 
+	return parseVerify(baseURI, body)
+}
+
+// parseVerify reads a 2xx response of a verify route.
+func parseVerify(baseURI string, body []byte) (VerifyResult, error) {
 	var res struct {
 		Account
+		Outcome string `json:"outcome"`
 		JoinURL string `json:"joinUrl"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
 		return VerifyResult{}, fmt.Errorf("could not read the signup response: %w", err)
 	}
-	if res.AccessToken != "" {
-		account := res.Account
-		return VerifyResult{Account: &account}, nil
+	if res.Outcome == OutcomeDomainMatch {
+		if res.JoinURL == "" {
+			return VerifyResult{}, stderrors.New("the signup response has no join link")
+		}
+		return VerifyResult{JoinURL: absoluteURL(baseURI, res.JoinURL)}, nil
 	}
-	if res.JoinURL != "" {
-		return VerifyResult{JoinURL: res.JoinURL}, nil
+	if res.AccessToken == "" {
+		return VerifyResult{}, stderrors.New("the signup response has no access token")
+	}
+	account := res.Account
+
+	return VerifyResult{Account: &account}, nil
+}
+
+// absoluteURL makes a path such as /welcome/<token> absolute with the base URI.
+// It returns an absolute URL as it is.
+func absoluteURL(baseURI, ref string) string {
+	base, err := url.Parse(baseURI)
+	if err != nil {
+		return ref
+	}
+	r, err := url.Parse(ref)
+	if err != nil {
+		return ref
 	}
 
-	return VerifyResult{}, stderrors.New("the signup response has no access token")
+	return base.ResolveReference(r).String()
 }
 
 func (c client) post(baseURI, path string, input interface{}) ([]byte, error) {
@@ -163,10 +195,11 @@ func (c client) post(baseURI, path string, input interface{}) ([]byte, error) {
 // it returns the error unchanged.
 func toAPIError(err error) error {
 	var body struct {
-		StatusCode int    `json:"statusCode"`
-		Code       string `json:"code"`
-		Message    string `json:"message"`
-		JoinURL    string `json:"joinUrl"`
+		StatusCode        int    `json:"statusCode"`
+		Code              string `json:"code"`
+		Message           string `json:"message"`
+		AttemptsRemaining *int   `json:"attemptsRemaining"`
+		RetryAfter        string `json:"retryAfter"`
 	}
 	if jsonErr := json.Unmarshal([]byte(err.Error()), &body); jsonErr != nil || body.StatusCode == 0 {
 		return err
@@ -176,9 +209,10 @@ func toAPIError(err error) error {
 	}
 
 	return &APIError{
-		StatusCode: body.StatusCode,
-		Code:       body.Code,
-		Message:    body.Message,
-		JoinURL:    body.JoinURL,
+		StatusCode:        body.StatusCode,
+		Code:              body.Code,
+		Message:           body.Message,
+		AttemptsRemaining: body.AttemptsRemaining,
+		RetryAfter:        body.RetryAfter,
 	}
 }

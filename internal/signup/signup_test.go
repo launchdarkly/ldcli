@@ -36,7 +36,7 @@ func newServer(t *testing.T, status int, body string) (*httptest.Server, *reques
 
 func TestStart(t *testing.T) {
 	t.Run("sends the email and the device name", func(t *testing.T) {
-		server, got := newServer(t, http.StatusCreated, `{}`)
+		server, got := newServer(t, http.StatusCreated, `{"email":"dev@example.com","outcome":"email_sent"}`)
 		c := signup.NewClient(resources.NewClient("test"))
 
 		err := c.Start(server.URL, signup.StartInput{Email: "dev@example.com", DeviceName: "laptop"})
@@ -74,10 +74,11 @@ func TestVerify(t *testing.T) {
 
 	t.Run("returns the account", func(t *testing.T) {
 		server, got := newServer(t, http.StatusCreated, `{
+			"outcome": "account_created",
 			"accessToken": "api-123",
 			"accountId": "acct-1",
 			"projectKey": "default",
-			"environments": [{"key": "test", "name": "Test"}, {"key": "production", "name": "Production"}],
+			"environments": [{"key": "test", "name": "Test", "clientSideId": "cs-test"}, {"key": "production", "name": "Production", "clientSideId": "cs-prod"}],
 			"passwordResetUrl": "https://app.example.com/reset/abc"
 		}`)
 		c := signup.NewClient(resources.NewClient("test"))
@@ -91,34 +92,43 @@ func TestVerify(t *testing.T) {
 		assert.Equal(t, "api-123", res.Account.AccessToken)
 		assert.Equal(t, "acct-1", res.Account.AccountID)
 		assert.Equal(t, "default", res.Account.ProjectKey)
-		assert.Equal(t, []signup.Environment{{Key: "test", Name: "Test"}, {Key: "production", Name: "Production"}}, res.Account.Environments)
+		assert.Equal(t, []signup.Environment{{Key: "test", Name: "Test", ClientSideID: "cs-test"}, {Key: "production", Name: "Production", ClientSideID: "cs-prod"}}, res.Account.Environments)
 		assert.Equal(t, "https://app.example.com/reset/abc", res.Account.PasswordResetURL)
 		assert.Empty(t, res.JoinURL)
 	})
 
-	t.Run("returns the join URL for a domain match with status 200", func(t *testing.T) {
-		server, _ := newServer(t, http.StatusOK, `{"code":"domain_match","joinUrl":"https://app.example.com/join/xyz"}`)
+	t.Run("makes the join path of a domain match absolute", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusOK, `{"outcome":"domain_match","joinUrl":"/welcome/onboard-tok"}`)
 		c := signup.NewClient(resources.NewClient("test"))
 
 		res, err := c.Verify(server.URL, input)
 
 		require.NoError(t, err)
 		assert.Nil(t, res.Account)
-		assert.Equal(t, "https://app.example.com/join/xyz", res.JoinURL)
+		assert.Equal(t, server.URL+"/welcome/onboard-tok", res.JoinURL)
 	})
 
-	t.Run("returns the join URL for a domain match with status 409", func(t *testing.T) {
-		server, _ := newServer(t, http.StatusConflict, `{"code":"domain_match","message":"An account exists for this domain","joinUrl":"https://app.example.com/join/xyz"}`)
+	t.Run("keeps an absolute join URL", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusOK, `{"outcome":"domain_match","joinUrl":"https://app.example.com/welcome/xyz"}`)
 		c := signup.NewClient(resources.NewClient("test"))
 
 		res, err := c.Verify(server.URL, input)
 
 		require.NoError(t, err)
-		assert.Equal(t, "https://app.example.com/join/xyz", res.JoinURL)
+		assert.Equal(t, "https://app.example.com/welcome/xyz", res.JoinURL)
+	})
+
+	t.Run("returns an error for a domain match with no join URL", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusOK, `{"outcome":"domain_match"}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		_, err := c.Verify(server.URL, input)
+
+		assert.ErrorContains(t, err, "no join link")
 	})
 
 	t.Run("returns an APIError for the trial limit", func(t *testing.T) {
-		server, _ := newServer(t, http.StatusForbidden, `{"code":"trial_limit_reached","message":"This email address has too many trial accounts"}`)
+		server, _ := newServer(t, http.StatusForbidden, `{"code":"trial_account_limit","message":"This email address is already in the most trial accounts allowed. Run ldcli login to use an existing account."}`)
 		c := signup.NewClient(resources.NewClient("test"))
 
 		_, err := c.Verify(server.URL, input)
@@ -126,6 +136,51 @@ func TestVerify(t *testing.T) {
 		var apiErr *signup.APIError
 		require.ErrorAs(t, err, &apiErr)
 		assert.Equal(t, signup.CodeTrialLimit, apiErr.Code)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+	})
+
+	t.Run("returns the attempts left for a wrong code", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusBadRequest, `{"message":"Invalid verification code.","attemptsRemaining":3}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		_, err := c.Verify(server.URL, input)
+
+		var apiErr *signup.APIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+		assert.Empty(t, apiErr.Code)
+		assert.Equal(t, "Invalid verification code.", apiErr.Message)
+		require.NotNil(t, apiErr.AttemptsRemaining)
+		assert.Equal(t, 3, *apiErr.AttemptsRemaining)
+	})
+
+	t.Run("returns no attempts for an expired code", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusBadRequest, `{"message":"Verification code has expired. Please request a new code."}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		_, err := c.Verify(server.URL, input)
+
+		var apiErr *signup.APIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Nil(t, apiErr.AttemptsRemaining)
+	})
+
+	t.Run("returns Retry-After for the IP lockout", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"code":"rate_limited","message":"Too many requests, please try again later"}`))
+		}))
+		t.Cleanup(server.Close)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		_, err := c.Verify(server.URL, input)
+
+		var apiErr *signup.APIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, signup.CodeRateLimited, apiErr.Code)
+		assert.Equal(t, "60", apiErr.RetryAfter)
 	})
 
 	t.Run("returns ErrNotAvailable for a 404", func(t *testing.T) {

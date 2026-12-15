@@ -6,6 +6,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -158,7 +159,7 @@ func start(cmd *cobra.Command, d deps, email, outputKind string) (bool, error) {
 		return false, openSignupPage(cmd, d, outputKind)
 	}
 	if err != nil {
-		return false, apiError(outputKind, err)
+		return false, apiError(outputKind, err, "")
 	}
 
 	sendTrackerEvent(d, "", func(t analytics.Tracker) { t.SendSignupStartedEvent(methodEmailCode) })
@@ -180,12 +181,12 @@ func verify(cmd *cobra.Command, d deps, email, code string, newAccount bool, out
 			nil)
 	}
 	if err != nil {
-		return apiError(outputKind, err)
+		return apiError(outputKind, err, fmt.Sprintf("ldcli signup --email %s", email))
 	}
 
 	if res.Account == nil {
 		rerun := fmt.Sprintf("ldcli signup --email %s --code %s --new-account", email, code)
-		return newSignupError(outputKind, signup.CodeDomainMatch,
+		return newSignupError(outputKind, signup.OutcomeDomainMatch,
 			fmt.Sprintf("An account for your email domain already exists, so LaunchDarkly did not create an account.\n"+
 				"To join the existing account, open %s\n"+
 				"To create a new account, run: %s", res.JoinURL, rerun),
@@ -292,33 +293,76 @@ func writeCreated(cmd *cobra.Command, account signup.Account, outputKind string)
 }
 
 // apiError turns an error from the signup client into the command error. It
-// gives a next step for the errors that the command knows.
-func apiError(outputKind string, err error) error {
+// gives a next step for the errors that the command knows. newCodeCommand is
+// the command that sends a new code. It is empty for the start request.
+func apiError(outputKind string, err error, newCodeCommand string) error {
 	var apiErr *signup.APIError
 	if !stderrors.As(err, &apiErr) {
 		return newSignupError(outputKind, "", err.Error(), nil)
 	}
+	code := apiErr.Code
 
-	switch apiErr.Code {
-	case signup.CodeTrialLimit:
+	switch {
+	case code == signup.CodeTrialLimit:
 		reason := apiErr.Message
 		if reason == "" {
 			reason = "This email address has too many trial accounts."
 		}
-		return newSignupError(outputKind, apiErr.Code,
-			reason+" LaunchDarkly did not create an account. Run `ldcli login` to use an existing account.",
+		message := reason + " LaunchDarkly did not create an account."
+		if !strings.Contains(reason, "ldcli login") {
+			message += " Run `ldcli login` to use an existing account."
+		}
+		return newSignupError(outputKind, code, message, nil)
+
+	case code == signup.CodeSSOEnforced:
+		return newSignupError(outputKind, code,
+			"Your team uses single sign-on (SSO), so LaunchDarkly did not create an account. "+
+				"Sign in to your team's account with SSO in the browser, then run `ldcli login`.",
 			nil)
-	case signup.CodeAccountExists:
-		return newSignupError(outputKind, apiErr.Code,
-			"This email address already has a LaunchDarkly account. Run `ldcli login` to use it.",
-			nil)
+
+	case apiErr.StatusCode == http.StatusTooManyRequests:
+		if code == "" {
+			code = signup.CodeRateLimited
+		}
+		message := "LaunchDarkly got too many signup requests from this network or for this email address. Try again later."
+		extra := map[string]interface{}{"statusCode": apiErr.StatusCode}
+		if apiErr.RetryAfter != "" {
+			message = fmt.Sprintf("LaunchDarkly got too many signup requests from this network or for this email address. Try again in %s seconds.", apiErr.RetryAfter)
+			extra["retryAfter"] = apiErr.RetryAfter
+		}
+		return newSignupError(outputKind, code, message, extra)
+
+	case apiErr.StatusCode == http.StatusForbidden:
+		return newSignupError(outputKind, code,
+			"LaunchDarkly does not accept new signups now, so the command did not sign you up.",
+			map[string]interface{}{"statusCode": apiErr.StatusCode})
+
+	case apiErr.StatusCode == http.StatusConflict:
+		return newSignupError(outputKind, code,
+			strings.TrimSuffix(apiErr.Error(), ".")+". LaunchDarkly did not create an account. Run `ldcli login` to use an existing account.",
+			map[string]interface{}{"statusCode": apiErr.StatusCode})
+
+	case apiErr.StatusCode == http.StatusBadRequest && code == "" && newCodeCommand != "":
+		// A code error from the verify route: wrong, expired, or too many attempts.
+		message := apiErr.Error()
+		extra := map[string]interface{}{"statusCode": apiErr.StatusCode}
+		if apiErr.AttemptsRemaining != nil {
+			extra["attemptsRemaining"] = *apiErr.AttemptsRemaining
+		}
+		if apiErr.AttemptsRemaining != nil && *apiErr.AttemptsRemaining > 0 {
+			message += fmt.Sprintf(" Attempts left: %d.", *apiErr.AttemptsRemaining)
+		} else {
+			message += " To get a new code, run: " + newCodeCommand
+			extra["nextCommand"] = newCodeCommand
+		}
+		return newSignupError(outputKind, "invalid_code", message, extra)
 	}
 
 	message := apiErr.Error()
-	if outputKind != "json" && apiErr.Code != "" {
-		message = fmt.Sprintf("%s (code: %s)", message, apiErr.Code)
+	if outputKind != "json" && code != "" {
+		message = fmt.Sprintf("%s (code: %s)", message, code)
 	}
-	return newSignupError(outputKind, apiErr.Code, message, map[string]interface{}{"statusCode": apiErr.StatusCode})
+	return newSignupError(outputKind, code, message, map[string]interface{}{"statusCode": apiErr.StatusCode})
 }
 
 // newSignupError makes an error that the root command prints. For JSON output

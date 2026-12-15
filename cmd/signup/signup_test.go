@@ -206,15 +206,64 @@ func TestSignupStart(t *testing.T) {
 		h.client.AssertNotCalled(t, "Verify", mock.Anything, mock.Anything)
 	})
 
-	t.Run("shows the server error", func(t *testing.T) {
+	t.Run("explains the rate limit", func(t *testing.T) {
 		h := newHarness(t)
 		h.client.On("Start", baseURI, startInput()).
-			Return(&signup.APIError{StatusCode: 429, Code: "rate_limited", Message: "Too many requests"}).Once()
+			Return(&signup.APIError{StatusCode: 429, Code: signup.CodeRateLimited, Message: "Too many requests"}).Once()
 
 		r := h.run(t, "--email", email)
 
-		assert.EqualError(t, r.err, "Too many requests (code: rate_limited)")
+		assert.EqualError(t, r.err, "LaunchDarkly got too many signup requests from this network or for this email address. Try again later.")
 		assert.Empty(t, h.events())
+	})
+
+	t.Run("gives the Retry-After time of the rate limit in JSON", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("Start", baseURI, startInput()).
+			Return(&signup.APIError{StatusCode: 429, Code: signup.CodeRateLimited, RetryAfter: "120"}).Once()
+
+		r := h.run(t, "--email", email)
+
+		require.Error(t, r.err)
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(r.err.Error()), &out))
+		assert.Equal(t, "rate_limited", out["code"])
+		assert.Equal(t, "120", out["retryAfter"])
+		assert.Contains(t, out["message"], "Try again in 120 seconds.")
+	})
+
+	t.Run("explains an SSO domain", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("Start", baseURI, startInput()).
+			Return(&signup.APIError{StatusCode: 409, Code: signup.CodeSSOEnforced, Message: "Your team uses single sign-on (SSO)."}).Once()
+
+		r := h.run(t, "--email", email)
+
+		require.Error(t, r.err)
+		assert.Contains(t, r.err.Error(), "Your team uses single sign-on (SSO)")
+		assert.Contains(t, r.err.Error(), "ldcli login")
+		assert.Empty(t, h.events())
+	})
+
+	t.Run("explains that signups are turned off", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("Start", baseURI, startInput()).
+			Return(&signup.APIError{StatusCode: 403, Code: "forbidden", Message: "You do not have permission to perform this operation"}).Once()
+
+		r := h.run(t, "--email", email)
+
+		assert.EqualError(t, r.err, "LaunchDarkly does not accept new signups now, so the command did not sign you up.")
+	})
+
+	t.Run("shows the server error for an invalid email address", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("Start", baseURI, signup.StartInput{Email: "not-an-email", DeviceName: "laptop"}).
+			Return(&signup.APIError{StatusCode: 400, Code: "invalid_request", Message: "Invalid email address"}).Once()
+
+		r := h.run(t, "--email", "not-an-email")
+
+		assert.EqualError(t, r.err, "Invalid email address (code: invalid_request)")
 	})
 
 	t.Run("asks for the code when stdin is a terminal", func(t *testing.T) {
@@ -337,28 +386,98 @@ func TestSignupVerify(t *testing.T) {
 		assert.Empty(t, h.token)
 	})
 
-	t.Run("points to login for an existing account", func(t *testing.T) {
+	t.Run("does not repeat ldcli login when the trial-limit reason has it", func(t *testing.T) {
 		h := newHarness(t)
 		h.client.On("Verify", baseURI, verifyInput("123456", false)).
-			Return(signup.VerifyResult{}, &signup.APIError{StatusCode: 409, Code: signup.CodeAccountExists}).Once()
+			Return(signup.VerifyResult{}, &signup.APIError{StatusCode: 403, Code: signup.CodeTrialLimit,
+				Message: "This email address is already in the most trial accounts allowed. Run ldcli login to use an existing account."}).Once()
 
 		r := h.run(t, "--email", email, "--code", "123456")
 
 		require.Error(t, r.err)
-		assert.Contains(t, r.err.Error(), "already has a LaunchDarkly account")
-		assert.Contains(t, r.err.Error(), "ldcli login")
+		assert.Equal(t, 1, strings.Count(r.err.Error(), "ldcli login"))
+		assert.Contains(t, r.err.Error(), "LaunchDarkly did not create an account.")
 	})
 
-	t.Run("shows the server error for a wrong code", func(t *testing.T) {
+	t.Run("points to login for an existing account", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("Verify", baseURI, verifyInput("123456", false)).
+			Return(signup.VerifyResult{}, &signup.APIError{StatusCode: 409, Code: "conflict", Message: "An account already exists with this email"}).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		require.Error(t, r.err)
+		assert.EqualError(t, r.err, "An account already exists with this email. LaunchDarkly did not create an account. Run `ldcli login` to use an existing account.")
+	})
+
+	t.Run("shows the attempts left for a wrong code", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("Verify", baseURI, verifyInput("000000", false)).
+			Return(signup.VerifyResult{}, &signup.APIError{StatusCode: 400, Message: "Invalid verification code.", AttemptsRemaining: intPtr(3)}).Once()
+
+		r := h.run(t, "--email", email, "--code", "000000")
+
+		assert.EqualError(t, r.err, "Invalid verification code. Attempts left: 3.")
+	})
+
+	t.Run("writes the attempts left in JSON", func(t *testing.T) {
 		h := newHarness(t)
 		h.output = "json"
 		h.client.On("Verify", baseURI, verifyInput("000000", false)).
-			Return(signup.VerifyResult{}, &signup.APIError{StatusCode: 400, Code: "invalid_code", Message: "The code is not correct."}).Once()
+			Return(signup.VerifyResult{}, &signup.APIError{StatusCode: 400, Message: "Invalid verification code.", AttemptsRemaining: intPtr(3)}).Once()
 
 		r := h.run(t, "--email", email, "--code", "000000")
 
 		require.Error(t, r.err)
-		assert.JSONEq(t, `{"code":"invalid_code","message":"The code is not correct.","statusCode":400}`, r.err.Error())
+		assert.JSONEq(t, `{"code":"invalid_code","message":"Invalid verification code. Attempts left: 3.","statusCode":400,"attemptsRemaining":3}`, r.err.Error())
+	})
+
+	t.Run("tells the user to get a new code after too many attempts", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("Verify", baseURI, verifyInput("000000", false)).
+			Return(signup.VerifyResult{}, &signup.APIError{StatusCode: 400,
+				Message: "Maximum verification attempts exceeded. Please request a new code.", AttemptsRemaining: intPtr(0)}).Once()
+
+		r := h.run(t, "--email", email, "--code", "000000")
+
+		assert.EqualError(t, r.err, "Maximum verification attempts exceeded. Please request a new code. To get a new code, run: ldcli signup --email dev@example.com")
+	})
+
+	t.Run("tells the user to get a new code for an expired code", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("Verify", baseURI, verifyInput("123456", false)).
+			Return(signup.VerifyResult{}, &signup.APIError{StatusCode: 400, Message: "Verification code has expired. Please request a new code."}).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		require.Error(t, r.err)
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(r.err.Error()), &out))
+		assert.Equal(t, "ldcli signup --email dev@example.com", out["nextCommand"])
+		assert.NotContains(t, out, "attemptsRemaining")
+	})
+
+	t.Run("explains the IP lockout", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("Verify", baseURI, verifyInput("123456", false)).
+			Return(signup.VerifyResult{}, &signup.APIError{StatusCode: 429, Code: signup.CodeRateLimited, Message: "Too many requests, please try again later"}).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		assert.ErrorContains(t, r.err, "too many signup requests")
+	})
+
+	t.Run("shows the server message when the token could not be made", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("Verify", baseURI, verifyInput("123456", false)).
+			Return(signup.VerifyResult{}, &signup.APIError{StatusCode: 500, Code: "internal_error",
+				Message: "Your account was created, but the CLI token was not. Reset your password at /forgot, then run ldcli login."}).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		assert.ErrorContains(t, r.err, "Reset your password at /forgot, then run ldcli login.")
+		assert.Empty(t, h.token)
 	})
 
 	t.Run("tells the user to use the browser when the server returns 404", func(t *testing.T) {
@@ -372,3 +491,5 @@ func TestSignupVerify(t *testing.T) {
 		assert.Empty(t, h.opened)
 	})
 }
+
+func intPtr(n int) *int { return &n }
