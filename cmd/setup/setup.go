@@ -57,28 +57,26 @@ again. It skips the steps that are complete.`,
 
   # Choose the project, the environment, and the package manager
   ldcli setup --yes --project my-project --environment production --package-manager pnpm`,
-		PreRun: func(cmd *cobra.Command, args []string) {
+		PreRunE: func(cmd *cobra.Command, args []string) error {
 			yes, _ := cmd.Flags().GetBool(yesFlag)
-			if yes {
-				// The notice is about the wizard, so --yes does not show it.
-				analyticsTrackerFn(
-					viper.GetString(cliflags.AccessTokenFlag),
-					viper.GetString(cliflags.BaseURIFlag),
-					viper.GetBool(cliflags.AnalyticsOptOut),
-				).SendCommandRunEvent(cmdAnalytics.CmdRunEventProperties(cmd, "setup", nil))
-				return
+			if names := pinsWithoutYes(cmd); !yes && len(names) > 0 {
+				return errors.NewError(fmt.Sprintf("%s only works with --yes", strings.Join(names, ", ")))
 			}
-			// Dim the notice and set it off with a blank line so it reads as a
-			// transitional notice, visually distinct from command output.
-			notice := mutedStyle.Render(
-				"Notice: 'ldcli setup' now runs the new guided setup wizard (project detection, SDK installation, and initialization).\n" +
-					"The previous quickstart wizard is still available via 'ldcli quickstart' during the transition period.")
-			fmt.Fprintf(cmd.ErrOrStderr(), "%s\n\n", notice)
+			// The notice is about the wizard, so --yes does not show it.
+			if !yes {
+				// Dim the notice and set it off with a blank line so it reads as a
+				// transitional notice, visually distinct from command output.
+				notice := mutedStyle.Render(
+					"Notice: 'ldcli setup' now runs the new guided setup wizard (project detection, SDK installation, and initialization).\n" +
+						"The previous quickstart wizard is still available via 'ldcli quickstart' during the transition period.")
+				fmt.Fprintf(cmd.ErrOrStderr(), "%s\n\n", notice)
+			}
 			analyticsTrackerFn(
 				viper.GetString(cliflags.AccessTokenFlag),
 				viper.GetString(cliflags.BaseURIFlag),
 				viper.GetBool(cliflags.AnalyticsOptOut),
 			).SendCommandRunEvent(cmdAnalytics.CmdRunEventProperties(cmd, "setup", nil))
+			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if yes, _ := cmd.Flags().GetBool(yesFlag); yes {
@@ -86,9 +84,6 @@ again. It skips the steps that are complete.`,
 					return errors.NewError("setup --yes needs an access token. Run `ldcli login`, pass --access-token, or set LD_ACCESS_TOKEN.")
 				}
 				return runSetupYes(cmd, svc)
-			}
-			if names := pinsWithoutYes(cmd); len(names) > 0 {
-				return errors.NewError(fmt.Sprintf("%s only works with --yes", strings.Join(names, ", ")))
 			}
 			return runSetupWizard(analyticsTrackerFn, svc)(cmd, args)
 		},
