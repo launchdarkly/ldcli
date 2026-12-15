@@ -324,11 +324,21 @@ func apiError(outputKind string, err error, newCodeCommand string) error {
 		if code == "" {
 			code = signup.CodeRateLimited
 		}
-		message := "LaunchDarkly got too many signup requests from this network or for this email address. Try again later."
+		message := "LaunchDarkly got too many signup requests from this network or for this email address."
+		if newCodeCommand != "" {
+			// The verify route locks out a network for a short time after too many wrong codes.
+			message = "LaunchDarkly got too many verify requests from this network. " +
+				"Too many wrong codes from one network cause a short lockout."
+		}
 		extra := map[string]interface{}{"statusCode": apiErr.StatusCode}
-		if apiErr.RetryAfter != "" {
-			message = fmt.Sprintf("LaunchDarkly got too many signup requests from this network or for this email address. Try again in %s seconds.", apiErr.RetryAfter)
+		switch {
+		case apiErr.RetryAfter != "":
+			message += fmt.Sprintf(" Try again in %s seconds.", apiErr.RetryAfter)
 			extra["retryAfter"] = apiErr.RetryAfter
+		case newCodeCommand != "":
+			message += " Wait one minute, then try again."
+		default:
+			message += " Try again later."
 		}
 		return newSignupError(outputKind, code, message, extra)
 
@@ -359,7 +369,7 @@ func apiError(outputKind string, err error, newCodeCommand string) error {
 		if canRetry && apiErr.AttemptsRemaining != nil && *apiErr.AttemptsRemaining > 0 {
 			message += fmt.Sprintf(" Attempts left: %d.", *apiErr.AttemptsRemaining)
 		} else {
-			message += " To get a new code, run: " + newCodeCommand
+			message = withoutNewCodeRequest(message) + " To get a new code, run: " + newCodeCommand
 			extra["nextCommand"] = newCodeCommand
 		}
 		if code == "" {
@@ -373,6 +383,19 @@ func apiError(outputKind string, err error, newCodeCommand string) error {
 		message = fmt.Sprintf("%s (code: %s)", message, code)
 	}
 	return newSignupError(outputKind, code, message, map[string]interface{}{"statusCode": apiErr.StatusCode})
+}
+
+// withoutNewCodeRequest removes the server sentence "Please request a new
+// code." because the command adds its own sentence with the command to run.
+func withoutNewCodeRequest(message string) string {
+	trimmed := strings.TrimSpace(message)
+	for _, sentence := range []string{"Please request a new code.", "Request a new code."} {
+		if strings.HasSuffix(strings.ToLower(trimmed), strings.ToLower(sentence)) {
+			return strings.TrimSpace(trimmed[:len(trimmed)-len(sentence)])
+		}
+	}
+
+	return trimmed
 }
 
 // newSignupError makes an error that the root command prints. For JSON output

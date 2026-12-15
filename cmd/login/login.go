@@ -119,17 +119,32 @@ func checkStoredToken(cmd *cobra.Command, client resources.Client) error {
 	path, _ := url.JoinPath(viper.GetString(cliflags.BaseURIFlag), tokenCheckPath)
 	_, err = client.MakeRequest(token, "GET", path, "application/json", nil, nil, false)
 	if err == nil {
-		return errors.NewError("Your access token is already set, and LaunchDarkly accepts it. " +
+		return tokenSetError(cmd, "Your access token is already set, and LaunchDarkly accepts it. "+
 			"To replace it, run `ldcli config --unset access-token`, then run `ldcli login`.")
 	}
 	if statusCode(err) != http.StatusUnauthorized {
-		return errors.NewError("Your access token is already set, and login cannot find if LaunchDarkly accepts it. " +
+		return tokenSetError(cmd, "Your access token is already set, and login cannot find if LaunchDarkly accepts it. "+
 			"To replace it, run `ldcli config --unset access-token`, then run `ldcli login`.")
 	}
 
 	fmt.Fprintln(cmd.ErrOrStderr(), "LaunchDarkly rejected the access token in the configuration file. Login will replace it.")
 
 	return nil
+}
+
+// tokenSetError is the error when login does not replace the stored token.
+// For JSON output the error is a JSON object, as for other commands.
+func tokenSetError(cmd *cobra.Command, message string) error {
+	if cliflags.GetOutputKind(cmd) != "json" {
+		return errors.NewError(message)
+	}
+	out, _ := json.Marshal(map[string]string{
+		"code":        "access_token_set",
+		"message":     message,
+		"nextCommand": "ldcli config --unset access-token",
+	})
+
+	return errors.NewError(string(out))
 }
 
 // statusCode returns the HTTP status of an error from resources.Client, or 0.

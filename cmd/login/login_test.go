@@ -90,6 +90,34 @@ func TestLoginHelp(t *testing.T) {
 	assert.Contains(t, out.String(), "Without --never-expires, the token's expiration follows your organization's settings. If your organization has no expiration settings, the token does not expire.")
 }
 
+func TestLoginRefusalIsJSONForJSONOutput(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	configPath := filepath.Join(dir, "config.yml")
+	require.NoError(t, os.WriteFile(configPath, []byte("access-token: api-old\n"), 0600))
+	viper.SetConfigFile(configPath)
+	require.NoError(t, viper.ReadInConfig())
+	viper.Set(cliflags.BaseURIFlag, "https://example.com")
+	viper.Set(cliflags.OutputFlag, "json")
+
+	client := &mockClient{}
+	client.Test(t)
+	client.On("MakeRequest", "api-old", "GET", "https://example.com/api/v2/caller-identity").Return([]byte(`{}`), nil).Once()
+
+	cmd := newLoginCmd(client, func(string) error { return nil })
+	cmd.SetArgs([]string{})
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	err := cmd.Execute()
+
+	require.Error(t, err)
+	assert.JSONEq(t, `{"code":"access_token_set","message":"Your access token is already set, and LaunchDarkly accepts it. `+
+		"To replace it, run `ldcli config --unset access-token`, then run `ldcli login`."+`","nextCommand":"ldcli config --unset access-token"}`, err.Error())
+	client.AssertExpectations(t)
+}
+
 func TestLoginWithStoredToken(t *testing.T) {
 	const checkPath = "https://example.com/api/v2/caller-identity"
 	tests := map[string]struct {
