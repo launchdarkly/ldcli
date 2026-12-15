@@ -116,7 +116,7 @@ func ClientError(outputKind string, err error, newCodeCommand string) error {
 	code := apiErr.Code
 
 	switch {
-	case code == signup.CodeTrialLimit:
+	case signup.IsTrialLimit(code):
 		reason := apiErr.Message
 		if reason == "" {
 			reason = "This email address has too many trial accounts."
@@ -149,6 +149,11 @@ func ClientError(outputKind string, err error, newCodeCommand string) error {
 		return NewError(outputKind, code,
 			"LaunchDarkly does not accept new signups now, so the command did not sign you up.",
 			map[string]interface{}{"statusCode": apiErr.StatusCode})
+
+	case code == signup.CodeAccountExists:
+		return NewError(outputKind, code,
+			"This email address already has a LaunchDarkly account, so LaunchDarkly did not create an account. Run `ldcli login` to use it.",
+			nil)
 
 	case apiErr.StatusCode == http.StatusConflict:
 		return NewError(outputKind, code,

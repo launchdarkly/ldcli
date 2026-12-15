@@ -474,6 +474,33 @@ func TestSignupVerify(t *testing.T) {
 		assert.Empty(t, h.token)
 	})
 
+	t.Run("accepts the old trial-limit code", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("Verify", baseURI, verifyInput("123456", false)).
+			Return(signup.VerifyResult{}, &signup.APIError{StatusCode: 403, Code: signup.CodeTrialLimitOld, Message: "You have reached the trial account limit."}).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		require.Error(t, r.err)
+		assert.Contains(t, r.err.Error(), "LaunchDarkly did not create an account.")
+		assert.Contains(t, r.err.Error(), "ldcli login")
+		assert.NotContains(t, r.err.Error(), "does not accept new signups")
+	})
+
+	t.Run("points to login for account_exists", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("Verify", baseURI, verifyInput("123456", false)).
+			Return(signup.VerifyResult{}, &signup.APIError{StatusCode: 409, Code: signup.CodeAccountExists,
+				Message: "This email address already has a LaunchDarkly account. Run ldcli login to use it."}).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		require.Error(t, r.err)
+		assert.JSONEq(t, `{"code":"account_exists","message":"This email address already has a LaunchDarkly account, so LaunchDarkly did not create an account. Run `+"`ldcli login`"+` to use it."}`, r.err.Error())
+		assert.Empty(t, h.token)
+	})
+
 	t.Run("does not repeat ldcli login when the trial-limit reason has it", func(t *testing.T) {
 		h := newHarness(t)
 		h.client.On("Verify", baseURI, verifyInput("123456", false)).

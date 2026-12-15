@@ -182,7 +182,7 @@ func claimError(outputKind string, err error, newCodeCommand string) error {
 			return signupcmd.NewError(outputKind, "unauthorized",
 				"LaunchDarkly did not accept the access token. The token is not for a pending account, or somebody claimed the account, or it expired.",
 				map[string]interface{}{"statusCode": apiErr.StatusCode})
-		case apiErr.StatusCode == http.StatusForbidden && apiErr.Code != signup.CodeTrialLimit:
+		case apiErr.StatusCode == http.StatusForbidden && !signup.IsTrialLimit(apiErr.Code):
 			// Not a signup, so the signup message for a 403 does not apply.
 			return signupcmd.NewError(outputKind, apiErr.Code, apiErr.Error(),
 				map[string]interface{}{"statusCode": apiErr.StatusCode})

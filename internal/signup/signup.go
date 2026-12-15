@@ -37,7 +37,12 @@ const (
 // Error codes that the routes can return. The CLI gives a next step for each one.
 const (
 	// CodeTrialLimit (403) means that the email address has too many trial accounts.
-	CodeTrialLimit = "trial_account_limit"
+	CodeTrialLimit = "trial_limit_reached"
+	// CodeTrialLimitOld is the code that the first version of gonfalon #85082 sent
+	// for the trial limit. IsTrialLimit accepts it too.
+	CodeTrialLimitOld = "trial_account_limit"
+	// CodeAccountExists (409) means that the email address already has an account.
+	CodeAccountExists = "account_exists"
 	// CodeSSOEnforced (409) means that the email domain belongs to a team that uses SSO.
 	CodeSSOEnforced = "sso_enforced"
 	// CodeRateLimited (429) means that the server got too many requests.
@@ -47,6 +52,11 @@ const (
 	// CodePendingExpired means that the pending account expired.
 	CodePendingExpired = "pending_account_expired"
 )
+
+// IsTrialLimit reports whether code is a trial-limit code.
+func IsTrialLimit(code string) bool {
+	return code == CodeTrialLimit || code == CodeTrialLimitOld
+}
 
 // ErrNotAvailable means that the server does not have the CLI signup routes,
 // or that the routes are turned off. The server returned 404.
