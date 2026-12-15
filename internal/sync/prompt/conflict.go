@@ -341,7 +341,9 @@ func againstSetting(resource PlannedResource) string {
 	switch {
 	case resource.Direction == syncdomain.SyncDirectionServerCanonical && resource.Action.changesServer():
 		return "server-canonical resource cannot push; choose launchdarkly"
-	case resource.Direction == syncdomain.SyncDirectionCodeCanonical && resource.Action.changesLocal():
+	case resource.Direction == syncdomain.SyncDirectionCodeCanonical && resource.Action.changesLocal() && !resource.SyncedElsewhere:
+		// A row that another working copy synced holds that copy's change in
+		// LaunchDarkly, so a pull brings the newest code and is allowed.
 		return "code-canonical resource cannot pull; choose local"
 	}
 	return ""

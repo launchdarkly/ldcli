@@ -40,7 +40,8 @@ func TestPlanAndOutcomeJSONIsStable(t *testing.T) {
 	stale.LookupKey, broken.LookupKey = "support/stale", "support/broken"
 	plan := Plan{Resources: []PlannedResource{
 		{ID: pushed, Action: ActionUpdateServer, Diff: variationDiff(&server, &local)},
-		{ID: stale, Action: ActionUpdateLocal, SyncedElsewhere: true},
+		// LaunchDarkly differs from the lock, so the note names the other copy's change.
+		{ID: stale, Action: ActionUpdateLocal, SyncedElsewhere: true, BaselineFingerprint: "a", ServerFingerprint: "b"},
 		{ID: broken, Action: ActionError, Error: "local mode \"agent\" does not match config mode \"completion\""},
 	}}
 
@@ -76,7 +77,7 @@ func TestPlanAndOutcomeJSONIsStable(t *testing.T) {
       "lookupKey": "support/stale",
       "action": "update_local",
       "syncedElsewhere": true,
-      "suggestion": "If the other working copy pushed its change to Git, run git pull before you sync. Then your sync.lock does not get a merge conflict."
+      "suggestion": "LaunchDarkly holds that change, so this sync pulls it. Run git pull afterwards, so that your sync.lock and theirs agree."
     },
     {
       "resourceKind": "variation",
@@ -424,24 +425,97 @@ func TestWritePlanDescribesMissingLaunchDarklyVariation(t *testing.T) {
 }
 
 func TestWritePlanNotesResourceSyncedByAnotherWorkingCopy(t *testing.T) {
-	plan := Plan{Resources: []PlannedResource{{ID: testResourceID(), Action: ActionUpdateLocal, SyncedElsewhere: true}}}
+	// LaunchDarkly differs from the lock, so the note names the other copy's change.
+	plan := Plan{Resources: []PlannedResource{{
+		ID: testResourceID(), Action: ActionUpdateLocal, SyncedElsewhere: true, BaselineFingerprint: "a", ServerFingerprint: "b",
+	}}}
 
 	var notes, data bytes.Buffer
 	writePlanNotes(&notes, plan)
 	require.NoError(t, writePlanOutput(&data, "json", plan, false))
 
 	assert.Equal(t, "Note: Another working copy synced variation production/support/default after your sync.lock. "+
-		"If the other working copy pushed its change to Git, run git pull before you sync. "+
-		"Then your sync.lock does not get a merge conflict.\n", notes.String())
+		"LaunchDarkly holds that change, so this sync pulls it. "+
+		"Run git pull afterwards, so that your sync.lock and theirs agree.\n", notes.String())
 	assert.Contains(t, data.String(), `"syncedElsewhere": true`)
-	assert.Contains(t, data.String(), `"suggestion": "If the other working copy pushed its change to Git`)
+	assert.Contains(t, data.String(), `"suggestion": "LaunchDarkly holds that change, so this sync pulls it.`)
 }
 
 func TestStaleSuggestionMatchesTheAction(t *testing.T) {
 	assert.Empty(t, staleSuggestion(PlannedResource{Action: ActionUpdateLocal}))
-	assert.Contains(t, staleSuggestion(PlannedResource{Action: ActionUpdateLocal, SyncedElsewhere: true}), "run git pull before you sync")
 	assert.Contains(t, staleSuggestion(PlannedResource{Action: ActionConflict, SyncedElsewhere: true}), "--conflict or --resolve")
-	assert.Contains(t, staleSuggestion(PlannedResource{Action: ActionInSync, SyncedElsewhere: true}), "run sync again")
+
+	// A stale pull names the other copy's change only when LaunchDarkly
+	// differs from the lock. Otherwise a rule or the managed setting pulls
+	// LaunchDarkly over a local edit, or the pull restores a missing file.
+	pull := PlannedResource{Action: ActionUpdateLocal, SyncedElsewhere: true, BaselineFingerprint: "a", Local: &syncdomain.Variation{}}
+	gitPull := " Run git pull afterwards, so that your sync.lock and theirs agree."
+	pull.ServerFingerprint = "b"
+	assert.Equal(t, "LaunchDarkly holds that change, so this sync pulls it."+gitPull, staleSuggestion(pull))
+	pull.ServerFingerprint = "a"
+	assert.Equal(t, "A LaunchDarkly sync rule or the managed setting owns the resource, "+
+		"so this sync pulls LaunchDarkly over your local edit."+gitPull, staleSuggestion(pull))
+	pull.Local = nil
+	assert.Equal(t, "Your file is missing, so this sync restores it from LaunchDarkly."+gitPull, staleSuggestion(pull))
+
+	// A stale conflict names the local change that blocks the pull: the file,
+	// or a tool or skill that the file uses.
+	conflict := PlannedResource{Action: ActionConflict, SyncedElsewhere: true, BaselineFingerprint: "a", ServerFingerprint: "b"}
+	choose := " Choose a side with --conflict or --resolve, or run git pull to get the other change first and then run sync again."
+	conflict.LocalFingerprint = "c"
+	assert.Equal(t, "Your file changed too."+choose, staleSuggestion(conflict))
+	conflict.LocalFingerprint, conflict.attachmentConflict = "a", true
+	assert.Equal(t, "A tool or skill that your file uses changed locally too."+choose, staleSuggestion(conflict))
+	conflict.attachmentConflict = false
+	assert.Equal(t, "A local change blocks the pull."+choose, staleSuggestion(conflict))
+	assert.Contains(t, staleSuggestion(PlannedResource{Action: ActionInSync, SyncedElsewhere: true}), "records your entry in the remote manifest")
+
+	// Each other stale action names what the sync does, and then asks for
+	// the git pull.
+	for _, test := range []struct {
+		resource PlannedResource
+		want     string
+	}{
+		{PlannedResource{Action: ActionUpdateManifest}, "This sync records your entry in the remote manifest."},
+		{PlannedResource{Action: ActionCreateServer}, "This sync creates your file in LaunchDarkly."},
+		{PlannedResource{Action: ActionUpdateServer}, "This sync pushes your file to LaunchDarkly."},
+		{
+			PlannedResource{Action: ActionUpdateServer, ServerHasStaleAttachmentPins: true, LocalFingerprint: "a", ServerFingerprint: "a"},
+			"This sync repins the tools and skills of your file in LaunchDarkly.",
+		},
+		{PlannedResource{Action: ActionDeleteLocal}, "This sync removes your file, because LaunchDarkly no longer has the resource."},
+		{PlannedResource{Action: ActionRemoveManifest}, "This sync forgets the resource in the remote manifest."},
+		{PlannedResource{Action: ActionError}, "This sync applies nothing to it until you fix the error."},
+	} {
+		test.resource.SyncedElsewhere = true
+		assert.Equal(t, test.want+" Run git pull afterwards, so that both sync.lock files agree.",
+			staleSuggestion(test.resource), string(test.resource.Action))
+	}
+}
+
+// A stale row that is in sync has no file or LaunchDarkly change, but the
+// apply writes its entry to the remote manifest. The plan and the result
+// count it, so that the manifest write does not look like a no-op.
+func TestPlanAndResultCountAStaleInSyncRowAsAManifestEntry(t *testing.T) {
+	stale := PlannedResource{ID: testResourceID(), Action: ActionInSync, SyncedElsewhere: true}
+	other := PlannedResource{
+		ID:     ResourceID{Kind: syncdomain.KindVariation, ProjectKey: "production", LookupKey: "support/other"},
+		Action: ActionInSync,
+	}
+	plan := Plan{Resources: []PlannedResource{stale, other}}
+
+	var output bytes.Buffer
+	require.NoError(t, writePlanReview(&output, "plaintext", plan, 0, false))
+	assert.Equal(t, "1 manifest entry to record. 1 in sync.\n", output.String())
+	assert.Equal(t, "2 manifest entries to record.", planSummary(Plan{Resources: []PlannedResource{stale, stale}}))
+
+	output.Reset()
+	outcomes := []ResourceOutcome{
+		{ID: stale.ID, Action: ActionInSync, Status: OutcomeSucceeded},
+		{ID: other.ID, Action: ActionInSync, Status: OutcomeSucceeded},
+	}
+	require.NoError(t, writeOutcomeOutput(&output, "plaintext", plan, outcomes))
+	assert.Equal(t, "0 applied, 1 manifest entry recorded. 1 in sync.\n", output.String())
 }
 
 func TestWritePlanRendersHumanFriendlyAttachmentDiff(t *testing.T) {
