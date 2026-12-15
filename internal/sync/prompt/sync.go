@@ -62,7 +62,7 @@ func (runner Runner) runWorkspaceSyncWithSource(
 		writeDescriptorPreview(options.ErrorOutput, *prepared)
 	}
 	if options.dryRun() {
-		writePlanNotes(options.ErrorOutput, reviewed.plan)
+		writePlanNotes(options.ErrorOutput, reviewed.plan, terminalWidth(options.ErrorOutput))
 		if err := writePlanOutput(options.Output, options.OutputKind, reviewed.plan, options.Diff); err != nil {
 			return err
 		}
@@ -249,7 +249,7 @@ func (runner Runner) applyPlan(
 	if err := writeOutcomeOutput(options.Output, options.OutputKind, plan, outcomes); err != nil {
 		failures = append(failures, err)
 	}
-	writeRepinNotes(options.ErrorOutput, plan, outcomes)
+	writeRepinNotes(options.ErrorOutput, plan, outcomes, terminalWidth(options.ErrorOutput))
 	return outcomes, errors.Join(failures...)
 }
 

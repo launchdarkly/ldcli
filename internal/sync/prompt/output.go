@@ -196,12 +196,13 @@ func writeOutcomeOutput(out io.Writer, outputKind string, plan Plan, outcomes []
 	}
 
 	console := syncconsole.New(out)
+	width := terminalWidth(out)
 	if len(rows) != 0 {
-		writeRows(console, outputKind, []string{"Result", "Resource", "Reason"}, rows, terminalWidth(out))
+		writeRows(console, outputKind, []string{"Result", "Resource", "Reason"}, rows, width)
 		_ = console.Line("")
 	}
 	for _, failure := range failures {
-		_ = console.Printf("Failed: %s: %s\n", failure.ID.Label(), failure.Error)
+		_ = console.Wrapf(width, failedIndent, "Failed: %s: %s\n", failure.ID.Label(), failure.Error)
 	}
 	_ = console.Line(resultTotals(len(rows), len(failures), recorded, inSync))
 	return nil
@@ -290,21 +291,22 @@ func emptyPlanMessage(scope syncdomain.Scope) string {
 
 // writePlanNotes writes one line for each resource that another working copy
 // synced after this working copy wrote its sync.lock file, and one line for
-// the standalone tool and skill files that a prompts plan leaves out.
-func writePlanNotes(out io.Writer, plan Plan) {
+// the standalone tool and skill files that a prompts plan leaves out. The
+// notes wrap at width columns, and a width of zero means no wrapping.
+func writePlanNotes(out io.Writer, plan Plan, width int) {
 	console := syncconsole.New(out)
 	for _, resource := range plan.Resources {
 		if resource.SyncedElsewhere {
-			_ = console.Printf(
+			_ = console.Wrapf(width, noteIndent,
 				"Note: Another working copy synced %s after your sync.lock. %s\n", resource.ID.Label(), staleSuggestion(resource),
 			)
 		}
 		if resource.showsManagedNote() {
-			_ = console.Printf("Note: %s\n", syncdomain.ManagedInLaunchDarklyMessage(resource.ID))
+			_ = console.Wrapf(width, noteIndent, "Note: %s\n", syncdomain.ManagedInLaunchDarklyMessage(resource.ID))
 		}
 	}
 	for _, note := range plan.flagNotes {
-		_ = console.Printf("Note: %s\n", note)
+		_ = console.Wrapf(width, noteIndent, "Note: %s\n", note)
 	}
 
 	var counts []string
@@ -320,14 +322,16 @@ func writePlanNotes(out io.Writer, plan Plan) {
 		if total == 1 {
 			verb = "is"
 		}
-		_ = console.Printf("Note: %s %s not in this plan. Run ldcli sync all to include them.\n", strings.Join(counts, " and "), verb)
+		_ = console.Wrapf(width, noteIndent,
+			"Note: %s %s not in this plan. Run ldcli sync all to include them.\n", strings.Join(counts, " and "), verb)
 	}
 }
 
 // writeRepinNotes writes one line for each local variation that uses a tool or
 // a skill that a sync of tools or skills pushed. That sync does not write
-// variations, so the variation repins on the next sync of prompts.
-func writeRepinNotes(out io.Writer, plan Plan, outcomes []ResourceOutcome) {
+// variations, so the variation repins on the next sync of prompts. The notes
+// wrap at width columns.
+func writeRepinNotes(out io.Writer, plan Plan, outcomes []ResourceOutcome, width int) {
 	if plan.Scope.Includes(syncdomain.KindVariation) {
 		return
 	}
@@ -337,7 +341,8 @@ func writeRepinNotes(out io.Writer, plan Plan, outcomes []ResourceOutcome) {
 			continue
 		}
 		for _, variation := range plan.Resources[index].usedBy {
-			_ = console.Printf("Note: Prompt %s uses %s %s. It repins on the next ldcli sync prompts or ldcli sync all.\n",
+			_ = console.Wrapf(width, noteIndent,
+				"Note: Prompt %s uses %s %s. It repins on the next ldcli sync prompts or ldcli sync all.\n",
 				variation, outcome.ID.Kind, outcome.ID.LookupKey)
 		}
 	}
@@ -659,7 +664,9 @@ func writeRows(console syncconsole.Writer, outputKind string, headers []string, 
 }
 
 // writeTextRows lines up the columns of every row. Each diff follows its row,
-// with a blank line before the next row.
+// with a blank line before the next row. When the rows are wider than the
+// terminal, the reason cells wrap under their column, or the cells of each
+// row stack one per line. See fitColumns.
 func writeTextRows(console syncconsole.Writer, columns int, groups [][]reviewRow, width int) {
 	widths := make([]int, columns)
 	for _, group := range groups {
@@ -669,6 +676,7 @@ func writeTextRows(console syncconsole.Writer, columns int, groups [][]reviewRow
 			}
 		}
 	}
+	widths, fits := fitColumns(widths, width)
 
 	afterDiff := false
 	for _, group := range groups {
@@ -680,14 +688,9 @@ func writeTextRows(console syncconsole.Writer, columns int, groups [][]reviewRow
 			if index > 0 && group[index-1].diff != "" {
 				_ = console.Line("")
 			}
-			var line strings.Builder
-			for column, cell := range row.cells {
-				line.WriteString(cell)
-				if column < len(row.cells)-1 {
-					line.WriteString(strings.Repeat(" ", widths[column]-lipgloss.Width(cell)+3))
-				}
+			for _, line := range rowLines(row.cells, widths, width, fits) {
+				_ = console.Line(line)
 			}
-			_ = console.Printf("  %s\n", strings.TrimRight(line.String(), " "))
 			_ = console.Write(row.diff)
 		}
 		afterDiff = group[len(group)-1].diff != ""

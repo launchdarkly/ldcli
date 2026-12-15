@@ -202,8 +202,9 @@ func TestWritePlanReviewColorsSizesOnATerminal(t *testing.T) {
 	require.NoError(t, writePlanReview(&plain, "plaintext", reviewTestPlan(), 0, false))
 	useColorTerminal(t, "")
 
+	// The rows are 86 columns wide, so a terminal of 90 columns fits them.
 	var output bytes.Buffer
-	require.NoError(t, writePlanReview(&output, "plaintext", reviewTestPlan(), 80, false))
+	require.NoError(t, writePlanReview(&output, "plaintext", reviewTestPlan(), 90, false))
 
 	rendered := output.String()
 	assert.Contains(t, rendered, "  push       production/support/default   instructions changed                   "+
@@ -432,7 +433,7 @@ func TestWritePlanNotesResourceSyncedByAnotherWorkingCopy(t *testing.T) {
 	}}}
 
 	var notes, data bytes.Buffer
-	writePlanNotes(&notes, plan)
+	writePlanNotes(&notes, plan, 0)
 	require.NoError(t, writePlanOutput(&data, "json", plan, false))
 
 	assert.Equal(t, "Note: Another working copy synced variation production/support/default after your sync.lock. "+
@@ -777,4 +778,89 @@ func TestWritePlanOutputJSONCarriesTheFilesOfAPull(t *testing.T) {
 	assert.Equal(t, "new\n", files[0].After)
 	assert.Nil(t, files[1].Before, "a created file has no content before the sync")
 	assert.Equal(t, "{}\n", files[1].After)
+}
+
+// narrowTestPlan is a plan with one long resource name, as in a repository
+// that keeps its prompts under a long project key.
+func narrowTestPlan() Plan {
+	server, local := testVariation("Support"), testVariation("Support")
+	local.Instructions = "Help briefly"
+	id := ResourceID{Kind: syncdomain.KindVariation, ProjectKey: "cliff-sot-playground", LookupKey: "blitz-linked/python"}
+	return Plan{
+		Resources:  []PlannedResource{{ID: id, Action: ActionUpdateServer, Local: &local, Server: &server, Diff: variationDiff(&server, &local)}},
+		standalone: map[syncdomain.Kind]int{syncdomain.KindTool: 1},
+	}
+}
+
+// assertFitsWidth checks that no line of output is wider than width and that
+// each of the words is still whole.
+func assertFitsWidth(t *testing.T, output string, width int, words ...string) {
+	t.Helper()
+	plain := ansi.Strip(output)
+	for _, line := range strings.Split(plain, "\n") {
+		assert.LessOrEqual(t, lipgloss.Width(line), width, "line %q is too wide", line)
+	}
+	fields := strings.Fields(plain)
+	for _, word := range words {
+		assert.Contains(t, fields, word, "the word %q is broken in %q", word, plain)
+	}
+}
+
+func TestWritePlanNotesWrapAtTerminalWidth(t *testing.T) {
+	var notes bytes.Buffer
+	writePlanNotes(&notes, narrowTestPlan(), 50)
+
+	assert.Equal(t, "Note: 1 standalone tool is not in this plan. Run\n      ldcli sync all to include them.\n", notes.String())
+	assertFitsWidth(t, notes.String(), 50, "standalone", "include", "them.")
+}
+
+func TestWritePlanReviewStacksRowCellsInNarrowTerminal(t *testing.T) {
+	var output bytes.Buffer
+	require.NoError(t, writePlanReview(&output, "plaintext", narrowTestPlan(), 50, false))
+
+	assert.Equal(t, `1 change: 1 prompt push.
+
+Prompts
+  push
+    cliff-sot-playground/blitz-linked/python
+    instructions changed
+    +1 -1
+`, ansi.Strip(output.String()))
+	assertFitsWidth(t, output.String(), 50, "cliff-sot-playground/blitz-linked/python", "instructions", "changed")
+}
+
+func TestWritePlanReviewWrapsReasonUnderItsColumn(t *testing.T) {
+	var output bytes.Buffer
+	require.NoError(t, writePlanReview(&output, "plaintext", narrowTestPlan(), 72, false))
+
+	assert.Equal(t, `1 change: 1 prompt push.
+
+Prompts
+  push   cliff-sot-playground/blitz-linked/python   instructions   +1 -1
+                                                    changed
+`, ansi.Strip(output.String()))
+	assertFitsWidth(t, output.String(), 72, "instructions", "changed")
+}
+
+func TestWritePlanReviewKeepsRowsThatFit(t *testing.T) {
+	var wide, unlimited bytes.Buffer
+	require.NoError(t, writePlanReview(&wide, "plaintext", narrowTestPlan(), 120, false))
+	require.NoError(t, writePlanReview(&unlimited, "plaintext", narrowTestPlan(), 0, false))
+
+	assert.Equal(t, ansi.Strip(unlimited.String()), ansi.Strip(wide.String()))
+	assert.Contains(t, unlimited.String(), "  push   cliff-sot-playground/blitz-linked/python   instructions changed   +1 -1\n")
+}
+
+func TestWritePlanNotesWrapConflictFlagNotesAtTerminalWidth(t *testing.T) {
+	plan := Plan{flagNotes: []string{
+		"--conflict=push has no effect on variation cliff-sot-playground/blitz-linked/python: the repository owns it, so sync pushes.",
+	}}
+
+	var notes bytes.Buffer
+	writePlanNotes(&notes, plan, 50)
+
+	assert.Equal(t, "Note: --conflict=push has no effect on variation\n"+
+		"      cliff-sot-playground/blitz-linked/python:\n"+
+		"      the repository owns it, so sync pushes.\n", notes.String())
+	assertFitsWidth(t, notes.String(), 50, "--conflict=push", "cliff-sot-playground/blitz-linked/python:", "pushes.")
 }
