@@ -495,6 +495,8 @@ func planReason(resource PlannedResource) string {
 		return "same as LaunchDarkly"
 	case resource.Action == ActionRemoveManifest:
 		return "gone on both sides"
+	case resource.serverNewer:
+		return "LaunchDarkly has a newer version"
 	case resource.Action == ActionConflict:
 		return "changed on both sides"
 	case resource.Action == ActionError:

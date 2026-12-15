@@ -61,6 +61,12 @@ var linkExamples = map[syncdomain.Kind]string{
   ldcli sync skills link --file .agents/skills/refunds/SKILL.md --list`,
 }
 
+// linkRuntimeHelp tells the user what the app needs after a link of a prompt
+// variation.
+var linkRuntimeHelp = map[syncdomain.Kind]string{
+	syncdomain.KindVariation: " After a link, the output names the AI SDK call that your app must make at runtime for targeting, rollouts, and monitoring.",
+}
+
 // newLinkCmd creates the link command of one resource kind. Link records a
 // .ref.yaml descriptor for a repository source and then syncs the resource.
 func newLinkCmd(client resources.Client, kind syncdomain.Kind) *cobra.Command {
@@ -79,6 +85,7 @@ func newLinkCmd(client resources.Client, kind syncdomain.Kind) *cobra.Command {
 			"In a terminal, link asks for %s when the flags do not name them. With --dry-run, link shows the descriptor and the plan and writes nothing. "+
 			"With --list, link reads the file and lists the values that --select can pick, with the link command of each one. It links nothing.",
 			noun, noun, noun, asks) +
+			linkRuntimeHelp[kind] +
 			"\n\n" + selectAndMapHelp(kind),
 		Example: linkExamples[kind],
 		Args:    validatedArgs(cobra.NoArgs),

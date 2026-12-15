@@ -118,6 +118,7 @@ func parsePython(document adapter.Document, imported map[string]*adapter.Node) (
 		for index, call := range calls {
 			fields := pythonPromptFields(call, aliases, document.Data, constants)
 			resource := adapter.ResourceAt(id, fields, int(node.StartByte()), int(node.EndByte()))
+			resource.Call = pythonPromptCallKind(call, aliases, document.Data)
 			switch {
 			case len(calls) > 1:
 				// The ordinal is the position of the prompt in the chain.
@@ -151,6 +152,7 @@ func parsePython(document adapter.Document, imported map[string]*adapter.Node) (
 			fields := pythonPromptFields(node, aliases, document.Data, constants)
 			id := pythonQualifiedCallID(node, callable, document.Data)
 			resource := adapter.ResourceAt(id, fields, int(node.StartByte()), int(node.EndByte()))
+			resource.Call = pythonPromptCallKind(node, aliases, document.Data)
 			fallbacks.Distinguish(resource, id)
 			collections["prompts"] = append(collections["prompts"], resource)
 		}
@@ -460,7 +462,7 @@ func pythonPromptFields(
 	}
 	fields := pythonKeywordFields(call, source, constants)
 	if len(arguments) != 0 {
-		if kinds[callable] == "prompt-template" {
+		if kind := kinds[callable]; kind == "prompt-template" || kind == "llama-prompt-template" {
 			fields["template"] = pythonValue(arguments[0], source, constants)
 		} else if _, exists := fields["messages"]; !exists {
 			fields["messages"] = pythonMessages(arguments[0], source, constants)
@@ -470,7 +472,23 @@ func pythonPromptFields(
 }
 
 func isPythonPromptKind(kind string) bool {
-	return kind == "prompt-template" || kind == "chat-prompt"
+	return kind == "prompt-template" || kind == "chat-prompt" || kind == "llama-prompt-template"
+}
+
+// pythonPromptCallKind names the framework of a prompt template call:
+// langchain-prompt for LangChain, and llama-prompt for LlamaIndex.
+func pythonPromptCallKind(call *sitter.Node, aliases pythonAliases, source []byte) string {
+	callable := code.Text(call.ChildByFieldName("function"), source)
+	owner, _, qualified := code.SplitMethod(callable)
+	kinds := aliases.at(call, source)
+	kind := kinds[callable]
+	if qualified && kind == "" {
+		kind = kinds[owner]
+	}
+	if kind == "llama-prompt-template" {
+		return "llama-prompt"
+	}
+	return "langchain-prompt"
 }
 
 // pythonKeywordArgument returns the value of a keyword argument, or nil.

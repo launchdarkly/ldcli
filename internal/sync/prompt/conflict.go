@@ -199,7 +199,9 @@ func groupConflicts(plan Plan) []conflictGroup {
 	var groups []conflictGroup
 	visited := make([]bool, len(plan.Resources))
 	for start, resource := range plan.Resources {
-		if visited[start] || resource.Action != ActionConflict {
+		// A conflict that LaunchDarkly has a newer version for is not a choice
+		// of sides. Only --force resolves it.
+		if visited[start] || resource.Action != ActionConflict || resource.serverNewer {
 			continue
 		}
 		visited[start] = true
@@ -210,7 +212,7 @@ func groupConflicts(plan Plan) []conflictGroup {
 				// A row that only conflicts need keeps its own action, unless
 				// it is a conflict itself. applyConflictResolutions decides it.
 				if visited[candidate] ||
-					row.Action == ActionError ||
+					row.Action == ActionError || row.serverNewer ||
 					(len(row.conflictUses) != 0 && row.Action != ActionConflict) ||
 					(row.ID.Kind != syncdomain.KindVariation && row.Action == ActionDeleteLocal) ||
 					!sharesChangedAttachment(plan.Resources[members[next]], row) {
