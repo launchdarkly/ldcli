@@ -330,7 +330,8 @@ func TestClaimServerShapes(t *testing.T) {
 		r := h.run(t, "--email", email)
 
 		require.Error(t, r.err)
-		assert.Contains(t, r.err.Error(), "The pending account expired")
+		assert.Contains(t, r.err.Error(), "The pending account expired. LaunchDarkly deletes expired accounts. To create an account, ")
+		assert.NotContains(t, r.err.Error(), "deleted it")
 		assert.Contains(t, r.err.Error(), "ldcli config --unset access-token")
 		assert.Contains(t, r.err.Error(), "ldcli signup --email <address>")
 	})

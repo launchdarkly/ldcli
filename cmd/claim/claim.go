@@ -191,7 +191,7 @@ func claimError(outputKind string, err error, newCodeCommand string) error {
 				extra)
 		case apiErr.Code == signup.CodePendingExpired || apiErr.StatusCode == http.StatusGone:
 			return signupcmd.NewError(outputKind, signup.CodePendingExpired,
-				"The pending account expired, and LaunchDarkly deleted it. To create an account, "+unsetTokenStep+
+				"The pending account expired. LaunchDarkly deletes expired accounts. To create an account, "+unsetTokenStep+
 					", then run `ldcli signup --email <address>`.",
 				extra)
 		case apiErr.StatusCode == http.StatusUnauthorized:

@@ -49,3 +49,34 @@ func TestClaimThroughRoot_ReplacesTokenInConfigFile(t *testing.T) {
 	assert.Equal(t, "default", conf.Project)
 	client.AssertExpectations(t)
 }
+
+func TestClaimThroughRoot_WritesBaseURIToConfigFile(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	t.Setenv("LD_ACCESS_TOKEN", "")
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	configPath := filepath.Join(dir, "ldcli", "config.yml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(configPath), 0o700))
+	require.NoError(t, os.WriteFile(configPath, []byte("access-token: api-pending\n"), 0o600))
+	viper.SetConfigFile(configPath)
+	require.NoError(t, viper.ReadInConfig())
+
+	client := &signup.MockClient{}
+	client.On("ClaimVerify", "http://localhost:8090", "api-pending", mock.Anything).
+		Return(signup.Account{AccessToken: "api-claimed", AccountID: "acct-1", ProjectKey: "default"}, nil).Once()
+
+	_, err := cmd.CallCmd(
+		t,
+		cmd.APIClients{SignupClient: client},
+		analytics.NoopClientFn{}.Tracker(),
+		[]string{"claim", "--email", "dev@example.com", "--code", "123456", "--base-uri", "http://localhost:8090"},
+	)
+
+	require.NoError(t, err)
+	conf, err := config.New(configPath, os.ReadFile)
+	require.NoError(t, err)
+	assert.Equal(t, "api-claimed", conf.AccessToken)
+	assert.Equal(t, "http://localhost:8090", conf.BaseURI)
+	client.AssertExpectations(t)
+}
