@@ -51,8 +51,10 @@ or the environment "test". If the project does not show which package manager
 it uses, setup stops and lists the values for --package-manager.
 
 When stdout is not a terminal, the output is JSON. You can run setup --yes
-again. It skips the steps that are complete.`,
-		Example: `  # Set up the project in the current directory with no prompts
+again. It skips the steps that are complete.
+
+Examples:
+  # Set up the project in the current directory with no prompts
   ldcli setup --yes
 
   # Choose the project, the environment, and the package manager

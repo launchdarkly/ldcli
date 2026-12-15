@@ -107,6 +107,35 @@ LaunchDarkly CLI commands:
 - `setup` guides you through creating your first flag, connecting an SDK, and evaluating your flag in your Test environment
 - `dev-server` lets you start a local server and retrieve flag values from a LaunchDarkly source environment so you can test your code locally. For assistance starting with or running dev-server, refer to the [reference docs](https://launchdarkly.com/docs/guides/flags/ldcli-dev-server).
 
+### Setup with no prompts
+
+`ldcli setup --yes` runs the setup steps with no prompts and exits. Use it in a script, in CI, or from a coding agent. It does these steps in order:
+
+1. Detect the language, the SDK, and the package manager of the project.
+2. Choose the project and the environment.
+3. Install the SDK package.
+4. Create the flag `my-new-flag`. If the flag exists, setup uses it.
+5. Write the SDK initialization code into the entry file.
+
+```sh-session
+ldcli setup --yes
+ldcli setup --yes --project my-project --environment production --package-manager pnpm
+```
+
+These flags are optional. Each flag sets one value that setup otherwise chooses:
+
+| Flag | Default |
+| --- | --- |
+| `--project` | The only project in the account, or the project `default` |
+| `--environment` | The only environment in the project, or the environment `test` |
+| `--sdk-id` | The SDK that setup detects, for example `node-server` |
+| `--package-manager` | The package manager that the project uses, for example `npm` or `pnpm` |
+| `--path` | The current directory |
+
+If the project does not show which package manager it uses, setup stops before it changes anything. The error lists the values for `--package-manager`. If the account has more than one project and no project `default`, setup stops and lists the values for `--project`.
+
+When stdout is not a terminal, the output is JSON. The `next_steps` field lists the work that you must do by hand, for example a manual install for Java. If the SDK install fails, setup exits with status 1. You can run `setup --yes` again. It skips the steps that are complete.
+
 ### Observability Commands
 
 The `observability` commands (alias `o11y`) query logs, traces, aggregations, and attribute keys from LaunchDarkly observability. They take the LaunchDarkly project key and your access token. You do not need the observability project ID.
