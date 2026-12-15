@@ -39,7 +39,11 @@ type InitResult struct {
 	// this run, so nothing was written. Setup is complete either way, which is why
 	// it accompanies Success.
 	AlreadyInitialized bool `json:"already_initialized,omitempty"`
-	Success            bool `json:"success"`
+	// HardcodedSDKKey reports that the entry file, initialized by an earlier ldcli
+	// version, has an SDK key in its code. Setup does not change the file, so the
+	// user must change it to read LAUNCHDARKLY_SDK_KEY.
+	HardcodedSDKKey bool `json:"hardcoded_sdk_key,omitempty"`
+	Success         bool `json:"success"`
 }
 
 // appendSafeSDKs lists SDKs whose entry file is an interpreted script executed
@@ -274,6 +278,7 @@ func (i Initializer) InjectIntoFile(sdkID, filePath string, cfg InitConfig) (*In
 			SDKID:              sdkID,
 			FilePath:           filePath,
 			AlreadyInitialized: true,
+			HardcodedSDKKey:    hasHardcodedSDKKey(content),
 			Success:            true,
 		}, nil
 	}

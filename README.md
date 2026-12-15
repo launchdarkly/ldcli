@@ -130,9 +130,9 @@ LaunchDarkly CLI commands:
 1. Detect the language, the SDK, and the package manager of the project.
 2. Choose the project and the environment.
 3. Write the SDK key to `.env`, and add `.env` to `.gitignore`.
-4. Install the SDK package.
+4. Install the SDK package and the library that reads `.env`.
 5. Create the flag `my-new-flag`. If the flag exists, setup uses it.
-6. Write the SDK initialization code into the entry file.
+6. Write the SDK initialization code into the entry file. The code reads the SDK key from `LAUNCHDARKLY_SDK_KEY`.
 
 ```sh-session
 ldcli setup --yes
@@ -152,6 +152,21 @@ These flags are optional. Each flag sets one value that setup otherwise chooses:
 If the project does not show which package manager it uses, setup stops before it changes anything. The error lists the values for `--package-manager`. If the account has more than one project and no project `default`, setup stops and lists the values for `--project`.
 
 Setup writes the SDK key to `.env` in the project directory as `LAUNCHDARKLY_SDK_KEY`. If `.env` exists, setup changes only that line, or adds it. If you set the environment variable `LAUNCHDARKLY_SDK_KEY`, setup uses its value. Else setup reads the key of the environment from LaunchDarkly. Setup adds `.env` to `.gitignore`. If `.gitignore` does not exist, setup creates it. The output never shows the key. It shows a masked form, for example `sdk-****1234`.
+
+The code that setup writes never holds the SDK key. It loads `.env` and reads `LAUNCHDARKLY_SDK_KEY`. If the variable is not set, the app stops with an error that names it. A variable that is set in the environment wins over `.env`. To use another key, change only `.env`. This table shows how each language loads `.env`:
+
+| SDK | How the code loads `.env` |
+| --- | --- |
+| Node.js | `process.loadEnvFile()`, in Node.js 20.12 and later. No new package. |
+| Python | `load_dotenv()` from `python-dotenv` |
+| Ruby | `require 'dotenv/load'` from the `dotenv` gem |
+| Go | `godotenv.Load()` from `github.com/joho/godotenv` |
+| .NET | `DotNetEnv.Env.NoClobber().Load()` from `DotNetEnv` |
+| Java | `Dotenv.configure().ignoreIfMissing().load()` from `io.github.cdimascio:dotenv-java` |
+
+Setup installs the library with the same command as the SDK. For Java, you add both packages by hand. Client-side and mobile SDKs do not use the SDK key. Their code holds the client-side ID or the mobile key, because a browser or a phone cannot read `.env`.
+
+If an entry file has an SDK key in its code from an earlier ldcli version, setup does not change the file. The `next_steps` field tells you to change the code to read `LAUNCHDARKLY_SDK_KEY`.
 
 When stdout is not a terminal, the output is JSON. The `next_steps` field lists the work that you must do by hand, for example a manual install for Java. If the SDK install fails, setup exits with status 1. You can run `setup --yes` again. It skips the steps that are complete.
 

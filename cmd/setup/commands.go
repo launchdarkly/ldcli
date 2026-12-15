@@ -119,7 +119,19 @@ func (m wizardModel) runInit() tea.Cmd {
 		if err != nil {
 			return wizardErrMsg{err: err}
 		}
-		return initDoneMsg{result: result}
+		// The init code reads the SDK key from LAUNCHDARKLY_SDK_KEY, so the key goes
+		// to .env in the project directory.
+		var envFile *setup.EnvFileResult
+		if m.sdkKey != "" {
+			dir, err := os.Getwd()
+			if err != nil {
+				return wizardErrMsg{err: err}
+			}
+			if envFile, err = setup.SaveSDKKey(dir, m.sdkKey, "api"); err != nil {
+				return wizardErrMsg{err: err}
+			}
+		}
+		return initDoneMsg{result: result, envFile: envFile}
 	}
 }
 

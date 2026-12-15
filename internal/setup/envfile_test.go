@@ -10,11 +10,11 @@ import (
 )
 
 func TestMaskKey(t *testing.T) {
-	assert.Equal(t, "sdk-****cdef", maskKey("sdk-01234567-89ab-cdef"))
-	assert.Equal(t, "mob-****cdef", maskKey("mob-01234567-89ab-cdef"))
-	assert.Equal(t, "****cdef", maskKey("0123456789abcdef"))
-	assert.Equal(t, "****", maskKey("short"))
-	assert.Equal(t, "a sdk-****cdef b", maskSecrets("a sdk-01234567-89ab-cdef b", "sdk-01234567-89ab-cdef", ""))
+	assert.Equal(t, "sdk-****cdef", MaskKey("sdk-01234567-89ab-cdef"))
+	assert.Equal(t, "mob-****cdef", MaskKey("mob-01234567-89ab-cdef"))
+	assert.Equal(t, "****cdef", MaskKey("0123456789abcdef"))
+	assert.Equal(t, "****", MaskKey("short"))
+	assert.Equal(t, "a sdk-****cdef b", MaskSecrets("a sdk-01234567-89ab-cdef b", "sdk-01234567-89ab-cdef", ""))
 }
 
 func readFile(t *testing.T, path string) string {
@@ -95,3 +95,23 @@ func TestEnsureEnvFileIgnored(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+func TestSaveSDKKey(t *testing.T) {
+	dir := t.TempDir()
+	res, err := SaveSDKKey(dir, "sdk-01234567-89ab-cdef-0123-456789abcdef", "env")
+	require.NoError(t, err)
+	assert.Equal(t, &EnvFileResult{
+		Path:             filepath.Join(dir, ".env"),
+		Variable:         "LAUNCHDARKLY_SDK_KEY",
+		SDKKey:           "sdk-****cdef",
+		Source:           "env",
+		Gitignore:        filepath.Join(dir, ".gitignore"),
+		GitignoreUpdated: true,
+	}, res)
+}
+
+func TestHasHardcodedSDKKey(t *testing.T) {
+	assert.True(t, hasHardcodedSDKKey("LaunchDarkly.init('sdk-01234567-89ab-cdef-0123-456789abcdef');"))
+	assert.False(t, hasHardcodedSDKKey("LaunchDarkly.init(process.env.LAUNCHDARKLY_SDK_KEY);"))
+	assert.False(t, hasHardcodedSDKKey("const key = 'sdk-demo';"))
+}

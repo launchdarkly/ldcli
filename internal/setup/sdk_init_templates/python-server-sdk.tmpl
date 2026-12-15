@@ -2,7 +2,17 @@ import ldclient
 from ldclient import Context
 from ldclient.config import Config
 # --- init ---
-ldclient.set_config(Config("{{.SDKKey}}"))
+import os
+
+from dotenv import load_dotenv
+
+# Read LAUNCHDARKLY_SDK_KEY from .env. A variable that is already set in the
+# environment wins. A missing .env file is not an error.
+load_dotenv()
+ld_sdk_key = os.environ.get("LAUNCHDARKLY_SDK_KEY")
+if not ld_sdk_key:
+    raise RuntimeError("LAUNCHDARKLY_SDK_KEY is not set. Add it to .env or set it in the environment.")
+ldclient.set_config(Config(ld_sdk_key))
 ld_client = ldclient.get()
 
 context = Context.builder("example-user-key").name("Example User").build()

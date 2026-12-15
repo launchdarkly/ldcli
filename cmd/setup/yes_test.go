@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -221,7 +222,9 @@ func TestSetupYes_PerDetector(t *testing.T) {
 			if tt.wantInject {
 				data, readErr := os.ReadFile(res.Init.FilePath)
 				require.NoError(t, readErr)
-				assert.Contains(t, string(data), yesSDKKey)
+				// The code reads the key from the environment and never holds it.
+				assert.NotContains(t, string(data), yesSDKKey)
+				assert.Contains(t, string(data), "LAUNCHDARKLY_SDK_KEY")
 				assert.Contains(t, string(data), "my-new-flag")
 			}
 			assert.NotEmpty(t, res.NextSteps)
@@ -447,13 +450,14 @@ func TestSetupYes_SDKKeyFromEnvVar(t *testing.T) {
 	ignoreData, err := os.ReadFile(filepath.Join(dir, ".gitignore"))
 	require.NoError(t, err)
 	assert.Equal(t, "node_modules\n.env\n", string(ignoreData), "no second .env entry")
-	// The init code uses the key from the variable too.
+	// The init code reads the variable. The key is only in .env.
 	entry, err := os.ReadFile(filepath.Join(dir, "index.js"))
 	require.NoError(t, err)
-	assert.Contains(t, string(entry), fromEnv)
+	assert.NotContains(t, string(entry), fromEnv)
+	assert.Contains(t, string(entry), "process.env.LAUNCHDARKLY_SDK_KEY")
 }
 
-func TestSetupYes_SnippetMasksKeys(t *testing.T) {
+func TestSetupYes_GoSnippetReadsKeyFromEnv(t *testing.T) {
 	dir := t.TempDir()
 	writeFixture(t, dir, map[string]string{"go.mod": "module example.com/app\n", "main.go": "package main\n"})
 
@@ -461,8 +465,88 @@ func TestSetupYes_SnippetMasksKeys(t *testing.T) {
 
 	require.NoError(t, err, string(out))
 	require.NotEmpty(t, res.Init.Snippet)
-	assert.Contains(t, res.Init.Snippet, "sdk-****-key")
+	assert.Contains(t, res.Init.Snippet, `os.Getenv("LAUNCHDARKLY_SDK_KEY")`)
 	assert.NotContains(t, string(out), yesSDKKey)
+}
+
+// A mobile snippet holds the mobile key, because a mobile app cannot read .env
+// at run time. The output masks it.
+func TestSetupYes_MobileSnippetMasksKey(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{
+		"package.json": `{"name":"app","dependencies":{"react":"18.0.0","react-native":"0.74.0"}}`,
+		"yarn.lock":    "",
+		"index.js":     "import {AppRegistry} from 'react-native';\n",
+	})
+
+	res, out, err := runYes(t, newYesAPI().clients(&recordingInstaller{}), "--path", dir)
+
+	require.NoError(t, err, string(out))
+	require.NotEmpty(t, res.Init.Snippet)
+	assert.Contains(t, res.Init.Snippet, "ReactNativeLDClient('****'")
+	assert.NotContains(t, string(out), "mob-key")
+}
+
+// The key lives in .env. A second run with another key changes only .env and
+// leaves the entry file as the first run wrote it.
+func TestSetupYes_SecondRunWithAnotherKey_ChangesOnlyEnvFile(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{"package.json": `{"name":"app"}`, "package-lock.json": "{}", "index.js": "console.log('hi')\n"})
+
+	first, _, err := runYes(t, newYesAPI().clients(&recordingInstaller{}), "--path", dir)
+	require.NoError(t, err)
+	entryAfterFirst, err := os.ReadFile(first.Init.FilePath)
+	require.NoError(t, err)
+
+	const second = "sdk-second-key-from-the-env-5555"
+	t.Setenv("LAUNCHDARKLY_SDK_KEY", second)
+	res, out, err := runYes(t, newYesAPI().clients(&recordingInstaller{}), "--path", dir)
+	require.NoError(t, err, string(out))
+
+	assert.True(t, res.Init.AlreadyInitialized)
+	assert.False(t, res.Init.HardcodedSDKKey)
+	entryAfterSecond, err := os.ReadFile(first.Init.FilePath)
+	require.NoError(t, err)
+	assert.Equal(t, string(entryAfterFirst), string(entryAfterSecond), "the entry file must not change")
+	envData, err := os.ReadFile(filepath.Join(dir, ".env"))
+	require.NoError(t, err)
+	assert.Equal(t, "LAUNCHDARKLY_SDK_KEY="+second+"\n", string(envData))
+	ignoreData, err := os.ReadFile(filepath.Join(dir, ".gitignore"))
+	require.NoError(t, err)
+	assert.Equal(t, ".env\n", string(ignoreData))
+	assert.NotContains(t, string(out), second)
+}
+
+// next_steps tells the agent where the key is and which variable the code reads.
+func TestSetupYes_NextStepsNameEnvFileAndVariable(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{"package.json": `{"name":"app"}`, "package-lock.json": "{}", "index.js": ""})
+
+	res, _, err := runYes(t, newYesAPI().clients(&recordingInstaller{}), "--path", dir)
+
+	require.NoError(t, err)
+	joined := strings.Join(res.NextSteps, "\n")
+	assert.Contains(t, joined, "The SDK key is in "+filepath.Join(dir, ".env")+" as LAUNCHDARKLY_SDK_KEY.")
+	assert.Contains(t, joined, "reads the key from that variable")
+}
+
+// An entry file from an earlier ldcli version has the key in its code. Setup
+// leaves it alone and says what to change, with no key in the output.
+func TestSetupYes_OldHardcodedKey_IsReported(t *testing.T) {
+	dir := t.TempDir()
+	const oldKey = "sdk-01234567-89ab-cdef-0123-456789abcdef"
+	old := "const LaunchDarkly = require('@launchdarkly/node-server-sdk');\nconst ldClient = LaunchDarkly.init('" + oldKey + "');\n"
+	writeFixture(t, dir, map[string]string{"package.json": `{"name":"app"}`, "package-lock.json": "{}", "index.js": old})
+
+	res, out, err := runYes(t, newYesAPI().clients(&recordingInstaller{}), "--path", dir)
+
+	require.NoError(t, err, string(out))
+	assert.True(t, res.Init.HardcodedSDKKey)
+	assert.Contains(t, strings.Join(res.NextSteps, "\n"), "has an SDK key in its code from an earlier ldcli version")
+	assert.NotContains(t, string(out), oldKey)
+	entry, err := os.ReadFile(filepath.Join(dir, "index.js"))
+	require.NoError(t, err)
+	assert.Equal(t, old, string(entry))
 }
 
 func TestSetupYes_Plaintext_MasksKey(t *testing.T) {

@@ -43,9 +43,10 @@ script, in CI, or from a coding agent. It does these steps in order:
   2. Choose the project and the environment.
   3. Write the SDK key to .env as LAUNCHDARKLY_SDK_KEY, and add .env to
      .gitignore.
-  4. Install the SDK package.
+  4. Install the SDK package and the library that reads .env.
   5. Create the flag "my-new-flag". If the flag exists, setup uses it.
-  6. Write the SDK initialization code into the entry file.
+  6. Write the SDK initialization code into the entry file. The code reads
+     the SDK key from LAUNCHDARKLY_SDK_KEY and never holds the key itself.
 
 If you do not give --project, setup uses the only project, or the project
 "default". If you do not give --environment, setup uses the only environment,

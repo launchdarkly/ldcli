@@ -104,12 +104,13 @@ func runInstall(svc setup.Service) func(*cobra.Command, []string) error {
 
 		var result *setup.InstallResult
 		if dryRun {
-			args, pkg := setup.InstallArgs(dir, sdkID, pkgMgr)
+			_, pkg := setup.InstallArgs(dir, sdkID, pkgMgr)
 			result = &setup.InstallResult{
-				SDKID:   sdkID,
-				Package: pkg,
-				Command: strings.Join(args, " "),
-				DryRun:  true,
+				SDKID:            sdkID,
+				Package:          pkg,
+				Command:          setup.PlannedInstallCommand(dir, sdkID, pkgMgr),
+				EnvLoaderPackage: setup.EnvLoaderPackage(sdkID),
+				DryRun:           true,
 			}
 		} else {
 			var err error

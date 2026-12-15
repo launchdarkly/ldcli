@@ -2,7 +2,6 @@ package setup
 
 import (
 	"os"
-	"strings"
 
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/list"
@@ -148,6 +147,7 @@ func (m wizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case initDoneMsg:
 		m.initResult = msg.result
+		m.envFile = msg.envFile
 		// Skip the live verify if init didn't inject runnable code, or if the SDK
 		// wasn't actually installed (auto-install failed) — the app can't connect.
 		if !msg.result.Success || (m.installResult != nil && m.installResult.Failed) {
@@ -309,10 +309,11 @@ func (m *wizardModel) enterPlanStep() {
 	// Resolved against the project directory so the previewed command is the one
 	// that runs, virtualenv pip included.
 	dir, _ := os.Getwd()
-	args, _ := setup.InstallArgs(dir, m.detectResult.SDKID, m.detectResult.PackageManager)
-	m.planInstallCmd = strings.Join(args, " ")
+	// The plan names the SDK and the .env library that the init code needs, and
+	// leaves out what the project already has.
+	m.planInstallCmd = setup.PlannedInstallCommand(dir, m.detectResult.SDKID, m.detectResult.PackageManager)
 	if dir != "" {
-		m.planAlready = setup.IsInstalled(dir, m.detectResult.SDKID)
+		m.planAlready = m.planInstallCmd == "" && setup.IsInstalled(dir, m.detectResult.SDKID)
 	}
 	m.step = stepPlan
 }

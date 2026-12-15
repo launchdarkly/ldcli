@@ -3,6 +3,7 @@ package setup
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 
 	"github.com/spf13/cobra"
 
@@ -41,6 +42,7 @@ func newInitCmd(svc setup.Service) *cobra.Command {
 	cmd.Flags().String(clientIDFlag, "", "Client-side environment ID")
 	cmd.Flags().String(mobileFlag, "", "Mobile SDK key")
 	cmd.Flags().String(flagKeyFlag, "", "Feature flag key to use in the initialization example")
+	cmd.Flags().String(pathFlag, "", "Project directory for the .env file that gets --sdk-key (defaults to current directory)")
 
 	return cmd
 }
@@ -60,12 +62,34 @@ func runInit(svc setup.Service) func(*cobra.Command, []string) error {
 		if err != nil {
 			return err
 		}
+		// The code reads the SDK key from LAUNCHDARKLY_SDK_KEY, so the key goes to
+		// .env in the project directory, not into the code.
+		var envFile *setup.EnvFileResult
+		if cfg.SDKKey != "" {
+			dir := getFlag(cmd, pathFlag)
+			if dir == "" {
+				if dir, err = os.Getwd(); err != nil {
+					return err
+				}
+			}
+			if envFile, err = setup.SaveSDKKey(dir, cfg.SDKKey, "flag"); err != nil {
+				return err
+			}
+		}
+		result.Snippet = setup.MaskSecrets(result.Snippet, cfg.SDKKey, cfg.MobileKey)
 
 		outputKind := cliflags.GetOutputKind(cmd)
 		if outputKind == "json" {
-			data, _ := json.Marshal(result)
+			data, _ := json.Marshal(struct {
+				*setup.InitResult
+				EnvFile *setup.EnvFileResult `json:"env_file,omitempty"`
+			}{result, envFile})
 			fmt.Fprintln(cmd.OutOrStdout(), string(data))
 			return nil
+		}
+		if envFile != nil {
+			fmt.Fprintf(cmd.OutOrStdout(), "Wrote %s=%s to %s. The code reads the key from %s.\n",
+				envFile.Variable, envFile.SDKKey, envFile.Path, envFile.Variable)
 		}
 
 		if !result.Success {
