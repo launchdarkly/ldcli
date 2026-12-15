@@ -240,11 +240,14 @@ func sharesChangedAttachment(left, right PlannedResource) bool {
 
 // promptConflictResolution asks the user which side wins one conflict.
 func promptConflictResolution(ctx context.Context, input io.Reader, output io.Writer) (conflictChoice, error) {
-	resolution, canceled, err := syncinteractive.SelectInline(
+	// No side is preselected: Enter on the first row asks for a choice, so
+	// that one key press cannot overwrite a file or LaunchDarkly by accident.
+	resolution, canceled, err := syncinteractive.SelectInlineWithPlaceholder(
 		ctx,
 		input,
 		output,
 		"Choose how to resolve this conflict",
+		"Choose a side with the arrow keys",
 		[]syncinteractive.Choice[ConflictResolution]{
 			{Title: "Use LaunchDarkly", Value: ConflictUseLaunchDarkly},
 			{Title: "Use local", Value: ConflictUseLocal},
@@ -389,4 +392,31 @@ func resolvedConflictAction(resource PlannedResource, resolution ConflictResolut
 	default:
 		return ActionConflict
 	}
+}
+
+// ignoredConflictChoices names each conflict flag that has no effect on a
+// row, because a LaunchDarkly sync setting decided the side of the row. A
+// --resolve for the row, or the --conflict default, is such a flag.
+func ignoredConflictChoices(policy ConflictPolicy, plan Plan) []string {
+	var notes []string
+	for _, resource := range plan.Resources {
+		if !resource.directionOverride {
+			continue
+		}
+		flag := ""
+		switch {
+		case policy.Overrides[resource.ID] != "":
+			flag = fmt.Sprintf("--resolve %s=%s", resource.ID.LookupKey, policy.Overrides[resource.ID])
+		case policy.Default != "":
+			flag = "--conflict=" + string(policy.Default)
+		default:
+			continue
+		}
+		reason := "the repository owns it, so sync pushes"
+		if resource.Direction == syncdomain.SyncDirectionServerCanonical {
+			reason = "a LaunchDarkly rule owns it, so sync pulls"
+		}
+		notes = append(notes, fmt.Sprintf("%s has no effect on %s: %s.", flag, resource.ID.Label(), reason))
+	}
+	return notes
 }

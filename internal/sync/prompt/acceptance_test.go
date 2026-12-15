@@ -2738,7 +2738,7 @@ support = Agent(instructions="Local instructions.")
 			ID: id, File: "agents.py", Select: `agents[id="support"]`,
 			Map: map[string]string{"prompt": "instructions"},
 		},
-		Yes: true,
+		Yes: true, ConflictPolicy: syncprompt.ConflictPolicy{Default: syncprompt.ConflictUseLocal},
 	})
 
 	require.NoError(t, err)
@@ -3314,7 +3314,7 @@ Use the local policy.
 		Action: syncprompt.SourceLinkAction{
 			ID: id, File: ".agents/skills/refunds/SKILL.md",
 		},
-		Yes: true,
+		Yes: true, ConflictPolicy: syncprompt.ConflictPolicy{Default: syncprompt.ConflictUseLaunchDarkly},
 	})
 
 	require.NoError(t, err)
@@ -3354,7 +3354,7 @@ server.registerTool("lookup", {
 			ID: id, File: "tools.ts", Select: `tools[id="lookup"]`,
 			Map: map[string]string{"description": "description", "schema": "inputSchema"},
 		},
-		Yes: true,
+		Yes: true, ConflictPolicy: syncprompt.ConflictPolicy{Default: syncprompt.ConflictUseLocal},
 	})
 
 	require.NoError(t, err)
@@ -4566,6 +4566,7 @@ func TestVariationPushRespectsTheSettingOfALinkedTool(t *testing.T) {
 		variation:  &server,
 		tools:      map[string]versionedTool{"search": {Tool: serverTool, Version: 1}},
 		directions: map[string]syncdomain.SyncDirection{"tool:search": syncdomain.SyncDirectionServerCanonical},
+		patterns:   map[string]string{"tool:search": "search"},
 	}
 
 	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
@@ -4652,6 +4653,7 @@ func TestVariationPushDoesNotCreateAServerCanonicalLinkedTool(t *testing.T) {
 		variation:  &server,
 		tools:      map[string]versionedTool{},
 		directions: map[string]syncdomain.SyncDirection{"tool:search": syncdomain.SyncDirectionServerCanonical},
+		patterns:   map[string]string{"tool:search": "search"},
 	}
 
 	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
@@ -5017,6 +5019,7 @@ func TestVariationPushKeepsUnownedFieldsOfALinkedTool(t *testing.T) {
 		variation:  &server,
 		tools:      map[string]versionedTool{"search": {Tool: serverTool, Version: 1}},
 		directions: map[string]syncdomain.SyncDirection{"tool:search": syncdomain.SyncDirectionServerCanonical},
+		patterns:   map[string]string{"tool:search": "search"},
 	}
 
 	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
@@ -5207,6 +5210,7 @@ func TestVariationPushStopsWhenAnInSyncLinkedToolChangesAfterReview(t *testing.T
 		variation:  &server,
 		tools:      map[string]versionedTool{"search": {Tool: serverTool, Version: 1}},
 		directions: map[string]syncdomain.SyncDirection{"tool:search": syncdomain.SyncDirectionServerCanonical},
+		patterns:   map[string]string{"tool:search": "search"},
 	}
 	onNthRead(api, "/ai-tools/search", 3, func() {
 		tool := api.tools["search"]
@@ -5298,6 +5302,7 @@ func TestConflictResolvedToLocalRespectsTheSettingOfALinkedTool(t *testing.T) {
 		variation:  &server,
 		tools:      map[string]versionedTool{"search": {Tool: serverTool, Version: 1}},
 		directions: map[string]syncdomain.SyncDirection{"tool:search": syncdomain.SyncDirectionServerCanonical},
+		patterns:   map[string]string{"tool:search": "search"},
 	}
 
 	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
@@ -5347,6 +5352,7 @@ func TestConflictFromABaselineCheckStillPlansTheLinkedToolRow(t *testing.T) {
 		variation:  &server,
 		tools:      map[string]versionedTool{"search": {Tool: baselineTool, Version: 1}},
 		directions: map[string]syncdomain.SyncDirection{"tool:search": syncdomain.SyncDirectionServerCanonical},
+		patterns:   map[string]string{"tool:search": "search"},
 	}
 
 	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
@@ -5404,6 +5410,9 @@ func TestSettingFlipToPushStillPlansTheLinkedToolRow(t *testing.T) {
 		directions: map[string]syncdomain.SyncDirection{
 			"variation:support/default": syncdomain.SyncDirectionCodeCanonical,
 			"tool:search":               syncdomain.SyncDirectionServerCanonical,
+		},
+		patterns: map[string]string{
+			"tool:search": "search",
 		},
 	}
 
@@ -5756,4 +5765,83 @@ func TestPromptAttachToLinkedVariationWithASkillListPushesTheToolList(t *testing
 	require.NoError(t, err)
 	assert.Contains(t, string(content), "tools:\n  - key: search\n")
 	assert.Contains(t, string(content), "skills:\n  - key: review\n")
+}
+
+// A first link of a tool whose docstring differs from LaunchDarkly is a
+// conflict, as a variation link is, instead of a silent pull. Without a
+// terminal it needs --conflict.
+func TestStandaloneToolSourceLinkAsksWhenTheDescriptionDiffers(t *testing.T) {
+	root := initRepository(t)
+	source := []byte(`import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+const server = new McpServer({ name: "orders", version: "1" });
+server.registerTool("lookup", {
+  description: "Look up an order.",
+  inputSchema: { type: "object" },
+}, handler);
+`)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "tools.ts"), source, 0o644))
+	api := &directAPI{
+		tools: map[string]versionedTool{"lookup": {
+			Tool:    syncdomain.Tool{Key: "lookup", Description: pointer("LaunchDarkly wording."), Schema: map[string]any{"type": "object"}},
+			Version: 1,
+		}},
+		directions: map[string]syncdomain.SyncDirection{"tool:lookup": syncdomain.SyncDirectionServerCanonical},
+	}
+	id := syncdomain.ResourceID{Kind: syncdomain.KindTool, ProjectKey: "production", LookupKey: "lookup"}
+	action := syncprompt.SourceLinkAction{
+		ID: id, File: "tools.ts", Select: `tools[id="lookup"]`, Map: map[string]string{"description": "description"},
+	}
+
+	_, _, err := runScoped(t, root, api, syncprompt.Options{Scope: syncdomain.ScopeTools, Action: action, Yes: true, NoInput: true})
+
+	require.ErrorContains(t, err, "conflict resolution requires --conflict")
+	actual, readErr := os.ReadFile(filepath.Join(root, "tools.ts"))
+	require.NoError(t, readErr)
+	assert.Equal(t, source, actual, "the docstring is not replaced")
+	assert.Equal(t, "LaunchDarkly wording.", *api.tools["lookup"].Description)
+
+	output, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopeTools, Action: action, Yes: true, NoInput: true,
+		ConflictPolicy: syncprompt.ConflictPolicy{Default: syncprompt.ConflictUseLocal},
+	})
+	require.NoError(t, err)
+	assert.Contains(t, output, `"action": "update_server"`)
+	assert.Equal(t, "Look up an order.", *api.tools["lookup"].Description, "the code side can win")
+}
+
+// When a LaunchDarkly rule owns a variation, --conflict and --resolve have
+// no effect on it, and the plan says so instead of staying silent.
+func TestPlanNamesTheConflictFlagsThatARuleOverrides(t *testing.T) {
+	root := initRepository(t)
+	baseline := variation("Baseline")
+	writeVariation(t, root, baseline, false)
+	writeManifest(t, root, baseline)
+	server := variation("Server edit")
+	api := &directAPI{
+		variation:  pointer(server),
+		directions: map[string]syncdomain.SyncDirection{"variation:support/default": syncdomain.SyncDirectionServerCanonical},
+		patterns:   map[string]string{"variation:support/default": "support/default"},
+	}
+	_, err := synclocal.NewStore(root).ReplaceVariations([]synclocal.VariationReplacement{{
+		ProjectKey: "production", ConfigKey: "support", Variation: variation("Local edit"),
+	}})
+	require.NoError(t, err)
+
+	stdout, notes, err := runPrompt(t, root, api, "--dry-run", "--conflict", "local", "--output", "json")
+
+	require.NoError(t, err)
+	assert.Contains(t, notes, "Note: --conflict=local has no effect on variation production/support/default: a LaunchDarkly rule owns it, so sync pulls.")
+	assert.Contains(t, stdout, `"--conflict=local has no effect on variation production/support/default: a LaunchDarkly rule owns it, so sync pulls."`)
+
+	_, notes, err = runPrompt(t, root, api, "--dry-run", "--resolve", "production/support/default=local")
+	require.NoError(t, err)
+	assert.Contains(t, notes, "Note: --resolve support/default=local has no effect on variation production/support/default: a LaunchDarkly rule owns it, so sync pulls.")
+
+	// The applied run reports a plan that sync reads again after the review,
+	// and that plan carries the same note as the dry run.
+	stdout, notes, err = runPrompt(t, root, api, "--yes", "--conflict", "local", "--output", "json")
+	require.NoError(t, err)
+	assert.Contains(t, notes, "Note: --conflict=local has no effect on variation production/support/default: a LaunchDarkly rule owns it, so sync pulls.")
+	assert.Contains(t, stdout, `"--conflict=local has no effect on variation production/support/default: a LaunchDarkly rule owns it, so sync pulls."`)
+	assert.Contains(t, stdout, `"action": "update_local"`)
 }

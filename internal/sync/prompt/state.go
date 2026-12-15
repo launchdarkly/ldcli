@@ -308,7 +308,10 @@ func applySourceDirections(client syncapi.Client, resources []PlannedResource) e
 						),
 					).WithResource(resource.ID)
 				}
-				enforceDirection(resource, owner.Direction)
+				// A tool or skill without a rule may move either way, as a
+				// variation may: the server_canonical default of the settings
+				// API does not make its first link pull over the file.
+				enforceOwnership(resource, owner)
 			}
 		}
 	}

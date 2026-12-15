@@ -56,6 +56,7 @@ func (runner Runner) runWorkspaceSyncWithSource(
 	if err != nil {
 		return err
 	}
+	reviewed.plan.flagNotes = ignoredConflictChoices(options.ConflictPolicy, reviewed.plan)
 	if prepared != nil {
 		reviewed.plan.ForceConfirmation = true
 		writeDescriptorPreview(options.ErrorOutput, *prepared)
@@ -115,6 +116,9 @@ func (runner Runner) runWorkspaceSyncWithSource(
 		}
 		return err
 	}
+	// The applied output reports the fresh plan, so the fresh plan needs the
+	// notes too. The state did not change, so the notes are the reviewed ones.
+	current.plan.flagNotes = ignoredConflictChoices(options.ConflictPolicy, current.plan)
 	outcomes, err := runner.applyPlan(options, workspace, client, current, conflicts.resolutions)
 	if err != nil && prepared != nil && !lockRecordsLink(workspace, *prepared) && !outcomeSucceeded(outcomes, prepared.ID) {
 		// The apply did not sync the linked resource and did not record the

@@ -136,6 +136,7 @@ func jsonDocument(resources any, plan Plan) map[string]any {
 			notes = append(notes, syncdomain.ManagedInLaunchDarklyMessage(resource.ID))
 		}
 	}
+	notes = append(notes, plan.flagNotes...)
 	if len(notes) > 0 {
 		document["notes"] = notes
 	}
@@ -298,6 +299,9 @@ func writePlanNotes(out io.Writer, plan Plan) {
 		if resource.showsManagedNote() {
 			_ = console.Printf("Note: %s\n", syncdomain.ManagedInLaunchDarklyMessage(resource.ID))
 		}
+	}
+	for _, note := range plan.flagNotes {
+		_ = console.Printf("Note: %s\n", note)
 	}
 
 	var counts []string

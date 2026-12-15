@@ -267,6 +267,9 @@ type Plan struct {
 	standalone map[syncdomain.Kind]int
 	// ForceConfirmation makes link confirm a descriptor-only change.
 	ForceConfirmation bool
+	// flagNotes name the conflict flags that have no effect on a row,
+	// because a LaunchDarkly sync setting decided its side.
+	flagNotes []string
 }
 
 // BuildPlan compares the baseline with the local and the server state. The
