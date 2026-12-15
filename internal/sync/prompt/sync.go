@@ -135,7 +135,7 @@ func (runner Runner) runWorkspaceSyncWithSource(
 		err = errors.Join(err, prepared.Rollback(workspace.local))
 	}
 	if err == nil && prepared != nil {
-		writeRuntimeHint(options.ErrorOutput, options.OutputKind, prepared.ID, prepared.Reference)
+		writeRuntimeHint(options.ErrorOutput, options.OutputKind, workspace.root, prepared.ID, prepared.Reference)
 	}
 	return err
 }

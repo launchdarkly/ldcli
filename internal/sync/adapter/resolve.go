@@ -338,3 +338,47 @@ func formatFilters(filters []pathFilter) string {
 	}
 	return strings.Join(parts, ",")
 }
+
+// CallOf returns the framework call that defines the resource a selector
+// picks, such as openai-agent. A selector can pick a field inside the
+// resource, so CallOf also looks for the resource that holds the node. It
+// returns an empty string when no framework call defines the resource.
+func (root *Node) CallOf(selector string) string {
+	selected, err := root.Resolve(selector)
+	if err != nil || selected == nil {
+		return ""
+	}
+	if selected.Call != "" {
+		return selected.Call
+	}
+	for _, collection := range root.Fields {
+		for _, item := range collection.Items {
+			if item.Call != "" && item.holds(selected, map[*Node]bool{}) {
+				return item.Call
+			}
+		}
+	}
+	return ""
+}
+
+// holds reports whether node is the target or one of its descendants.
+func (node *Node) holds(target *Node, visited map[*Node]bool) bool {
+	if node == nil || visited[node] {
+		return false
+	}
+	if node == target {
+		return true
+	}
+	visited[node] = true
+	for _, child := range node.Fields {
+		if child.holds(target, visited) {
+			return true
+		}
+	}
+	for _, child := range node.Items {
+		if child.holds(target, visited) {
+			return true
+		}
+	}
+	return false
+}
