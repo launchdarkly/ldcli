@@ -33,6 +33,9 @@ type stagedFile struct {
 	// file.
 	sources []string
 	root    string
+	// resources lists the resources whose replacements write the file, when
+	// a source publish stages it. The review puts the file on their rows.
+	resources []syncdomain.ResourceID
 }
 
 // ReplaceVariations replaces a batch of variation files in one transaction.

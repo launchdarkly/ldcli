@@ -131,6 +131,7 @@ func (c ResourcesClient) MakeRequestWithHeaders(
 		if suggestion := errors.SuggestionForStatus(res.StatusCode, baseURI); suggestion != "" {
 			errMap["suggestion"] = suggestion
 		}
+		addRetryAfter(errMap, res)
 		body, _ = json.Marshal(errMap)
 		return body, errors.NewError(string(body))
 	}
@@ -143,6 +144,18 @@ func (c ResourcesClient) MakeRequestWithHeaders(
 	if suggestion := errors.SuggestionForStatus(res.StatusCode, baseURI); suggestion != "" {
 		errMap["suggestion"] = suggestion
 	}
+	addRetryAfter(errMap, res)
 	resp, _ := json.Marshal(errMap)
 	return body, errors.NewError(string(resp))
+}
+
+// addRetryAfter keeps the Retry-After header of a rate limited response in
+// the error body, so that a caller can wait that long before it tries again.
+func addRetryAfter(errMap map[string]interface{}, res *http.Response) {
+	if res.StatusCode != http.StatusTooManyRequests {
+		return
+	}
+	if retryAfter := res.Header.Get("Retry-After"); retryAfter != "" {
+		errMap["retryAfter"] = retryAfter
+	}
 }

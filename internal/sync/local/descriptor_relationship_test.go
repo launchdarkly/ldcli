@@ -54,14 +54,14 @@ func TestDescriptorRelationshipsUseStrictKeyOnlyEntries(t *testing.T) {
 			id:   variationID,
 			content: "formatVersion: 1\nfile: prompt.md\nformat: markdown\n" +
 				"tools:\n  - key: search\n    version: 2\n",
-			want: "field version not found",
+			want: `unknown key "version"`,
 		},
 		{
 			name: "custom parameters",
 			id:   variationID,
 			content: "formatVersion: 1\nfile: prompt.md\nformat: markdown\n" +
 				"tools:\n  - key: search\n    customParameters: {}\n",
-			want: "field customParameters not found",
+			want: `unknown key "customParameters"`,
 		},
 		{
 			name: "tool descriptor relationships",

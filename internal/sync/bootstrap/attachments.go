@@ -171,6 +171,6 @@ func writeAttachments(options Options, attachments []syncdomain.SyncedAttachment
 	if err != nil {
 		return errors.Join(err, options.Store.RollbackCreation(synclocal.Creation{CreatedPaths: paths}))
 	}
-	writeSummary(options.Output, options.Initial, len(paths), string(options.Kind))
+	writeSummary(options.Output, len(paths), string(options.Kind))
 	return nil
 }
