@@ -30,6 +30,10 @@ type harness struct {
 	terminal bool
 	output   string
 	setToken string
+	// stdoutTerminal is true if stdout is a terminal. The claim prompt needs it.
+	stdoutTerminal bool
+	saved          []string
+	cleared        int
 }
 
 type result struct {
@@ -63,9 +67,12 @@ func (h *harness) run(t *testing.T, args ...string) result {
 		TrackerFn:       func(string, string, bool) analytics.Tracker { return h.tracker },
 		OpenURL:         func(u string) error { h.opened = append(h.opened, u); return nil },
 		Stdin:           strings.NewReader(h.stdin),
-		StdinIsTerminal: func() bool { return h.terminal },
-		DeviceName:      func() string { return "laptop" },
-		WriteToken:      func(token string) error { h.token = token; return nil },
+		StdinIsTerminal:  func() bool { return h.terminal },
+		StdoutIsTerminal: func() bool { return h.stdoutTerminal },
+		DeviceName:       func() string { return "laptop" },
+		WriteToken:       func(token string) error { h.token = token; return nil },
+		SavePending:      func(token, expiresAt string) error { h.saved = append(h.saved, token+" "+expiresAt); return nil },
+		ClearPending:     func() { h.cleared++ },
 	})
 	var stdout, stderr bytes.Buffer
 	cmd.SetOut(&stdout)
@@ -706,3 +713,182 @@ func TestSignupVerify(t *testing.T) {
 }
 
 func intPtr(n int) *int { return &n }
+
+func claimEvents(h *harness) []string {
+	var names []string
+	for _, c := range h.tracker.Calls {
+		if name := c.Arguments.String(0); name == "CLI Claim Completed" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+var claimedAccount = signup.Account{
+	AccessToken:  "api-claimed",
+	AccountID:    "acct-9",
+	ProjectKey:   "default",
+	Environments: []signup.Environment{{Key: "test"}, {Key: "production"}},
+}
+
+func claimStartInput() signup.ClaimStartInput {
+	return signup.ClaimStartInput{Email: email, DeviceName: "laptop"}
+}
+
+func claimVerifyInput(code string) signup.ClaimVerifyInput {
+	return signup.ClaimVerifyInput{Email: email, Code: code, DeviceName: "laptop"}
+}
+
+func newTTYHarness(t *testing.T, stdin string) *harness {
+	h := newHarness(t)
+	h.terminal = true
+	h.stdoutTerminal = true
+	h.stdin = stdin
+	h.client.On("CreatePending", baseURI, signup.PendingInput{DeviceName: "laptop"}).Return(pendingAccount, nil).Once()
+	return h
+}
+
+func TestSignupPendingClaimPrompt(t *testing.T) {
+	t.Run("at a terminal, claims the account with the email and the code", func(t *testing.T) {
+		h := newTTYHarness(t, email+"\n123456\n")
+		h.client.On("ClaimStart", baseURI, "api-pending", claimStartInput()).Return(nil).Once()
+		h.client.On("ClaimVerify", baseURI, "api-pending", claimVerifyInput("123456")).Return(claimedAccount, nil).Once()
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stdout, "LaunchDarkly created a pending account.")
+		assert.Contains(t, r.stderr, "To skip the claim, press Enter.")
+		assert.Contains(t, r.stderr, "Claim this account now? Email: ")
+		assert.Contains(t, r.stderr, "LaunchDarkly sent a six-digit code to dev@example.com.")
+		assert.Contains(t, r.stderr, "Enter the code: ")
+		assert.Contains(t, r.stdout, "You claimed the account, and your trial started.")
+		assert.Equal(t, "api-claimed", h.token)
+		assert.Equal(t, []string{"api-pending 2026-12-22T10:00:00Z"}, h.saved)
+		assert.Equal(t, 1, h.cleared)
+		assert.Equal(t, []string{"CLI Claim Completed"}, claimEvents(h))
+		assert.NotContains(t, r.stdout+r.stderr, "api-claimed")
+	})
+
+	t.Run("at a terminal, Enter skips the claim and the account stays pending", func(t *testing.T) {
+		h := newTTYHarness(t, "\n")
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stderr, "Claim this account now? Email: ")
+		assert.Contains(t, r.stdout, "You did not claim the account, so it stays pending until 2026-12-22 10:00 UTC.")
+		assert.Contains(t, r.stdout, "To claim it, open https://app.example.com/claim/tok or run: ldcli claim --email <address>")
+		assert.Equal(t, "api-pending", h.token)
+		assert.Equal(t, 0, h.cleared)
+		assert.Empty(t, claimEvents(h))
+		h.client.AssertNotCalled(t, "ClaimStart", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("at a terminal, end of input skips the claim", func(t *testing.T) {
+		h := newTTYHarness(t, "")
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stdout, "You did not claim the account")
+		assert.Equal(t, "api-pending", h.token)
+	})
+
+	t.Run("a wrong code keeps the pending account", func(t *testing.T) {
+		h := newTTYHarness(t, email+"\n000000\n")
+		h.client.On("ClaimStart", baseURI, "api-pending", claimStartInput()).Return(nil).Once()
+		h.client.On("ClaimVerify", baseURI, "api-pending", claimVerifyInput("000000")).
+			Return(signup.Account{}, &signup.APIError{StatusCode: 400, Code: signup.CodeInvalidCode, Message: "Invalid verification code.", AttemptsRemaining: intPtr(4)}).Once()
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stderr, "You did not claim the account. Invalid verification code. Attempts left: 4.")
+		assert.Contains(t, r.stderr, "The account stays pending until 2026-12-22 10:00 UTC, and its access token stays in the configuration file. To try again, run: ldcli claim --email dev@example.com")
+		assert.Equal(t, "api-pending", h.token)
+		assert.Equal(t, 0, h.cleared)
+		assert.Empty(t, claimEvents(h))
+	})
+
+	t.Run("a 429 at claim start keeps the pending account", func(t *testing.T) {
+		h := newTTYHarness(t, email+"\n")
+		h.client.On("ClaimStart", baseURI, "api-pending", claimStartInput()).
+			Return(&signup.APIError{StatusCode: 429, Code: signup.CodeRateLimited, RetryAfter: "60"}).Once()
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stderr, "You did not claim the account. LaunchDarkly got too many signup requests from this network or for this email address. Try again in 60 seconds.")
+		assert.Contains(t, r.stderr, "The account stays pending")
+		assert.Equal(t, "api-pending", h.token)
+		h.client.AssertNotCalled(t, "ClaimVerify", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("an address with an account gets no code, and Enter keeps the pending account", func(t *testing.T) {
+		h := newTTYHarness(t, email+"\n\n")
+		h.client.On("ClaimStart", baseURI, "api-pending", claimStartInput()).Return(nil).Once()
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stderr, "If you do not get a code, this email address already has a LaunchDarkly account")
+		assert.Contains(t, r.stderr, "You did not claim the account. The command did not get a code.")
+		assert.Equal(t, "api-pending", h.token)
+	})
+
+	t.Run("no prompt if stdin is not a terminal", func(t *testing.T) {
+		h := newHarness(t)
+		h.stdoutTerminal = true
+		h.stdin = email + "\n"
+		h.client.On("CreatePending", baseURI, mock.Anything).Return(pendingAccount, nil).Once()
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		assert.NotContains(t, r.stderr, "Claim this account now?")
+		assert.Contains(t, r.stdout, "To claim the account, open the claim link or run: ldcli claim --email <address>")
+		assert.Equal(t, "api-pending", h.token)
+		assert.Equal(t, []string{"api-pending 2026-12-22T10:00:00Z"}, h.saved)
+		h.client.AssertNotCalled(t, "ClaimStart", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("no prompt if stdout is not a terminal", func(t *testing.T) {
+		h := newHarness(t)
+		h.terminal = true
+		h.stdin = email + "\n"
+		h.client.On("CreatePending", baseURI, mock.Anything).Return(pendingAccount, nil).Once()
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		assert.NotContains(t, r.stderr, "Claim this account now?")
+		h.client.AssertNotCalled(t, "ClaimStart", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("no prompt for JSON output at a terminal", func(t *testing.T) {
+		h := newTTYHarness(t, email+"\n")
+		h.output = "json"
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		assert.Empty(t, r.stderr)
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(r.stdout), &out))
+		assert.Equal(t, "pending", out["status"])
+		h.client.AssertNotCalled(t, "ClaimStart", mock.Anything, mock.Anything, mock.Anything)
+	})
+}
+
+func TestReadLineDoesNotReadPastTheLine(t *testing.T) {
+	r := strings.NewReader("first\nsecond\n")
+
+	first, err := ReadLine(r)
+	require.NoError(t, err)
+	second, err := ReadLine(r)
+	require.NoError(t, err)
+
+	assert.Equal(t, "first", first)
+	assert.Equal(t, "second", second)
+}

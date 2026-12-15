@@ -74,6 +74,10 @@ type RootCmd struct {
 	Commands   []Command
 	cmd        *cobra.Command
 	helpCalled bool
+	// isTerminal and stderrIsTerminal tell if stdout and stderr are
+	// terminals. The pending-account reminder needs both.
+	isTerminal       func() bool
+	stderrIsTerminal func() bool
 }
 
 func (cmd RootCmd) Cmd() *cobra.Command {
@@ -91,7 +95,45 @@ func (cmd RootCmd) HelpCalled() bool {
 }
 
 func (cmd RootCmd) Execute() error {
-	return cmd.cmd.Execute()
+	executed, err := cmd.cmd.ExecuteC()
+	cmd.remindToClaim(executed)
+
+	return err
+}
+
+// SetStderrIsTerminal replaces the check that tells if stderr is a terminal. Tests use it.
+func (cmd *RootCmd) SetStderrIsTerminal(fn func() bool) {
+	cmd.stderrIsTerminal = fn
+}
+
+// noClaimReminder are the commands that do not show the reminder to claim a
+// pending account. signup and claim show their own text. The others make
+// shell completion scripts.
+var noClaimReminder = map[string]bool{
+	"signup":                        true,
+	"claim":                         true,
+	"completion":                    true,
+	cobra.ShellCompRequestCmd:       true,
+	cobra.ShellCompNoDescRequestCmd: true,
+}
+
+// remindToClaim shows one line on stderr if the access token is the token of
+// a pending account. It shows the line only at a terminal and never for JSON output.
+func (cmd RootCmd) remindToClaim(executed *cobra.Command) {
+	if executed == nil || cmd.isTerminal == nil || cmd.stderrIsTerminal == nil {
+		return
+	}
+	for c := executed; c != nil; c = c.Parent() {
+		if noClaimReminder[c.Name()] {
+			return
+		}
+	}
+	if !cmd.isTerminal() || !cmd.stderrIsTerminal() || cliflags.GetOutputKind(executed) == "json" {
+		return
+	}
+	if line := signupcmd.PendingNudge(viper.GetString(cliflags.AccessTokenFlag)); line != "" {
+		fmt.Fprintln(executed.ErrOrStderr(), line)
+	}
 }
 
 func init() {
@@ -182,7 +224,9 @@ func NewRootCommand(
 		SilenceUsage:  true,
 	}
 	rootCmd := &RootCmd{
-		cmd: cmd,
+		cmd:              cmd,
+		isTerminal:       isTerminal,
+		stderrIsTerminal: func() bool { return term.IsTerminal(int(os.Stderr.Fd())) },
 	}
 
 	hf := cmd.HelpFunc()

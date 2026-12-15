@@ -37,6 +37,15 @@ the expiry date unless somebody claims it. Then the SDK key stops working
 and your app gets the default values in your code. To claim the account,
 open the claim link or run ldcli claim --email <address>.
 
+If stdin and stdout are terminals and the output is not JSON, the command
+then asks for an email address to claim the account now. It asks for the
+code from the email and claims the account, as ldcli claim does. To keep
+the account pending, press Enter.
+
+While the access token is the token of a pending account, other commands
+show a reminder to run ldcli claim. They show it only at a terminal and
+never for JSON output.
+
 With --email, the command signs you up in two steps:
 
   1. ldcli signup --email <address>
@@ -151,11 +160,62 @@ func createPending(cmd *cobra.Command, d Deps, outputKind string) error {
 			"LaunchDarkly created a pending account, but the command could not write the access token: %v. To claim the account, open %s",
 			err, pending.ClaimURL))
 	}
+	d.savePending(pending.AccessToken, pending.ExpiresAt)
 	SendEvent(d, pending.AccessToken, func(t analytics.Tracker) { t.SendSignupStartedEvent(methodPending) })
 
 	writePending(cmd, pending, outputKind)
 
+	// Only a person at a terminal gets the claim prompt. An agent, a CI job
+	// and JSON output get the same result as before.
+	if outputKind == "json" || !d.StdinIsTerminal() || !d.stdoutIsTerminal() {
+		return nil
+	}
+
+	return offerClaim(cmd, d, pending)
+}
+
+// offerClaim asks for an email address to claim the new pending account. If
+// the person presses Enter, the account stays pending. If the claim fails, the
+// account also stays pending, and its token stays in the configuration file.
+func offerClaim(cmd *cobra.Command, d Deps, pending signup.PendingAccount) error {
+	errOut := cmd.ErrOrStderr()
+	expires := formatExpiry(pending.ExpiresAt)
+	fmt.Fprintln(errOut)
+	fmt.Fprintln(errOut, "To skip the claim, press Enter.")
+	fmt.Fprint(errOut, "Claim this account now? Email: ")
+	line, _ := ReadLine(d.Stdin)
+	email := strings.TrimSpace(line)
+	if email == "" {
+		fmt.Fprintf(cmd.OutOrStdout(),
+			"You did not claim the account, so it stays pending until %s.\nTo claim it, open %s or run: %s\n",
+			expires, pending.ClaimURL, claimCommand)
+		return nil
+	}
+
+	err := claimInline(cmd, d, pending.AccessToken, email)
+	if err != nil {
+		fmt.Fprintf(errOut, "You did not claim the account. %s\n", strings.TrimSpace(err.Error()))
+		fmt.Fprintf(errOut,
+			"The account stays pending until %s, and its access token stays in the configuration file. "+
+				"To try again, run: %s\n",
+			expires, ClaimNewCodeCommand(email))
+	}
+
 	return nil
+}
+
+// claimInline claims the pending account with the claim steps of ldcli claim.
+func claimInline(cmd *cobra.Command, d Deps, token, email string) error {
+	baseURI := viper.GetString(cliflags.BaseURIFlag)
+	if err := StartClaim(d, baseURI, token, email, "plaintext"); err != nil {
+		return err
+	}
+	code, err := PromptForCode(cmd, d.Stdin, email, NoCodeNote)
+	if err != nil {
+		return err
+	}
+
+	return FinishClaim(cmd, d, baseURI, token, email, code, "plaintext")
 }
 
 // start asks the server to send the code. It returns false if the server does

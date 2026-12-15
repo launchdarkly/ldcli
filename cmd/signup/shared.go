@@ -1,7 +1,6 @@
 package signup
 
 import (
-	"bufio"
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
@@ -32,20 +31,46 @@ type Deps struct {
 	OpenURL         func(string) error
 	Stdin           io.Reader
 	StdinIsTerminal func() bool
-	DeviceName      func() string
-	WriteToken      func(string) error
+	// StdoutIsTerminal is optional. If it is nil, stdout is not a terminal.
+	StdoutIsTerminal func() bool
+	DeviceName       func() string
+	WriteToken       func(string) error
+	// SavePending and ClearPending are optional. They keep the record that
+	// the stored token is the token of a pending account.
+	SavePending  func(token, expiresAt string) error
+	ClearPending func()
+}
+
+func (d Deps) stdoutIsTerminal() bool {
+	return d.StdoutIsTerminal != nil && d.StdoutIsTerminal()
+}
+
+func (d Deps) savePending(token, expiresAt string) {
+	if d.SavePending != nil {
+		// If the record is not written, only the reminder to claim is lost.
+		_ = d.SavePending(token, expiresAt)
+	}
+}
+
+func (d Deps) clearPending() {
+	if d.ClearPending != nil {
+		d.ClearPending()
+	}
 }
 
 // DefaultDeps returns the Deps that the CLI uses.
 func DefaultDeps(trackerFn analytics.TrackerFn, client signup.Client) Deps {
 	return Deps{
-		Client:          client,
-		TrackerFn:       trackerFn,
-		OpenURL:         browser.OpenURL,
-		Stdin:           os.Stdin,
-		StdinIsTerminal: func() bool { return term.IsTerminal(int(os.Stdin.Fd())) },
-		DeviceName:      login.GetDeviceName,
-		WriteToken:      configcmd.WriteAccessToken,
+		Client:           client,
+		TrackerFn:        trackerFn,
+		OpenURL:          browser.OpenURL,
+		Stdin:            os.Stdin,
+		StdinIsTerminal:  func() bool { return term.IsTerminal(int(os.Stdin.Fd())) },
+		StdoutIsTerminal: func() bool { return term.IsTerminal(int(os.Stdout.Fd())) },
+		DeviceName:       login.GetDeviceName,
+		WriteToken:       configcmd.WriteAccessToken,
+		SavePending:      SavePendingMarker,
+		ClearPending:     ClearPendingMarker,
 	}
 }
 
@@ -57,7 +82,7 @@ func PromptForCode(cmd *cobra.Command, stdin io.Reader, email, note string) (str
 		fmt.Fprintln(cmd.ErrOrStderr(), note)
 	}
 	fmt.Fprint(cmd.ErrOrStderr(), "Enter the code: ")
-	line, err := bufio.NewReader(stdin).ReadString('\n')
+	line, err := ReadLine(stdin)
 	if err != nil && line == "" {
 		return "", errors.NewError("The command did not get a code.")
 	}
@@ -67,6 +92,25 @@ func PromptForCode(cmd *cobra.Command, stdin io.Reader, email, note string) (str
 	}
 
 	return code, nil
+}
+
+// ReadLine reads one line from r. It reads one byte at a time, so that it
+// does not read past the line. Then a later prompt can read the next line.
+func ReadLine(r io.Reader) (string, error) {
+	var b strings.Builder
+	buf := make([]byte, 1)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			if buf[0] == '\n' {
+				return b.String(), nil
+			}
+			b.WriteByte(buf[0])
+		}
+		if err != nil {
+			return b.String(), err
+		}
+	}
 }
 
 // WriteAccount shows an account that has a new access token. The output never has the token.

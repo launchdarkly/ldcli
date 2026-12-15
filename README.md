@@ -137,6 +137,10 @@ ldcli signup
 
 A pending account has no email address and is on the Developer plan. The command writes its access token to the configuration file. It shows the account, the server-side SDK key of the `test` environment, a claim link, and an expiry date.
 
+If stdin and stdout are terminals and the output is not JSON, `signup` then asks `Claim this account now? Email:`. If you enter your email address, it asks for the code from the email and claims the account, as `ldcli claim` does. To keep the account pending, press Enter. If the claim fails, the account stays pending, and its token stays in the configuration file. An agent or a CI job gets no prompt.
+
+While the access token is the token of a pending account, other commands show `run ldcli claim to keep this account` on stderr. They show it only at a terminal and never for JSON output. The file `pending-account.yml` next to the configuration file records a SHA-256 fingerprint of the pending token, not the token.
+
 LaunchDarkly deletes a pending account at the expiry date, 7 days after creation, unless somebody claims it. Then the SDK key stops working, and your app gets the default values in your code.
 
 To claim a pending account from the terminal, run these steps. The command uses the access token of the pending account.

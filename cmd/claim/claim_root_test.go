@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/launchdarkly/ldcli/cmd"
+	signupcmd "github.com/launchdarkly/ldcli/cmd/signup"
 	"github.com/launchdarkly/ldcli/internal/analytics"
 	"github.com/launchdarkly/ldcli/internal/config"
 	"github.com/launchdarkly/ldcli/internal/signup"
@@ -28,6 +29,9 @@ func TestClaimThroughRoot_ReplacesTokenInConfigFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(configPath, []byte("access-token: api-pending\nproject: default\n"), 0o600))
 	viper.SetConfigFile(configPath)
 	require.NoError(t, viper.ReadInConfig())
+
+	require.NoError(t, signupcmd.SavePendingMarker("api-pending", "2026-12-22T10:00:00Z"))
+	require.NotEmpty(t, signupcmd.PendingNudge("api-pending"))
 
 	client := &signup.MockClient{}
 	client.On("ClaimVerify", "https://app.launchdarkly.com", "api-pending", mock.MatchedBy(func(in signup.ClaimVerifyInput) bool {
@@ -47,6 +51,7 @@ func TestClaimThroughRoot_ReplacesTokenInConfigFile(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "api-claimed", conf.AccessToken)
 	assert.Equal(t, "default", conf.Project)
+	assert.NoFileExists(t, filepath.Join(dir, "ldcli", "pending-account.yml"), "a claim removes the pending-account record")
 	client.AssertExpectations(t)
 }
 
