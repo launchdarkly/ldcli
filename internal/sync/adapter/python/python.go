@@ -885,38 +885,35 @@ func pythonImportedValues(bundle adapter.SourceBundle) map[string]*adapter.Node 
 func pythonModuleMemberKey(chain string) string { return "module " + chain }
 
 // pythonModuleMember returns the constant of an imported module that a
-// chain such as prompts.NAME reads at a byte offset, or nil. The import
-// statement binds the module from its position on, and a function body sees
-// a module that the file imports after it.
-func pythonModuleMember(node *sitter.Node, chain string, use int, source []byte, constants map[string]*adapter.Node) *adapter.Node {
+// chain such as prompts.NAME reads at a byte offset, with the scoped chain
+// that holds it, or nil. The import statement binds the module from its
+// position on, and a function body sees a module that the file imports
+// after it.
+func pythonModuleMember(node *sitter.Node, chain string, use int, source []byte, constants map[string]*adapter.Node) (*adapter.Node, string) {
 	declared := func(id string) bool { _, ok := constants[pythonModuleMemberKey(id)]; return ok }
 	scoped := pythonScopedName(node, chain, source, declared)
 	key := pythonModuleMemberKey(scoped)
 	value := constants[key]
 	if value == nil {
-		return nil
+		return nil, scoped
 	}
 	// The scopes in front of the chain are the scope of the import.
 	depth := strings.Count(scoped, ".") - strings.Count(chain, ".")
 	if !pythonDeferredUseAt(node, depth, source) && !code.ImportBound(constants, key, use) {
-		return nil
+		return nil, scoped
 	}
-	return value.Clone()
+	return value.Clone(), scoped
 }
 
-// pythonHiddenName reports whether a local binding hides what the first
-// name of a chain names at module level, such as a module or a class: a
-// parameter of a lambda or a target of a comprehension around the use, or a
-// parameter, a target, or an assignment of an enclosing function. A binding
-// of the module itself does not hide the name, because the def or class
-// statement that defines the class is such a binding.
-func pythonHiddenName(node *sitter.Node, name string, source []byte, constants map[string]*adapter.Node) bool {
-	if pythonLocalBinding(node, name, source) {
-		return true
-	}
+// pythonBoundName returns the id of the binding that a bare name resolves
+// to at a node, such as a parameter, a local assignment, a def, or a class,
+// or an empty string when nothing in the file binds the name.
+func pythonBoundName(node *sitter.Node, name string, source []byte, constants map[string]*adapter.Node) string {
 	declared := func(id string) bool { _, ok := constants[id]; return ok }
-	scoped := pythonScopedName(node, name, source, declared)
-	return scoped != name && declared(scoped)
+	if scoped := pythonScopedName(node, name, source, declared); declared(scoped) {
+		return scoped
+	}
+	return ""
 }
 
 // pythonDeclaration is one binding of a name in the file: an assignment
@@ -2032,14 +2029,24 @@ func pythonAttributeConstant(node *sitter.Node, source []byte, constants map[str
 		parts = append([]string{class}, parts[1:]...)
 		return pythonConstant(node, strings.Join(parts, "."), use, source, constants)
 	}
-	// A parameter or a local assignment named like the module or the class
-	// hides it, so the chain reads a value of the program.
-	if pythonHiddenName(node, parts[0], source, constants) {
+	if pythonLocalBinding(node, parts[0], source) {
 		return nil
 	}
+	// A parameter or a local assignment named like the module or the class
+	// hides it, so the chain reads a value of the program. The def or class
+	// statement that owns the constant binds the name too, and that binding
+	// does not hide it, so the binding of the first name must be the owner
+	// of the constant that the chain resolves to.
 	chain := strings.Join(parts, ".")
-	if value := pythonModuleMember(node, chain, use, source, constants); value != nil {
+	rest := "." + strings.Join(parts[1:], ".")
+	bound := pythonBoundName(node, parts[0], source, constants)
+	hides := func(scoped string) bool { return bound != "" && bound != strings.TrimSuffix(scoped, rest) }
+	if value, scoped := pythonModuleMember(node, chain, use, source, constants); value != nil && !hides(scoped) {
 		return value
+	}
+	declared := func(id string) bool { _, ok := constants[id]; return ok }
+	if hides(pythonScopedName(node, chain, source, declared)) {
+		return nil
 	}
 	return pythonConstant(node, chain, use, source, constants)
 }

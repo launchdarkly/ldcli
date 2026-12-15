@@ -3025,3 +3025,39 @@ func TestPythonAttributeChainsRespectLocalNamesAndModuleBindings(t *testing.T) {
 	assert.Empty(t, resolve(`agents[name="M"].instructions`).References, "parameters hide the module and the class")
 	assert.Empty(t, resolve(`agents[name="L"].instructions`).References, "a local assignment hides the module")
 }
+
+// The def or class statement that owns a constant binds its name in the
+// enclosing function. That binding does not hide the name, so a nested
+// class reaches its own field from the function that defines it and from
+// its own methods, and a nested def reaches its own constant.
+func TestPythonAttributeChainsReachTheClassOrDefThatOwnsTheName(t *testing.T) {
+	document := adapter.Document{Path: "app/agents.py", Data: []byte(
+		"from agents import Agent\n" +
+			"def build():\n" +
+			"    class Prompts:\n" +
+			"        SYSTEM = \"System.\"\n" +
+			"        def make(self):\n" +
+			"            return Agent(name=\"M\", instructions=Prompts.SYSTEM + \" Be brief.\")\n" +
+			"    def prompts():\n" +
+			"        NAME = \"Local.\"\n" +
+			"        return NAME\n" +
+			"    a = Agent(name=\"A\", instructions=f\"{Prompts.SYSTEM} Be brief.\")\n" +
+			"    b = Agent(name=\"B\", instructions=f\"{prompts.NAME} Be brief.\")\n" +
+			"    return a, b\n")}
+	root, err := adapter.ParseDocument(document, "python")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	system := resolve(`constants[id="build.Prompts.SYSTEM"]`)
+	local := resolve(`constants[id="build.prompts.NAME"]`)
+
+	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
+		resolve(`agents[id="build.a"].instructions`).References, "the function that defines the class reads its field")
+	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
+		resolve(`agents[name="M"].instructions`).References, "a method of the class reads its field")
+	assert.Equal(t, []adapter.ConstantReference{{Start: local.Start, End: local.End}},
+		resolve(`agents[id="build.b"].instructions`).References, "a nested def owns the constant under its name")
+}

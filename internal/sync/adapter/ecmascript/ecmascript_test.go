@@ -2758,3 +2758,38 @@ func TestTypeScriptClassFieldChainsRespectLocalNames(t *testing.T) {
 	assert.Empty(t, resolve(`agents[name="M"].instructions`).References, "a parameter hides the class")
 	assert.Empty(t, resolve(`agents[name="L"].instructions`).References, "a local variable hides the class")
 }
+
+// A class in a nested block is recorded under a block id. A chain on its
+// name inside the block still reaches its own static field, while a
+// variable of the same name in another block still hides the class.
+func TestTypeScriptBlockScopedClassReachesItsOwnStaticField(t *testing.T) {
+	document := adapter.Document{Path: "app/agents.ts", Data: []byte(
+		"import { Agent } from \"@openai/agents\";\n" +
+			"export function build(flag: boolean) {\n" +
+			"  if (flag) {\n" +
+			"    class Prompts { static system = \"System.\"; }\n" +
+			"    return new Agent({ name: \"A\", instructions: `${Prompts.system} Be brief.` });\n" +
+			"  }\n" +
+			"  return null;\n" +
+			"}\n" +
+			"export function other(flag: boolean) {\n" +
+			"  class Prompts { static system = \"Other.\"; }\n" +
+			"  if (flag) {\n" +
+			"    const Prompts = load();\n" +
+			"    return new Agent({ name: \"B\", instructions: `${Prompts.system} Be brief.` });\n" +
+			"  }\n" +
+			"  return null;\n" +
+			"}\n")}
+	root, err := adapter.ParseDocument(document, "typescript")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	system := resolve(`constants[id="build.Prompts.static.system"]`)
+
+	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
+		resolve(`agents[name="A"].instructions`).References, "the block that declares the class reads its field")
+	assert.Empty(t, resolve(`agents[name="B"].instructions`).References, "a variable of the name in a block hides the class")
+}

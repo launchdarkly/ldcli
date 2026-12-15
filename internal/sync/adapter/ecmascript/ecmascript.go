@@ -2140,11 +2140,11 @@ func typeScriptMemberConstant(node *sitter.Node, source []byte, constants map[st
 		if !declared(id) {
 			return nil
 		}
-		// A parameter, a variable, or a local class of the same name in a
+		// A parameter, a variable, or another class of the same name in a
 		// nearer scope hides the class, so the bare name must resolve to
 		// the class itself.
 		class := strings.TrimSuffix(id, ".static."+field)
-		if bound := typeScriptScopedName(node, first, source, declared); declared(bound) && bound != class {
+		if bound := typeScriptScopedName(node, first, source, declared); declared(bound) && !typeScriptOwnsStatics(node, first, bound, class, source) {
 			return nil
 		}
 		if value := constants[id]; value != nil {
@@ -2157,6 +2157,32 @@ func typeScriptMemberConstant(node *sitter.Node, source []byte, constants map[st
 		}
 	}
 	return nil
+}
+
+// typeScriptOwnsStatics reports whether the binding bound of a bare name is
+// the class declaration whose static fields have the ids under class. A
+// class in a nested block is recorded under a block id, so the two ids
+// differ there, and the class declarations of the file decide.
+func typeScriptOwnsStatics(node *sitter.Node, name, bound, class string, source []byte) bool {
+	if bound == class {
+		return true
+	}
+	root := node
+	for root.Parent() != nil {
+		root = root.Parent()
+	}
+	owns := false
+	code.Walk(root, func(candidate *sitter.Node) {
+		if owns || candidate.Kind() != "class_declaration" && candidate.Kind() != "abstract_class_declaration" {
+			return
+		}
+		declared := candidate.ChildByFieldName("name")
+		if declared == nil || code.Text(declared, source) != name {
+			return
+		}
+		owns = typeScriptBindingID(candidate, name, source) == bound && typeScriptQualifiedID(candidate, name, source) == class
+	})
+	return owns
 }
 
 func typeScriptPlainValue(node *sitter.Node, source []byte, constants map[string]*adapter.Node) *adapter.Node {
