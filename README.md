@@ -105,7 +105,7 @@ Effective output is resolved in this order: **`--json`** (if set, wins over `--o
 LaunchDarkly CLI commands:
 
 - `setup` guides you through creating your first flag, connecting an SDK, and evaluating your flag in your Test environment
-- `dev-server` lets you start a local server and retrieve flag values from a LaunchDarkly source environment so you can test your code locally. For assistance starting with or running dev-server, refer to the [reference docs](https://launchdarkly.com/docs/guides/flags/ldcli-dev-server).
+- `dev-server` lets you start a local server and retrieve flag values from a LaunchDarkly source environment so you can test your code locally. For assistance starting with or running dev-server, refer to the [reference docs](https://launchdarkly.com/docs/guides/flags/ldcli-dev-server?utm_source=github&utm_medium=sdk_readme&utm_campaign=devrel&utm_term=ldcli&utm_content=ldcli_readme).
 
 ### Observability Commands
 
@@ -138,7 +138,7 @@ ldcli flags create --access-token <access-token> --project default --data '{"nam
 
 ## Documentation
 
-Additional documentation is available at https://docs.launchdarkly.com/home/getting-started/ldcli.
+Additional documentation is available at https://launchdarkly.com/docs/home/getting-started/ldcli?utm_source=github&utm_medium=sdk_readme&utm_campaign=devrel&utm_term=ldcli&utm_content=ldcli_readme.
 
 ## Contributing
 
@@ -161,12 +161,12 @@ LaunchDarkly uses the [SLSA framework](https://slsa.dev/spec/v1.0/about) (Supply
     * Gradually roll out a feature to an increasing percentage of users, and track the effect that the feature has on key metrics (for instance, how likely is a user to complete a purchase if they have feature A versus feature B?).
     * Turn off a feature that you realize is causing performance problems in production, without needing to re-deploy, or even restart the application with a changed configuration file.
     * Grant access to certain features based on user attributes, like payment plan (eg: users on the ‘gold’ plan get access to more features than users in the ‘silver’ plan). Disable parts of your application to facilitate maintenance, without taking everything offline.
-* LaunchDarkly provides feature flag SDKs for a wide variety of languages and technologies. Read [our documentation](https://docs.launchdarkly.com/sdk) for a complete list.
+* LaunchDarkly provides feature flag SDKs for a wide variety of languages and technologies. Read [our documentation](https://launchdarkly.com/docs/sdk?utm_source=github&utm_medium=sdk_readme&utm_campaign=devrel&utm_term=ldcli&utm_content=ldcli_readme) for a complete list.
 * Explore LaunchDarkly
-    * [launchdarkly.com](https://www.launchdarkly.com/ "LaunchDarkly Main Website") for more information
-    * [docs.launchdarkly.com](https://docs.launchdarkly.com/  "LaunchDarkly Documentation") for our documentation and SDK reference guides
+    * [launchdarkly.com](https://launchdarkly.com/?utm_source=github&utm_medium=sdk_readme&utm_campaign=devrel&utm_term=ldcli&utm_content=ldcli_readme "LaunchDarkly Main Website") for more information
+    * [docs.launchdarkly.com](https://launchdarkly.com/docs/home?utm_source=github&utm_medium=sdk_readme&utm_campaign=devrel&utm_term=ldcli&utm_content=ldcli_readme  "LaunchDarkly Documentation") for our documentation and SDK reference guides
     * [apidocs.launchdarkly.com](https://apidocs.launchdarkly.com/  "LaunchDarkly API Documentation") for our API documentation
-    * [blog.launchdarkly.com](https://blog.launchdarkly.com/  "LaunchDarkly Blog Documentation") for the latest product updates
+    * [blog.launchdarkly.com](https://launchdarkly.com/blog?utm_source=github&utm_medium=sdk_readme&utm_campaign=devrel&utm_term=ldcli&utm_content=ldcli_readme  "LaunchDarkly Blog Documentation") for the latest product updates
 
 [npm-badge]: https://img.shields.io/npm/v/@launchdarkly/ldcli.svg?style=flat-square
 [npm-link]: https://www.npmjs.com/package/@launchdarkly/ldcli
