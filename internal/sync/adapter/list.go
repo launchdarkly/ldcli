@@ -253,33 +253,44 @@ func (lister lister) object(item ListItem, object *Node) ListItem {
 }
 
 // skill fills the map of a skill from its description and from the first
-// body field of the object. A skill has both texts, so the command syncs
-// both when the object has both. The first field that sync cannot write
-// gives the reason.
+// body field of the object that sync can write. A skill has both texts, so
+// the command syncs both when the object has both. A link accepts a skill
+// with one of them, so a field that sync cannot write stays out of the map
+// when the other text can be synced, and a body field that sync cannot
+// write does not end the search for a body. When no field can be synced,
+// the first present field gives the reason.
 func (lister lister) skill(item ListItem, object *Node) ListItem {
 	item.Map = map[string]string{}
+	var first *ListItem
+	usable := func(target syncdomain.Field, name string, field *Node) bool {
+		fieldMap, reason := lister.fieldMapTo(target, name, field)
+		if reason == "" {
+			maps.Copy(item.Map, fieldMap)
+			return true
+		}
+		if first == nil {
+			candidate := item
+			candidate.Map, candidate.Reason = fieldMap, reason
+			first = &candidate
+		}
+		return false
+	}
 	if description := object.Fields["description"]; description != nil {
-		fieldMap, reason := lister.fieldMapTo(syncdomain.FieldDescription, "description", description)
-		maps.Copy(item.Map, fieldMap)
-		item.Reason = reason
+		usable(syncdomain.FieldDescription, "description", description)
 	}
 	for _, name := range textCandidates[lister.kind][1:] {
-		field := object.Fields[name]
-		if field == nil {
-			continue
+		if field := object.Fields[name]; field != nil && usable(syncdomain.FieldMarkdown, name, field) {
+			break
 		}
-		fieldMap, reason := lister.fieldMapTo(syncdomain.FieldMarkdown, name, field)
-		maps.Copy(item.Map, fieldMap)
-		if item.Reason == "" {
-			item.Reason = reason
-		}
-		break
 	}
-	if len(item.Map) == 0 {
-		item.Map = nil
-		return lister.noTextField(item)
+	if len(item.Map) != 0 {
+		return item
 	}
-	return item
+	if first != nil {
+		return *first
+	}
+	item.Map = nil
+	return lister.noTextField(item)
 }
 
 // noTextField gives an item the reason that its object has no text field.
@@ -325,10 +336,21 @@ func (lister lister) fieldMapTo(target syncdomain.Field, name string, field *Nod
 		return fieldMap, field.Reason
 	case target == syncdomain.FieldMessages:
 		// ParseSource reads messages from a string or from the message list
-		// that a framework call builds. A JSON array or a dictionary list
-		// of role and content pairs is a plain list, which it rejects.
-		switch field.Value.(type) {
-		case string, []syncdomain.Message:
+		// that a framework call builds, and it accepts only the roles of a
+		// completion. A JSON array or a dictionary list of role and content
+		// pairs is a plain list, which it rejects.
+		switch value := field.Value.(type) {
+		case string:
+			return fieldMap, ""
+		case []syncdomain.Message:
+			for _, message := range value {
+				if !syncdomain.ValidMessageRole(message.Role) {
+					return fieldMap, fmt.Sprintf(
+						"its %s has the role %q, which sync does not accept. Use %s.",
+						name, message.Role, nameFields(syncdomain.MessageRoles),
+					)
+				}
+			}
 			return fieldMap, ""
 		}
 		if field.Items == nil {

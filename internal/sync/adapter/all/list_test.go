@@ -480,3 +480,83 @@ func TestListPrefersTheMainPromptFieldAndPassesAFieldThatIsNotText(t *testing.T)
 	item = list(t, "agents.py", "python", "from agents import Agent\n\nsupport = Agent(goal=\"Help.\", instructions=\"Be brief.\")\n")
 	assert.Equal(t, map[string]string{"prompt": "instructions"}, item.Map, "instructions comes before goal")
 }
+
+// A message list with a role that ParseSource does not accept is listed as
+// unable to sync, with a reason that names the role. The list applies the
+// same role check as ParseSource, for a literal list and for a constant.
+func TestListRejectsAMessageRoleThatSyncDoesNotAccept(t *testing.T) {
+	source := `from langchain_core.prompts import ChatPromptTemplate
+
+MESSAGES = [("system", "Be brief."), ("tool", "The order is late.")]
+
+inline = ChatPromptTemplate.from_messages([("system", "Be brief."), ("tool", "The order is late.")])
+constant = ChatPromptTemplate.from_messages(MESSAGES)
+`
+	bundle := adaptertest.Bundle("app/prompts.py", []byte(source))
+	items, err := adapter.List(bundle, "python", syncdomain.KindVariation)
+	require.NoError(t, err)
+	require.Len(t, items, 2, "the list constant itself is not text")
+	for _, item := range items {
+		assert.Equal(t, map[string]string{"messages": "messages"}, item.Map, item.ID)
+		assert.Equal(t, `its messages has the role "tool", which sync does not accept. Use system, user, or assistant.`, item.Reason, item.ID)
+		reference := syncdomain.Reference{File: "app/prompts.py", Format: "python", Select: item.Select, Map: item.Map}
+		_, err := adapter.ParseSource(bundle, syncdomain.VariationID("p", "c", "v"), reference)
+		require.Error(t, err, "the list agrees with ParseSource for %s", item.ID)
+	}
+}
+
+// A skill maps the text that sync can write. A body field that sync cannot
+// write gives way to a later body field, and a description that sync cannot
+// write stays out of the map when the body can be synced, because a link
+// accepts a skill with a body only. When nothing can be synced, the first
+// present field gives the reason.
+func TestListMapsTheUsableTextOfASkill(t *testing.T) {
+	id := syncdomain.ResourceID{Kind: syncdomain.KindSkill, ProjectKey: "p", LookupKey: "refunds"}
+	tests := map[string]struct {
+		path, format, source string
+		fieldMap             map[string]string
+		reason               string
+	}{
+		"json body after an unusable markdown": {
+			path: "skill.json", format: "json", source: `{"markdown": 3, "body": "Refund within 30 days."}`,
+			fieldMap: map[string]string{"markdown": "body"},
+		},
+		"json body beside an unusable description": {
+			path: "skill.json", format: "json", source: `{"description": 3, "body": "Refund within 30 days."}`,
+			fieldMap: map[string]string{"markdown": "body"},
+		},
+		"json description beside an unusable body": {
+			path: "skill.json", format: "json", source: `{"description": "How to refund.", "markdown": 3}`,
+			fieldMap: map[string]string{"description": "description"},
+		},
+		"json nothing usable": {
+			path: "skill.json", format: "json", source: `{"description": 3, "markdown": 4}`,
+			fieldMap: map[string]string{"description": "description"}, reason: "its description is not a string",
+		},
+		"python body after a computed markdown": {
+			path: "skills.py", format: "python", source: "REFUNDS = {\"markdown\": build(), \"body\": \"Refund within 30 days.\"}\n",
+			fieldMap: map[string]string{"markdown": "body"},
+		},
+		"python body beside a computed description": {
+			path: "skills.py", format: "python", source: "REFUNDS = {\"description\": describe(), \"body\": \"Refund within 30 days.\"}\n",
+			fieldMap: map[string]string{"markdown": "body"},
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			bundle := adaptertest.Bundle(test.path, []byte(test.source))
+			items, err := adapter.List(bundle, test.format, syncdomain.KindSkill)
+			require.NoError(t, err)
+			require.Len(t, items, 1)
+			assert.Equal(t, test.fieldMap, items[0].Map)
+			assert.Equal(t, test.reason, items[0].Reason)
+			reference := syncdomain.Reference{File: test.path, Format: test.format, Select: items[0].Select, Map: items[0].Map}
+			_, err = adapter.ParseSource(bundle, id, reference)
+			if test.reason == "" {
+				require.NoError(t, err, "ParseSource accepts the listed map")
+			} else {
+				require.Error(t, err, "the list agrees with ParseSource")
+			}
+		})
+	}
+}
