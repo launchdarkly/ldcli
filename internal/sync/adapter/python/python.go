@@ -2037,22 +2037,28 @@ func pythonAttributeConstant(node *sitter.Node, source []byte, constants map[str
 	// constants of the module, and the class statement of a class owns its
 	// fields. A def binds a function, which has no field of its own, and a
 	// parameter or an assignment binds a value of the program, so a chain
-	// on such a name reads no constant.
+	// on such a name reads no constant. When the walk cannot tell which
+	// statement is in effect, the chain keeps the constant: a missed
+	// reference lets an unsafe pull through, and an extra one only refuses
+	// a pull that a user can still force.
 	chain := strings.Join(parts, ".")
 	rest := "." + strings.Join(parts[1:], ".")
 	bound := pythonBoundName(node, parts[0], source, constants)
-	var effective *sitter.Node
+	var candidates []*sitter.Node
+	uncertain := false
 	if bound != "" {
-		effective = pythonBindingInEffect(node, parts[0], bound, source)
+		candidates, uncertain = pythonBindingsInEffect(node, parts[0], bound, source)
 	}
 	owns := func(scoped string, kinds ...string) bool {
 		if bound == "" {
 			return true
 		}
-		if bound != strings.TrimSuffix(scoped, rest) || effective == nil {
+		if bound != strings.TrimSuffix(scoped, rest) {
 			return false
 		}
-		return slices.Contains(kinds, effective.Kind())
+		return uncertain || slices.ContainsFunc(candidates, func(candidate *sitter.Node) bool {
+			return slices.Contains(kinds, candidate.Kind())
+		})
 	}
 	if value, scoped := pythonModuleMember(node, chain, use, source, constants); value != nil &&
 		owns(scoped, "import_statement", "import_from_statement") {
@@ -2065,27 +2071,77 @@ func pythonAttributeConstant(node *sitter.Node, source []byte, constants map[str
 	return pythonConstant(node, chain, use, source, constants)
 }
 
-// pythonBindingInEffect returns the statement that binds name in the scope
-// of the binding id bound when the code at node runs: the last binding of
-// the scope before the use, or the last binding of the scope at all when
-// the use is in a function body that runs later. A parameter binds at the
-// start of its function. It returns nil when no binding is in effect.
-func pythonBindingInEffect(node *sitter.Node, name, bound string, source []byte) *sitter.Node {
+// pythonBindingsInEffect returns the statements that can bind name in the
+// scope of the binding id bound when the code at node runs, and whether a
+// nested function can rebind the name at a time that the walk cannot
+// order against the use. The statements are the last unconditional
+// binding before the use and every conditional binding after it, because
+// a binding inside an if, try, with, loop, or match body runs only on a
+// condition and cannot hide an earlier binding. A use in a function body
+// that runs later sees the bindings of the whole scope. A parameter binds
+// at the start of its function.
+func pythonBindingsInEffect(node *sitter.Node, name, bound string, source []byte) ([]*sitter.Node, bool) {
 	depth := strings.Count(bound, ".")
 	scope := pythonScopeNodeAt(node, depth, source)
 	if scope == nil {
-		return nil
+		return nil, false
 	}
 	deferred := pythonDeferredUseAt(node, depth, source)
 	use := node.StartByte()
-	var effective *sitter.Node
+	var candidates []*sitter.Node
 	for _, binding := range pythonBindingsOf(scope, name, source) {
-		if !deferred && binding.StartByte() >= use {
+		if !deferred && binding.node.StartByte() >= use {
 			break
 		}
-		effective = binding
+		if binding.conditional {
+			candidates = append(candidates, binding.node)
+		} else {
+			candidates = []*sitter.Node{binding.node}
+		}
 	}
-	return effective
+	return candidates, pythonNestedWrites(scope, name, source)
+}
+
+// pythonNestedWrites reports whether a function nested in the scope binds
+// name in the scope, through a global statement for the module or a
+// nonlocal statement for a function. Such a write runs when the function
+// runs, which the walk cannot order against a use, so the binding in effect
+// is uncertain.
+func pythonNestedWrites(scope *sitter.Node, name string, source []byte) bool {
+	wanted := "global_statement"
+	switch scope.Kind() {
+	case "function_definition":
+		wanted = "nonlocal_statement"
+	case "class_definition":
+		return false
+	}
+	writes := false
+	code.Walk(scope, func(node *sitter.Node) {
+		if writes || node.Kind() != "function_definition" || code.SameNode(node, scope) {
+			return
+		}
+		writes = pythonScopeStatement(node, name, source) == wanted && pythonFunctionBinds(node, name, source)
+	})
+	return writes
+}
+
+// pythonBinding is one statement of a scope that binds a name. conditional
+// marks a statement that runs only on a condition, inside an if, try, with,
+// loop, or match body.
+type pythonBinding struct {
+	node        *sitter.Node
+	conditional bool
+}
+
+// pythonConditionalStatement reports whether a node runs its body only on
+// a condition, or runs it a number of times that the walk cannot know.
+func pythonConditionalStatement(kind string) bool {
+	switch kind {
+	case "if_statement", "elif_clause", "else_clause", "try_statement", "except_clause", "except_group_clause",
+		"finally_clause", "with_statement", "for_statement", "while_statement", "match_statement", "case_clause":
+		return true
+	}
+	return false
 }
 
 // pythonScopeNodeAt returns the definition that is the scope at depth
@@ -2119,53 +2175,55 @@ func pythonScopeNodeAt(node *sitter.Node, depth int, source []byte) *sitter.Node
 // pythonBindingsOf returns the statements of a scope that bind name, in
 // source order: the parameters of a function, a def or class of the name,
 // an import that binds it, and an assignment, a loop, a with, an except, a
-// case, an augmented assignment, or a del of it. A nested def or class
+// case, an augmented assignment, or a del of it. A binding inside an if,
+// try, with, loop, or match body is conditional. A nested def or class
 // binds its own locals in its own scope, so the walk does not enter it.
-func pythonBindingsOf(scope *sitter.Node, name string, source []byte) []*sitter.Node {
-	var bindings []*sitter.Node
+func pythonBindingsOf(scope *sitter.Node, name string, source []byte) []pythonBinding {
+	var bindings []pythonBinding
 	body := scope
 	if scope.Kind() == "function_definition" || scope.Kind() == "class_definition" {
 		if parameters := scope.ChildByFieldName("parameters"); parameters != nil {
 			for _, parameter := range code.NamedChildren(parameters) {
 				if pythonParameterName(parameter, source) == name {
-					bindings = append(bindings, parameters)
+					bindings = append(bindings, pythonBinding{node: parameters})
 					break
 				}
 			}
 		}
 		body = scope.ChildByFieldName("body")
 	}
-	var visit func(*sitter.Node)
-	visit = func(node *sitter.Node) {
+	var visit func(*sitter.Node, bool)
+	visit = func(node *sitter.Node, conditional bool) {
 		for _, child := range code.NamedChildren(node) {
+			inside := conditional || pythonConditionalStatement(child.Kind())
 			switch child.Kind() {
 			case "function_definition", "class_definition":
 				if defined := pythonDefinedName(child); defined != nil && code.Text(defined, source) == name {
-					bindings = append(bindings, child)
+					bindings = append(bindings, pythonBinding{node: child, conditional: inside})
 				}
 				continue
 			case "lambda":
 				continue
 			case "import_statement", "import_from_statement":
 				if slices.Contains(pythonImportBoundNames(child, source), name) {
-					bindings = append(bindings, child)
+					bindings = append(bindings, pythonBinding{node: child, conditional: inside})
 				}
 				continue
 			}
 			if declared, _ := pythonDeclaredVariable(child); declared != nil && code.Text(declared, source) == name {
-				bindings = append(bindings, child)
+				bindings = append(bindings, pythonBinding{node: child, conditional: inside})
 			}
 			for _, target := range append(pythonBindingTargets(child), pythonRebindingTargets(child)...) {
 				if slices.Contains(pythonBoundNames(target, source), name) {
-					bindings = append(bindings, child)
+					bindings = append(bindings, pythonBinding{node: child, conditional: inside})
 					break
 				}
 			}
-			visit(child)
+			visit(child, inside)
 		}
 	}
 	if body != nil {
-		visit(body)
+		visit(body, false)
 	}
 	return bindings
 }

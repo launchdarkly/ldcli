@@ -3104,3 +3104,47 @@ func TestPythonAttributeChainsFollowTheBindingInEffect(t *testing.T) {
 	assert.Empty(t, resolve(`agents[id="build.b"].instructions`).References, "the assignment is in effect after it rebinds the class")
 	assert.Empty(t, resolve(`agents[name="L"].instructions`).References, "a nested function runs after the last binding of its scope")
 }
+
+// A binding that runs only on a condition cannot hide the import or the
+// class that an earlier statement bound, because the walk cannot tell
+// whether it ran, and a missed reference would let an unsafe pull through.
+// A conditional import is still the owner of its module constant. A nested
+// function that writes the name through a global statement does not hide
+// the owner either.
+func TestPythonAttributeChainsKeepAConstantUnderAConditionalRebinding(t *testing.T) {
+	bundle := adapter.SourceBundle{
+		Primary: adapter.Document{Path: "app/agents.py", Data: []byte(
+			"from agents import Agent\n" +
+				"try:\n" +
+				"    import prompts\n" +
+				"except ImportError:\n" +
+				"    prompts = fallback()\n" +
+				"x = Agent(name=\"X\", instructions=f\"{prompts.NAME} Be brief.\")\n" +
+				"class Prompts:\n" +
+				"    SYSTEM = \"System.\"\n" +
+				"if flag:\n" +
+				"    Prompts = Other\n" +
+				"y = Agent(name=\"Y\", instructions=f\"{Prompts.SYSTEM} Be brief.\")\n" +
+				"def rebind():\n" +
+				"    global prompts\n" +
+				"    prompts = load()\n" +
+				"z = Agent(name=\"Z\", instructions=f\"{prompts.NAME} Be brief.\")\n")},
+		Dependencies: map[string]adapter.Document{
+			"prompts.py": {Path: "prompts.py", Data: []byte("NAME = \"Sort.\"\n")},
+		},
+	}
+	root, err := adapter.Parse(bundle, "python")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	system := resolve(`constants[id="Prompts.SYSTEM"]`)
+	module := []adapter.ConstantReference{{File: "prompts.py", Start: 7, End: 14}}
+
+	assert.Equal(t, module, resolve(`agents[id="x"].instructions`).References, "a try import keeps its module constant under an except fallback")
+	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
+		resolve(`agents[id="y"].instructions`).References, "an if-guarded reassignment does not hide the class")
+	assert.Equal(t, module, resolve(`agents[id="z"].instructions`).References, "a nested global write does not hide the module")
+}
