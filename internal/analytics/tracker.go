@@ -8,6 +8,8 @@ type Tracker interface {
 	SendSetupStepStartedEvent(step string)
 	SendSetupSDKSelectedEvent(sdk string)
 	SendSetupFlagToggledEvent(on bool, count int, duration_ms int64)
+	SendSignupStartedEvent(method string)
+	SendSignupCompletedEvent(newAccount bool)
 	SendDevServerUIEvent(name string, properties map[string]interface{})
 	Wait()
 }

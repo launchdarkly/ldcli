@@ -3,7 +3,6 @@ package login
 import (
 	"fmt"
 	"net/url"
-	"os"
 	"strings"
 
 	"github.com/pkg/browser"
@@ -83,17 +82,7 @@ func run(client resources.UnauthenticatedClient, openURL func(string) error) fun
 			return err
 		}
 
-		conf, err := config.New(viper.ConfigFileUsed(), os.ReadFile)
-		if err != nil {
-			return err
-		}
-		conf, _, err = conf.Update([]string{cliflags.AccessTokenFlag, deviceAuthorizationToken})
-		if err != nil {
-			return err
-		}
-
-		err = configcmd.Write(conf, configcmd.SetKey)
-		if err != nil {
+		if err := configcmd.WriteAccessToken(deviceAuthorizationToken); err != nil {
 			return err
 		}
 

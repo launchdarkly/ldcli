@@ -57,6 +57,24 @@ func (m *MockTracker) SendSetupFlagToggledEvent(on bool, count int, duration_ms 
 	)
 }
 
+func (m *MockTracker) SendSignupStartedEvent(method string) {
+	m.sendEvent(
+		"CLI Signup Started",
+		map[string]interface{}{
+			"method": method,
+		},
+	)
+}
+
+func (m *MockTracker) SendSignupCompletedEvent(newAccount bool) {
+	m.sendEvent(
+		"CLI Signup Completed",
+		map[string]interface{}{
+			"newAccount": newAccount,
+		},
+	)
+}
+
 func (m *MockTracker) SendDevServerUIEvent(name string, properties map[string]interface{}) {
 	m.sendEvent(name, properties)
 }

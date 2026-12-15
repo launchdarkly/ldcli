@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -320,4 +321,32 @@ func isUpdatingAccessToken(fields []string) bool {
 	}
 
 	return updatingAccessToken
+}
+
+// WriteAccessToken sets access-token in the configuration file. The login and
+// signup commands use it. If the configuration file does not exist, it makes the file.
+func WriteAccessToken(token string) error {
+	filename := viper.ConfigFileUsed()
+	if filename == "" {
+		filename = config.GetConfigFile()
+	}
+	if err := os.MkdirAll(filepath.Dir(filename), 0o700); err != nil {
+		return err
+	}
+	conf, err := config.New(filename, func(name string) ([]byte, error) {
+		data, err := os.ReadFile(name)
+		if errors.Is(err, os.ErrNotExist) {
+			return []byte{}, nil
+		}
+		return data, err
+	})
+	if err != nil {
+		return err
+	}
+	conf, _, err = conf.Update([]string{cliflags.AccessTokenFlag, token})
+	if err != nil {
+		return err
+	}
+
+	return Write(conf, SetKey)
 }
