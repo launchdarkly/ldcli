@@ -89,7 +89,8 @@ func ClaimError(outputKind string, err error, newCodeCommand string) error {
 		case apiErr.StatusCode == http.StatusUnauthorized:
 			return NewError(outputKind, signup.CodeUnauthorized,
 				"LaunchDarkly did not accept the access token. The token is not for a pending account, "+
-					"or the account was claimed in the browser. If you claimed it, "+UnsetTokenStep+", then run `ldcli login`.",
+					"or the account was claimed in the browser. If you claimed it, run `ldcli login`. "+
+					"Login replaces a token that LaunchDarkly rejects.",
 				extra)
 		case signup.IsTrialLimit(apiErr.Code):
 			reason := apiErr.Message

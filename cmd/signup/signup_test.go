@@ -63,10 +63,10 @@ func (h *harness) run(t *testing.T, args ...string) result {
 	}
 
 	cmd := newSignupCmd(Deps{
-		Client:          h.client,
-		TrackerFn:       func(string, string, bool) analytics.Tracker { return h.tracker },
-		OpenURL:         func(u string) error { h.opened = append(h.opened, u); return nil },
-		Stdin:           strings.NewReader(h.stdin),
+		Client:           h.client,
+		TrackerFn:        func(string, string, bool) analytics.Tracker { return h.tracker },
+		OpenURL:          func(u string) error { h.opened = append(h.opened, u); return nil },
+		Stdin:            strings.NewReader(h.stdin),
 		StdinIsTerminal:  func() bool { return h.terminal },
 		StdoutIsTerminal: func() bool { return h.stdoutTerminal },
 		DeviceName:       func() string { return "laptop" },

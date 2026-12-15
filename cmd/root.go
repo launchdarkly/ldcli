@@ -112,6 +112,7 @@ func (cmd *RootCmd) SetStderrIsTerminal(fn func() bool) {
 var noClaimReminder = map[string]bool{
 	"signup":                        true,
 	"claim":                         true,
+	"login":                         true,
 	"completion":                    true,
 	cobra.ShellCompRequestCmd:       true,
 	cobra.ShellCompNoDescRequestCmd: true,
@@ -131,9 +132,32 @@ func (cmd RootCmd) remindToClaim(executed *cobra.Command) {
 	if !cmd.isTerminal() || !cmd.stderrIsTerminal() || cliflags.GetOutputKind(executed) == "json" {
 		return
 	}
-	if line := signupcmd.PendingNudge(viper.GetString(cliflags.AccessTokenFlag)); line != "" {
+	if line := signupcmd.PendingNudge(tokenAfterCommand(executed)); line != "" {
 		fmt.Fprintln(executed.ErrOrStderr(), line)
 	}
+}
+
+// tokenAfterCommand returns the access token as it is after the command ran.
+// viper keeps the token from when the command started. A command can write a
+// new token to the configuration file, so the file has the current token. A
+// token from --access-token or LD_ACCESS_TOKEN takes precedence over the file.
+func tokenAfterCommand(executed *cobra.Command) string {
+	if f := executed.Flags().Lookup(cliflags.AccessTokenFlag); f != nil && f.Changed {
+		return viper.GetString(cliflags.AccessTokenFlag)
+	}
+	if os.Getenv("LD_ACCESS_TOKEN") != "" {
+		return viper.GetString(cliflags.AccessTokenFlag)
+	}
+	filename := viper.ConfigFileUsed()
+	if filename == "" {
+		filename = config.GetConfigFile()
+	}
+	stored, err := config.StoredAccessToken(filename)
+	if err != nil {
+		return viper.GetString(cliflags.AccessTokenFlag)
+	}
+
+	return stored
 }
 
 func init() {

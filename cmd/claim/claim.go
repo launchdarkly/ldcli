@@ -44,8 +44,8 @@ If the email address already has a LaunchDarkly account, step 1 sends a
 sign-in email and no code. Then claim the account in your browser.
 
 You can also claim the account in your browser with the claim link that
-ldcli signup showed. Then remove the old token with
-ldcli config --unset access-token, and run ldcli login to get a new token.`
+ldcli signup showed. Then run ldcli login to get a new token. LaunchDarkly
+rejects the old token after the claim, so ldcli login replaces it.`
 
 func NewClaimCmd(analyticsTrackerFn analytics.TrackerFn, client signup.Client) *cobra.Command {
 	return newClaimCmd(signupcmd.DefaultDeps(analyticsTrackerFn, client))

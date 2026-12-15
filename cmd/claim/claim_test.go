@@ -120,6 +120,8 @@ func TestClaimHelp(t *testing.T) {
 	assert.Contains(t, out.String(), "--code")
 	assert.Contains(t, out.String(), "ldcli claim --email <address> --code <code>")
 	assert.Contains(t, out.String(), "claim link")
+	assert.Contains(t, out.String(), "Then run ldcli login to get a new token.")
+	assert.NotContains(t, out.String(), "unset access-token", "login replaces a rejected token, so the help does not name the unset step")
 }
 
 func TestClaimNeedsEmail(t *testing.T) {
@@ -207,7 +209,8 @@ func TestClaimStart(t *testing.T) {
 		r := h.run(t, "--email", email)
 
 		assert.ErrorContains(t, r.err, "LaunchDarkly did not accept the access token.")
-		assert.ErrorContains(t, r.err, "ldcli config --unset access-token")
+		assert.ErrorContains(t, r.err, "If you claimed it, run `ldcli login`. Login replaces a token that LaunchDarkly rejects.")
+		assert.NotContains(t, r.err.Error(), "ldcli config --unset access-token")
 	})
 }
 
