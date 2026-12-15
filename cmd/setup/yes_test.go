@@ -1,0 +1,405 @@
+package setup_test
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+
+	"github.com/launchdarkly/ldcli/cmd"
+	setupcmd "github.com/launchdarkly/ldcli/cmd/setup"
+	"github.com/launchdarkly/ldcli/internal/analytics"
+	"github.com/launchdarkly/ldcli/internal/environments"
+	"github.com/launchdarkly/ldcli/internal/errors"
+	"github.com/launchdarkly/ldcli/internal/flags"
+	"github.com/launchdarkly/ldcli/internal/projects"
+	"github.com/launchdarkly/ldcli/internal/resources"
+	"github.com/launchdarkly/ldcli/internal/setup"
+)
+
+const (
+	yesToken   = "test-token"
+	yesBaseURI = "http://localhost"
+	yesSDKKey  = "sdk-test-key"
+)
+
+// yesAPI holds the mock API clients for one `setup --yes` run.
+type yesAPI struct {
+	projects *projects.MockClient
+	envs     *environments.MockClient
+	flags    *flags.MockClient
+}
+
+// newYesAPI returns mocks for an account like a new signup: one project
+// "default" with the environments "production" and "test".
+func newYesAPI() yesAPI {
+	api := yesAPI{
+		projects: &projects.MockClient{},
+		envs:     &environments.MockClient{},
+		flags:    &flags.MockClient{},
+	}
+	api.projects.On("List", yesToken, yesBaseURI, int64(100), int64(0)).
+		Return([]byte(`{"items":[{"key":"default","name":"Default"}]}`), nil)
+	api.envs.On("List", yesToken, yesBaseURI, "default", int64(100), int64(0)).
+		Return([]byte(`{"items":[{"key":"production","name":"Production"},{"key":"test","name":"Test"}]}`), nil)
+	api.envs.On("Get", yesToken, yesBaseURI, "test", "default").
+		Return([]byte(`{"apiKey":"`+yesSDKKey+`","_id":"client-side-id","mobileKey":"mob-key"}`), nil)
+	api.flags.On("Create", yesToken, yesBaseURI, "My New Flag", "my-new-flag", "default").
+		Return([]byte(`{"key":"my-new-flag"}`), nil)
+	return api
+}
+
+func (a yesAPI) clients(installer setup.Installer) cmd.APIClients {
+	return cmd.APIClients{
+		ProjectsClient:     a.projects,
+		EnvironmentsClient: a.envs,
+		FlagsClient:        a.flags,
+		ResourcesClient:    &resources.MockClient{},
+		Installer:          installer,
+	}
+}
+
+// recordingInstaller records the detection that it got and returns a successful
+// install, so no test runs a real package manager.
+type recordingInstaller struct {
+	got    *setup.DetectResult
+	result *setup.InstallResult
+}
+
+func (r *recordingInstaller) Install(_ string, detection *setup.DetectResult) (*setup.InstallResult, error) {
+	r.got = detection
+	if r.result != nil {
+		return r.result, nil
+	}
+	args, pkg := setup.InstallArgs("", detection.SDKID, detection.PackageManager)
+	if len(args) == 0 {
+		return &setup.InstallResult{SDKID: detection.SDKID, Package: pkg}, nil
+	}
+	return &setup.InstallResult{SDKID: detection.SDKID, Package: pkg, Command: args[0] + " ...", Success: true}, nil
+}
+
+func writeFixture(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for name, content := range files {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	}
+}
+
+func runYes(t *testing.T, clients cmd.APIClients, extra ...string) (setupcmd.YesResult, []byte, error) {
+	t.Helper()
+	args := append([]string{
+		"setup", "--yes",
+		"--access-token", yesToken,
+		"--base-uri", yesBaseURI,
+		"--output", "json",
+	}, extra...)
+	out, _, err := cmd.CallCmdCapturingStderr(t, clients, analytics.NoopClientFn{}.Tracker(), args)
+	var res setupcmd.YesResult
+	if len(out) > 0 {
+		require.NoError(t, json.Unmarshal(out, &res), string(out))
+	}
+	return res, out, err
+}
+
+// TestSetupYes_PerDetector runs `setup --yes` against a fixture project for each
+// detector in internal/setup/detector.go.
+func TestSetupYes_PerDetector(t *testing.T) {
+	tests := []struct {
+		name       string
+		files      map[string]string
+		wantSDK    string
+		wantPM     string
+		wantInject bool     // true when init writes runnable code into the entry file
+		extra      []string // more flags for the run
+	}{
+		{
+			name:       "go",
+			files:      map[string]string{"go.mod": "module example.com/app\n\ngo 1.21\n", "main.go": "package main\n\nfunc main() {}\n"},
+			wantSDK:    "go-server-sdk",
+			wantPM:     "go",
+			wantInject: false,
+		},
+		{
+			// requirements.txt alone fits pip, uv, and poetry, so the run must pin it.
+			name:       "python with requirements.txt",
+			files:      map[string]string{"requirements.txt": "flask\n", "app.py": "print('hi')\n"},
+			wantSDK:    "python-server-sdk",
+			wantPM:     "pip",
+			wantInject: true,
+			extra:      []string{"--package-manager", "pip"},
+		},
+		{
+			name:       "ruby",
+			files:      map[string]string{"Gemfile": "source 'https://rubygems.org'\n", "Gemfile.lock": "GEM\n", "app.rb": "puts 'hi'\n"},
+			wantSDK:    "ruby-server-sdk",
+			wantPM:     "bundle",
+			wantInject: true,
+		},
+		{
+			name:    "java with maven",
+			files:   map[string]string{"pom.xml": "<project></project>\n"},
+			wantSDK: "java-server-sdk",
+		},
+		{
+			name:    "swift package",
+			files:   map[string]string{"Package.swift": "// swift-tools-version:5.9\n"},
+			wantSDK: "swift-client-sdk",
+		},
+		{
+			name:    "dotnet",
+			files:   map[string]string{"App.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n", "Program.cs": "Console.WriteLine(1);\n"},
+			wantSDK: "dotnet-server-sdk",
+			wantPM:  "dotnet",
+		},
+		{
+			name:       "node with npm lockfile",
+			files:      map[string]string{"package.json": `{"name":"app","main":"index.js"}`, "package-lock.json": "{}", "index.js": "console.log('hi')\n"},
+			wantSDK:    "node-server",
+			wantPM:     "npm",
+			wantInject: true,
+		},
+		{
+			name: "react with pnpm",
+			files: map[string]string{
+				"package.json":   `{"name":"app","packageManager":"pnpm@9.1.0","dependencies":{"react":"18.0.0","react-dom":"18.0.0"}}`,
+				"src/index.jsx":  "import React from 'react';\n",
+				"pnpm-lock.yaml": "lockfileVersion: 9\n",
+			},
+			wantSDK: "react-client-sdk",
+			wantPM:  "pnpm",
+		},
+		{
+			name: "react native with yarn",
+			files: map[string]string{
+				"package.json": `{"name":"app","dependencies":{"react":"18.0.0","react-native":"0.74.0"}}`,
+				"yarn.lock":    "",
+				"index.js":     "import {AppRegistry} from 'react-native';\n",
+			},
+			wantSDK: "react-native",
+			wantPM:  "yarn",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFixture(t, dir, tt.files)
+			api := newYesAPI()
+			installer := &recordingInstaller{}
+
+			res, out, err := runYes(t, api.clients(installer), append([]string{"--path", dir}, tt.extra...)...)
+
+			require.NoError(t, err, string(out))
+			assert.True(t, res.Success)
+			assert.Equal(t, "default", res.Project)
+			assert.Equal(t, "test", res.Environment)
+			assert.Equal(t, tt.wantSDK, res.Detect.SDKID)
+			require.NotNil(t, installer.got, "the installer must run")
+			assert.Equal(t, tt.wantSDK, installer.got.SDKID)
+			if tt.wantPM != "" {
+				assert.Equal(t, tt.wantPM, installer.got.PackageManager)
+				assert.Equal(t, tt.wantPM, res.PackageManager)
+			}
+			assert.Equal(t, "my-new-flag", res.FlagKey)
+			api.flags.AssertExpectations(t)
+			require.NotNil(t, res.Init)
+			assert.Equal(t, tt.wantInject, res.Init.Success && !res.Init.AlreadyInitialized,
+				"init result: %+v", res.Init)
+			if tt.wantInject {
+				data, readErr := os.ReadFile(res.Init.FilePath)
+				require.NoError(t, readErr)
+				assert.Contains(t, string(data), yesSDKKey)
+				assert.Contains(t, string(data), "my-new-flag")
+			}
+			assert.NotEmpty(t, res.NextSteps)
+			// The output must not carry the SDK key outside the snippet.
+			res.Init.Snippet = ""
+			again, _ := json.Marshal(res)
+			assert.NotContains(t, string(again), yesSDKKey)
+		})
+	}
+}
+
+func TestSetupYes_ExistingFlagCountsAsSuccess(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{"go.mod": "module example.com/app\n"})
+	api := newYesAPI()
+	api.flags = &flags.MockClient{}
+	api.flags.On("Create", yesToken, yesBaseURI, "My New Flag", "my-new-flag", "default").
+		Return([]byte(nil), errors.NewError(`{"code":"conflict","message":"already exists"}`))
+
+	res, out, err := runYes(t, api.clients(&recordingInstaller{}), "--path", dir)
+
+	require.NoError(t, err, string(out))
+	assert.True(t, res.Success)
+	assert.Equal(t, "my-new-flag", res.FlagKey)
+}
+
+func TestSetupYes_SecondRunIsANoOp(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{"package.json": `{"name":"app"}`, "package-lock.json": "{}", "index.js": "console.log('hi')\n"})
+
+	first, _, err := runYes(t, newYesAPI().clients(&recordingInstaller{}), "--path", dir)
+	require.NoError(t, err)
+	require.True(t, first.Init.Success)
+	before, err := os.ReadFile(first.Init.FilePath)
+	require.NoError(t, err)
+
+	second, _, err := runYes(t, newYesAPI().clients(&recordingInstaller{}), "--path", dir)
+	require.NoError(t, err)
+	assert.True(t, second.Init.AlreadyInitialized)
+	after, err := os.ReadFile(first.Init.FilePath)
+	require.NoError(t, err)
+	assert.Equal(t, string(before), string(after))
+}
+
+func TestSetupYes_AmbiguousPackageManager_ListsChoices(t *testing.T) {
+	dir := t.TempDir()
+	// Two lockfiles: the project does not say which manager it uses.
+	writeFixture(t, dir, map[string]string{
+		"package.json":      `{"name":"app"}`,
+		"package-lock.json": "{}",
+		"yarn.lock":         "",
+	})
+	api := newYesAPI()
+	installer := &recordingInstaller{}
+
+	_, _, err := runYes(t, api.clients(installer), "--path", dir)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot tell which package manager to use")
+	assert.Contains(t, err.Error(), "--package-manager")
+	assert.Contains(t, err.Error(), "npm")
+	assert.Contains(t, err.Error(), "yarn")
+	assert.Nil(t, installer.got, "setup must not install with a guessed manager")
+	api.flags.AssertNotCalled(t, "Create", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
+
+func TestSetupYes_PackageManagerPinResolvesAmbiguity(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{
+		"package.json":      `{"name":"app"}`,
+		"package-lock.json": "{}",
+		"yarn.lock":         "",
+	})
+	installer := &recordingInstaller{}
+
+	res, out, err := runYes(t, newYesAPI().clients(installer), "--path", dir, "--package-manager", "yarn")
+
+	require.NoError(t, err, string(out))
+	assert.Equal(t, "yarn", installer.got.PackageManager)
+	assert.Equal(t, "yarn", res.PackageManager)
+}
+
+func TestSetupYes_Pins(t *testing.T) {
+	dir := t.TempDir()
+	// The project is Go, but the caller pins the Node SDK.
+	writeFixture(t, dir, map[string]string{"go.mod": "module example.com/app\n", "package.json": `{"name":"web"}`, "package-lock.json": "{}"})
+	api := yesAPI{projects: &projects.MockClient{}, envs: &environments.MockClient{}, flags: &flags.MockClient{}}
+	api.envs.On("Get", yesToken, yesBaseURI, "production", "my-proj").
+		Return([]byte(`{"apiKey":"`+yesSDKKey+`"}`), nil)
+	api.flags.On("Create", yesToken, yesBaseURI, "My New Flag", "my-new-flag", "my-proj").
+		Return([]byte(`{}`), nil)
+	installer := &recordingInstaller{}
+
+	res, out, err := runYes(t, api.clients(installer),
+		"--path", dir, "--project", "my-proj", "--environment", "production", "--sdk-id", "node-server")
+
+	require.NoError(t, err, string(out))
+	assert.Equal(t, "my-proj", res.Project)
+	assert.Equal(t, "production", res.Environment)
+	assert.Equal(t, "node-server", installer.got.SDKID)
+	assert.Equal(t, "npm", installer.got.PackageManager)
+	assert.Equal(t, filepath.Join(dir, "index.js"), res.Init.FilePath)
+	// Pinned keys are not listed.
+	api.projects.AssertNotCalled(t, "List", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
+
+func TestSetupYes_ManyProjects_AsksForPin(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{"go.mod": "module example.com/app\n"})
+	api := newYesAPI()
+	api.projects = &projects.MockClient{}
+	api.projects.On("List", yesToken, yesBaseURI, int64(100), int64(0)).
+		Return([]byte(`{"items":[{"key":"web"},{"key":"mobile"}]}`), nil)
+
+	_, _, err := runYes(t, api.clients(&recordingInstaller{}), "--path", dir)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "pass --project with one of: web, mobile")
+}
+
+func TestSetupYes_UnknownProject_SDKIDHelps(t *testing.T) {
+	_, _, err := runYes(t, newYesAPI().clients(&recordingInstaller{}), "--path", t.TempDir())
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "could not detect")
+	assert.Contains(t, err.Error(), "pass --sdk-id with one of: node-server")
+}
+
+func TestSetupYes_UnknownSDKID(t *testing.T) {
+	_, _, err := runYes(t, newYesAPI().clients(&recordingInstaller{}), "--path", t.TempDir(), "--sdk-id", "cobol")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `unknown SDK "cobol"`)
+}
+
+func TestSetupYes_FailedInstall_ReportsAndExitsWithError(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{"requirements.txt": "flask\n", "app.py": ""})
+	installer := &recordingInstaller{result: &setup.InstallResult{
+		SDKID:         "python-server-sdk",
+		Package:       "launchdarkly-server-sdk",
+		Command:       "pip install launchdarkly-server-sdk",
+		Failed:        true,
+		FailureReason: "pip is not installed",
+	}}
+
+	res, out, err := runYes(t, newYesAPI().clients(installer), "--path", dir, "--package-manager", "pip")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "setup did not finish")
+	assert.False(t, res.Success, string(out))
+	require.NotEmpty(t, res.NextSteps)
+	assert.Contains(t, res.NextSteps[0], "pip install launchdarkly-server-sdk")
+	assert.Contains(t, res.NextSteps[0], "pip is not installed")
+}
+
+func TestSetupYes_NoAuth(t *testing.T) {
+	_, err := cmd.CallCmd(t, cmd.APIClients{ResourcesClient: &resources.MockClient{}},
+		analytics.NoopClientFn{}.Tracker(), []string{"setup", "--yes"})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "ldcli login")
+}
+
+func TestSetup_PinWithoutYes_IsAnError(t *testing.T) {
+	_, err := cmd.CallCmd(t, cmd.APIClients{ResourcesClient: &resources.MockClient{}},
+		analytics.NoopClientFn{}.Tracker(), []string{"setup", "--access-token", yesToken, "--project", "p"})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--project only works with --yes")
+}
+
+func TestSetupYes_Plaintext(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{"go.mod": "module example.com/app\n"})
+	args := []string{"setup", "--yes", "--access-token", yesToken, "--base-uri", yesBaseURI, "--path", dir}
+
+	stdout, stderr, err := cmd.CallCmdCapturingStderr(t, newYesAPI().clients(&recordingInstaller{}),
+		analytics.NoopClientFn{}.Tracker(), args)
+
+	require.NoError(t, err)
+	assert.Contains(t, string(stdout), "Project: default")
+	assert.Contains(t, string(stdout), "Environment: test")
+	assert.Contains(t, string(stdout), "Flag: my-new-flag")
+	assert.Contains(t, string(stdout), "Next steps:")
+	// The wizard notice is not for --yes.
+	assert.NotContains(t, string(stderr), "guided setup wizard")
+}
