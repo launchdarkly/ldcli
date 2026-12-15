@@ -117,7 +117,7 @@ func parsePython(document adapter.Document, imported map[string]*adapter.Node) (
 		calls := pythonPromptCalls(value, aliases, document.Data)
 		for index, call := range calls {
 			fields := pythonPromptFields(call, aliases, document.Data, constants)
-			resource := adapter.Resource(id, fields)
+			resource := adapter.ResourceAt(id, fields, int(node.StartByte()), int(node.EndByte()))
 			switch {
 			case len(calls) > 1:
 				// The ordinal is the position of the prompt in the chain.
@@ -150,7 +150,7 @@ func parsePython(document adapter.Document, imported map[string]*adapter.Node) (
 			callable := code.Text(node.ChildByFieldName("function"), document.Data)
 			fields := pythonPromptFields(node, aliases, document.Data, constants)
 			id := pythonQualifiedCallID(node, callable, document.Data)
-			resource := adapter.Resource(id, fields)
+			resource := adapter.ResourceAt(id, fields, int(node.StartByte()), int(node.EndByte()))
 			fallbacks.Distinguish(resource, id)
 			collections["prompts"] = append(collections["prompts"], resource)
 		}
@@ -217,7 +217,9 @@ func parsePython(document adapter.Document, imported map[string]*adapter.Node) (
 			)
 		}
 		// The function name is a stable identity, so the id is not positional.
-		collections[collection] = append(collections[collection], adapter.Resource(id, fields))
+		collections[collection] = append(
+			collections[collection], adapter.ResourceAt(id, fields, int(node.StartByte()), int(node.EndByte())),
+		)
 	})
 	for _, name := range []string{"agents", "prompts", "tools"} {
 		code.DistinguishDuplicates(collections[name])
@@ -745,6 +747,13 @@ func pythonImportedModules(root *sitter.Node, source []byte) map[string]struct{}
 	for _, binding := range pythonImportBindings(root, source) {
 		modules[binding.module] = struct{}{}
 	}
+	// `import prompts` binds the module, so a chain such as prompts.PROMPT
+	// reads a constant of it.
+	for _, site := range pythonModuleAliasSites(root, source) {
+		if pythonAllowedImports(site.module) == nil {
+			modules[site.module] = struct{}{}
+		}
+	}
 	return modules
 }
 
@@ -771,6 +780,22 @@ func pythonImportedValues(bundle adapter.SourceBundle) map[string]*adapter.Node 
 	}
 	defer tree.Close()
 	cache := map[string]map[string]*adapter.Node{}
+	// constantsOf returns the constants of a dependency, parsed once, or nil
+	// when the dependency does not parse.
+	constantsOf := func(document adapter.Document) map[string]*adapter.Node {
+		if constants := cache[document.Path]; constants != nil {
+			return constants
+		}
+		dependencyTree, parseErr := code.ParseTree(document, sitter.NewLanguage(python.Language()))
+		if parseErr != nil {
+			return nil
+		}
+		constants, _ := pythonConstants(dependencyTree.RootNode(), document.Data, nil)
+		dependencyTree.Close()
+		code.LocateConstants(constants, document)
+		cache[document.Path] = constants
+		return constants
+	}
 	for _, site := range pythonImportSites(tree.RootNode(), bundle.Primary.Data) {
 		binding := site.binding
 		if pythonAllowedImports(binding.module) != nil {
@@ -799,17 +824,10 @@ func pythonImportedValues(bundle adapter.SourceBundle) map[string]*adapter.Node 
 			result[key] = code.UnresolvedImport(binding.module, binding.name, candidates[0])
 			continue
 		}
-		constants := cache[document.Path]
+		constants := constantsOf(document)
 		if constants == nil {
-			dependencyTree, parseErr := code.ParseTree(document, sitter.NewLanguage(python.Language()))
-			if parseErr != nil {
-				result[key] = code.UnresolvedImport(binding.module, binding.name, document.Path)
-				continue
-			}
-			constants, _ = pythonConstants(dependencyTree.RootNode(), document.Data, nil)
-			dependencyTree.Close()
-			code.LocateConstants(constants, document)
-			cache[document.Path] = constants
+			result[key] = code.UnresolvedImport(binding.module, binding.name, document.Path)
+			continue
 		}
 		// An alias in the module, `ALSO = ITEMS`, binds the object of its
 		// origin, so both names import one value.
@@ -826,7 +844,78 @@ func pythonImportedValues(bundle adapter.SourceBundle) map[string]*adapter.Node 
 		}
 		result[key] = value
 	}
+	// `import prompts` or `import prompts as p` binds the module, so each
+	// constant NAME of the module is reachable as p.NAME. The chain is keyed
+	// with the alias in front and a module marker, so that an expression
+	// that reads the chain resolves it and a local function or class named
+	// p cannot take its key. A plain read of the chain stays read-only.
+	for _, site := range pythonModuleAliasSites(tree.RootNode(), bundle.Primary.Data) {
+		if pythonAllowedImports(site.module) != nil {
+			continue
+		}
+		var document adapter.Document
+		for _, candidate := range pythonModulePaths(bundle.Primary.Path, site.module) {
+			if value, ok := bundle.Dependencies[candidate]; ok {
+				document = value
+				break
+			}
+		}
+		if document.Path == "" {
+			continue
+		}
+		constants := constantsOf(document)
+		for _, name := range slices.Sorted(maps.Keys(constants)) {
+			value := constants[name]
+			// A key with a space is a record about a name, not a constant.
+			if value == nil || strings.Contains(name, " ") {
+				continue
+			}
+			key := pythonModuleMemberKey(pythonQualifiedID(site.node, site.alias+"."+name, bundle.Primary.Data))
+			code.RecordImportSite(result, key, int(site.node.EndByte()))
+			if _, bound := result[key]; !bound {
+				result[key] = value
+			}
+		}
+	}
 	return result
+}
+
+// pythonModuleMemberKey is the key under which the constants of a file hold
+// a constant of an imported module, by the chain that reads it, such as
+// prompts.NAME. The space keeps it apart from every qualified id, so a local
+// function or class named prompts cannot take the key.
+func pythonModuleMemberKey(chain string) string { return "module " + chain }
+
+// pythonModuleMember returns the constant of an imported module that a
+// chain such as prompts.NAME reads at a byte offset, with the scoped chain
+// that holds it, or nil. The import statement binds the module from its
+// position on, and a function body sees a module that the file imports
+// after it.
+func pythonModuleMember(node *sitter.Node, chain string, use int, source []byte, constants map[string]*adapter.Node) (*adapter.Node, string) {
+	declared := func(id string) bool { _, ok := constants[pythonModuleMemberKey(id)]; return ok }
+	scoped := pythonScopedName(node, chain, source, declared)
+	key := pythonModuleMemberKey(scoped)
+	value := constants[key]
+	if value == nil {
+		return nil, scoped
+	}
+	// The scopes in front of the chain are the scope of the import.
+	depth := strings.Count(scoped, ".") - strings.Count(chain, ".")
+	if !pythonDeferredUseAt(node, depth, source) && !code.ImportBound(constants, key, use) {
+		return nil, scoped
+	}
+	return value.Clone(), scoped
+}
+
+// pythonBoundName returns the id of the binding that a bare name resolves
+// to at a node, such as a parameter, a local assignment, a def, or a class,
+// or an empty string when nothing in the file binds the name.
+func pythonBoundName(node *sitter.Node, name string, source []byte, constants map[string]*adapter.Node) string {
+	declared := func(id string) bool { _, ok := constants[id]; return ok }
+	if scoped := pythonScopedName(node, name, source, declared); declared(scoped) {
+		return scoped
+	}
+	return ""
 }
 
 // pythonDeclaration is one binding of a name in the file: an assignment
@@ -1060,7 +1149,7 @@ func pythonConstants(root *sitter.Node, source []byte, imported map[string]*adap
 		}
 		values[item.id] = value
 		code.RecordDeclaration(values, item.id, int(item.node.EndByte()))
-		resource := code.Constant(item.id, value)
+		resource := code.ConstantAt(item.id, value, int(item.node.StartByte()), int(item.node.EndByte()))
 		resources = append(resources, resource)
 		// A name that is assigned more than once has no one value, so each
 		// of its assignments is a read-only constant with an id of its own.
@@ -1455,8 +1544,14 @@ func pythonConstantWith(
 // constant and the use runs later, so it sees a constant that the file
 // declares after it.
 func pythonDeferredUse(node *sitter.Node, scoped string, source []byte) bool {
+	return pythonDeferredUseAt(node, strings.Count(scoped, "."), source)
+}
+
+// pythonDeferredUseAt reports whether a use runs after the scope at depth
+// finished. depth counts the scopes around the constant: 0 for the module.
+func pythonDeferredUseAt(node *sitter.Node, depth int, source []byte) bool {
 	// The scopes between the scope of the constant and the use.
-	remaining := len(pythonScopeChain(node, source)) - strings.Count(scoped, ".")
+	remaining := len(pythonScopeChain(node, source)) - depth
 	for parent := node.Parent(); parent != nil; parent = parent.Parent() {
 		switch parent.Kind() {
 		case "lambda":
@@ -1872,7 +1967,351 @@ func pythonKeywordFields(call *sitter.Node, source []byte, constants map[string]
 	return fields
 }
 
+// pythonValue reads a value. A value that sync cannot read, such as an
+// f-string, a sum, or a call, records the constants that it reads.
 func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter.Node) *adapter.Node {
+	value := pythonPlainValue(node, source, constants)
+	if node != nil && value.Expression() {
+		value.References = pythonReferences(node, source, constants)
+	}
+	return value
+}
+
+// pythonReferences returns the constants that the names of an expression
+// read, in source order. An identifier resolves as a plain use of the name
+// does: through the scopes of the file and through its imports. An
+// attribute chain resolves to a field of a class or to a constant of an
+// imported module. A name inside a plain string is not an identifier, and
+// the attribute of a chain or the name of a keyword argument is a name and
+// not a value.
+func pythonReferences(node *sitter.Node, source []byte, constants map[string]*adapter.Node) []adapter.ConstantReference {
+	if constants == nil {
+		return nil
+	}
+	var references []adapter.ConstantReference
+	record := func(value *adapter.Node) {
+		if reference, ok := adapter.ReferenceTo(value); ok && !slices.Contains(references, reference) {
+			references = append(references, reference)
+		}
+	}
+	code.Walk(node, func(child *sitter.Node) {
+		switch child.Kind() {
+		case "attribute":
+			record(pythonAttributeConstant(child, source, constants))
+		case "identifier":
+			if pythonNameField(child) {
+				return
+			}
+			name := code.Text(child, source)
+			if pythonLocalBinding(child, name, source) {
+				return
+			}
+			record(pythonConstant(child, name, int(child.StartByte()), source, constants))
+		}
+	})
+	return references
+}
+
+// pythonAttributeConstant returns the constant that an attribute chain
+// reads: Prompts.SYSTEM reads a field of a class of the file, self.SYSTEM or
+// cls.SYSTEM in a method reads a field of its class, and prompts.SYSTEM
+// reads a constant of a module that an import statement binds. It returns
+// nil for another chain.
+func pythonAttributeConstant(node *sitter.Node, source []byte, constants map[string]*adapter.Node) *adapter.Node {
+	parts := pythonChainParts(node, source)
+	if len(parts) < 2 {
+		return nil
+	}
+	use := int(node.StartByte())
+	if parts[0] == "self" || parts[0] == "cls" {
+		class := pythonEnclosingClass(node, source)
+		if class == "" {
+			return nil
+		}
+		parts = append([]string{class}, parts[1:]...)
+		return pythonConstant(node, strings.Join(parts, "."), use, source, constants)
+	}
+	if pythonLocalBinding(node, parts[0], source) {
+		return nil
+	}
+	// The statement that binds the first name when the code runs decides
+	// what the chain reads. The import statement of a module owns the
+	// constants of the module, and the class statement of a class owns its
+	// fields. A def binds a function, which has no field of its own, and a
+	// parameter or an assignment binds a value of the program, so a chain
+	// on such a name reads no constant. When the walk cannot tell which
+	// statement is in effect, the chain keeps the constant: a missed
+	// reference lets an unsafe pull through, and an extra one only refuses
+	// a pull that a user can still force.
+	chain := strings.Join(parts, ".")
+	rest := "." + strings.Join(parts[1:], ".")
+	bound := pythonBoundName(node, parts[0], source, constants)
+	var candidates []*sitter.Node
+	uncertain := false
+	if bound != "" {
+		candidates, uncertain = pythonBindingsInEffect(node, parts[0], bound, source)
+	}
+	owns := func(scoped string, kinds ...string) bool {
+		if bound == "" {
+			return true
+		}
+		if bound != strings.TrimSuffix(scoped, rest) {
+			return false
+		}
+		return uncertain || slices.ContainsFunc(candidates, func(candidate *sitter.Node) bool {
+			return slices.Contains(kinds, candidate.Kind())
+		})
+	}
+	if value, scoped := pythonModuleMember(node, chain, use, source, constants); value != nil &&
+		owns(scoped, "import_statement", "import_from_statement") {
+		return value
+	}
+	declared := func(id string) bool { _, ok := constants[id]; return ok }
+	if !owns(pythonScopedName(node, chain, source, declared), "class_definition") {
+		return nil
+	}
+	return pythonConstant(node, chain, use, source, constants)
+}
+
+// pythonBindingsInEffect returns the statements that can bind name in the
+// scope of the binding id bound when the code at node runs, and whether a
+// nested function can rebind the name at a time that the walk cannot
+// order against the use. The statements are the last unconditional
+// binding before the use and every conditional binding after it, because
+// a binding inside an if, try, with, loop, or match body runs only on a
+// condition and cannot hide an earlier binding. A use in a function body
+// that runs later sees the bindings of the whole scope. A parameter binds
+// at the start of its function.
+func pythonBindingsInEffect(node *sitter.Node, name, bound string, source []byte) ([]*sitter.Node, bool) {
+	depth := strings.Count(bound, ".")
+	scope := pythonScopeNodeAt(node, depth, source)
+	if scope == nil {
+		return nil, false
+	}
+	deferred := pythonDeferredUseAt(node, depth, source)
+	use := node.StartByte()
+	var candidates []*sitter.Node
+	for _, binding := range pythonBindingsOf(scope, name, source) {
+		if !deferred && binding.node.StartByte() >= use {
+			break
+		}
+		if binding.conditional {
+			candidates = append(candidates, binding.node)
+		} else {
+			candidates = []*sitter.Node{binding.node}
+		}
+	}
+	return candidates, pythonNestedWrites(scope, name, source)
+}
+
+// pythonNestedWrites reports whether a function nested in the scope binds
+// name in the scope, through a global statement for the module or a
+// nonlocal statement for a function. Such a write runs when the function
+// runs, which the walk cannot order against a use, so the binding in effect
+// is uncertain.
+func pythonNestedWrites(scope *sitter.Node, name string, source []byte) bool {
+	wanted := "global_statement"
+	switch scope.Kind() {
+	case "function_definition":
+		wanted = "nonlocal_statement"
+	case "class_definition":
+		return false
+	}
+	writes := false
+	code.Walk(scope, func(node *sitter.Node) {
+		if writes || node.Kind() != "function_definition" || code.SameNode(node, scope) {
+			return
+		}
+		writes = pythonScopeStatement(node, name, source) == wanted && pythonFunctionBinds(node, name, source)
+	})
+	return writes
+}
+
+// pythonBinding is one statement of a scope that binds a name. conditional
+// marks a statement that runs only on a condition, inside an if, try, with,
+// loop, or match body.
+type pythonBinding struct {
+	node        *sitter.Node
+	conditional bool
+}
+
+// pythonConditionalStatement reports whether a node runs its body only on
+// a condition, or runs it a number of times that the walk cannot know.
+func pythonConditionalStatement(kind string) bool {
+	switch kind {
+	case "if_statement", "elif_clause", "else_clause", "try_statement", "except_clause", "except_group_clause",
+		"finally_clause", "with_statement", "for_statement", "while_statement", "match_statement", "case_clause":
+		return true
+	}
+	return false
+}
+
+// pythonScopeNodeAt returns the definition that is the scope at depth
+// around a node, counted from the module outward in: the root at depth 0,
+// the outermost enclosing def or class at depth 1, and so on. It returns
+// nil when the node has fewer scopes.
+func pythonScopeNodeAt(node *sitter.Node, depth int, source []byte) *sitter.Node {
+	var definitions []*sitter.Node
+	root := node
+	for parent := node.Parent(); parent != nil; parent = parent.Parent() {
+		root = parent
+		if parent.Kind() != "function_definition" && parent.Kind() != "class_definition" {
+			continue
+		}
+		if parent.Kind() == "function_definition" && pythonInParameterDefault(node, parent) {
+			continue
+		}
+		if parent.ChildByFieldName("name") != nil {
+			definitions = append([]*sitter.Node{parent}, definitions...)
+		}
+	}
+	if depth == 0 {
+		return root
+	}
+	if depth > len(definitions) {
+		return nil
+	}
+	return definitions[depth-1]
+}
+
+// pythonBindingsOf returns the statements of a scope that bind name, in
+// source order: the parameters of a function, a def or class of the name,
+// an import that binds it, and an assignment, a loop, a with, an except, a
+// case, an augmented assignment, or a del of it. A binding inside an if,
+// try, with, loop, or match body is conditional. A nested def or class
+// binds its own locals in its own scope, so the walk does not enter it.
+func pythonBindingsOf(scope *sitter.Node, name string, source []byte) []pythonBinding {
+	var bindings []pythonBinding
+	body := scope
+	if scope.Kind() == "function_definition" || scope.Kind() == "class_definition" {
+		if parameters := scope.ChildByFieldName("parameters"); parameters != nil {
+			for _, parameter := range code.NamedChildren(parameters) {
+				if pythonParameterName(parameter, source) == name {
+					bindings = append(bindings, pythonBinding{node: parameters})
+					break
+				}
+			}
+		}
+		body = scope.ChildByFieldName("body")
+	}
+	var visit func(*sitter.Node, bool)
+	visit = func(node *sitter.Node, conditional bool) {
+		for _, child := range code.NamedChildren(node) {
+			inside := conditional || pythonConditionalStatement(child.Kind())
+			switch child.Kind() {
+			case "function_definition", "class_definition":
+				if defined := pythonDefinedName(child); defined != nil && code.Text(defined, source) == name {
+					bindings = append(bindings, pythonBinding{node: child, conditional: inside})
+				}
+				continue
+			case "lambda":
+				continue
+			case "import_statement", "import_from_statement":
+				if slices.Contains(pythonImportBoundNames(child, source), name) {
+					bindings = append(bindings, pythonBinding{node: child, conditional: inside})
+				}
+				continue
+			}
+			if declared, _ := pythonDeclaredVariable(child); declared != nil && code.Text(declared, source) == name {
+				bindings = append(bindings, pythonBinding{node: child, conditional: inside})
+			}
+			for _, target := range append(pythonBindingTargets(child), pythonRebindingTargets(child)...) {
+				if slices.Contains(pythonBoundNames(target, source), name) {
+					bindings = append(bindings, pythonBinding{node: child, conditional: inside})
+					break
+				}
+			}
+			visit(child, inside)
+		}
+	}
+	if body != nil {
+		visit(body, false)
+	}
+	return bindings
+}
+
+// pythonImportBoundNames returns the names that an import statement binds:
+// the alias of an aliased import, the first segment of a dotted module in
+// an import statement, and the name of a from-import.
+func pythonImportBoundNames(statement *sitter.Node, source []byte) []string {
+	var names []string
+	for index := uint(0); index < statement.ChildCount(); index++ {
+		child := statement.Child(index)
+		if statement.FieldNameForChild(uint32(index)) != "name" {
+			continue
+		}
+		switch child.Kind() {
+		case "aliased_import":
+			if alias := child.ChildByFieldName("alias"); alias != nil {
+				names = append(names, code.Text(alias, source))
+			}
+		case "dotted_name":
+			text := code.Text(child, source)
+			if statement.Kind() == "import_statement" {
+				text, _, _ = strings.Cut(text, ".")
+			}
+			names = append(names, text)
+		}
+	}
+	return names
+}
+
+// pythonChainParts returns the names of a chain of identifiers, such as
+// prompts, Prompts, and SYSTEM for prompts.Prompts.SYSTEM, or nil when a
+// link of the chain is not a name.
+func pythonChainParts(node *sitter.Node, source []byte) []string {
+	if node == nil {
+		return nil
+	}
+	switch node.Kind() {
+	case "identifier":
+		return []string{code.Text(node, source)}
+	case "attribute":
+		object := pythonChainParts(node.ChildByFieldName("object"), source)
+		attribute := node.ChildByFieldName("attribute")
+		if object == nil || attribute == nil {
+			return nil
+		}
+		return append(object, code.Text(attribute, source))
+	}
+	return nil
+}
+
+// pythonEnclosingClass returns the qualified name of the innermost class
+// around a node, or an empty string outside a class.
+func pythonEnclosingClass(node *sitter.Node, source []byte) string {
+	scopes := pythonScopeChain(node, source)
+	for end := len(scopes); end > 0; end-- {
+		if !scopes[end-1].class {
+			continue
+		}
+		names := make([]string, 0, end)
+		for _, scope := range scopes[:end] {
+			names = append(names, scope.name)
+		}
+		return strings.Join(names, ".")
+	}
+	return ""
+}
+
+// pythonNameField reports whether an identifier names a field and not a
+// value: the attribute of an attribute chain, or the name of a keyword
+// argument.
+func pythonNameField(node *sitter.Node) bool {
+	parent := node.Parent()
+	if parent == nil {
+		return false
+	}
+	switch parent.Kind() {
+	case "attribute":
+		return code.SameNode(parent.ChildByFieldName("attribute"), node)
+	case "keyword_argument":
+		return code.SameNode(parent.ChildByFieldName("name"), node)
+	}
+	return false
+}
+
+func pythonPlainValue(node *sitter.Node, source []byte, constants map[string]*adapter.Node) *adapter.Node {
 	if node == nil {
 		return adapter.ReadOnly(0, 0, "value is missing")
 	}
@@ -1908,7 +2347,7 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 		for _, part := range code.NamedChildren(node) {
 			text, partQuote, err := code.DecodePythonString([]byte(code.Text(part, source)))
 			if part.Kind() != "string" || err != nil {
-				return adapter.ReadOnly(start, end, "string concatenation is not static")
+				return adapter.ReadOnly(start, end, "adjacent string parts are not all plain literals. "+code.PlainStringFix)
 			}
 			if quote == "" {
 				quote = partQuote
@@ -1937,7 +2376,10 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 			// A lambda parameter or a comprehension target is a value of
 			// the call, not a constant.
 			if pythonLocalBinding(node, string(source[start:end]), source) {
-				return adapter.ReadOnly(start, end, "dynamic expression has no safe inverse")
+				return adapter.ReadOnly(start, end, fmt.Sprintf(
+					"%s is a parameter or a loop variable, so its value is known at run time only. %s",
+					code.Text(node, source), code.PlainLiteralFix,
+				))
 			}
 			if value := pythonConstant(node, string(source[start:end]), start, source, constants); value != nil {
 				return value
@@ -1947,7 +2389,10 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 			// entry without a value, so the name is a dynamic local, not a
 			// name that a star import supplies.
 			if scoped := pythonScopedName(node, string(source[start:end]), source, declared); declared(scoped) && constants[scoped] == nil {
-				return adapter.ReadOnly(start, end, "dynamic expression has no safe inverse")
+				return adapter.ReadOnly(start, end, fmt.Sprintf(
+					"%s is not a constant with a literal value, so its value is known at run time only. %s",
+					code.Text(node, source), code.PlainLiteralFix,
+				))
 			}
 			if wildcard := constants[pythonScopedName(node, "*", source, declared)]; wildcard != nil {
 				value := *wildcard
@@ -1961,8 +2406,129 @@ func pythonValue(node *sitter.Node, source []byte, constants map[string]*adapter
 		return pythonDictionary(node, source, constants)
 	case "list", "tuple":
 		return pythonSequence(node, source, constants)
+	case "binary_operator":
+		if operator := node.ChildByFieldName("operator"); operator != nil && code.Text(operator, source) == "+" {
+			return adapter.ReadOnly(start, end, code.AdditionReason(code.AddsStringLiteral(node, source, pythonStringLiteral)))
+		}
+	case "call":
+		if function := node.ChildByFieldName("function"); function != nil {
+			callee := code.Text(function, source)
+			if pythonTextwrapDedent(node, callee, source) {
+				if value := pythonDedent(node, source); value != nil {
+					return value
+				}
+			}
+			return adapter.ReadOnly(start, end, code.CallReason(callee))
+		}
 	}
-	return adapter.ReadOnly(start, end, "dynamic expression has no safe inverse")
+	return adapter.ReadOnly(start, end, code.DynamicReason(node.Kind()))
+}
+
+// pythonStringLiteral reports whether a node is a string literal, with or
+// without adjacent parts.
+func pythonStringLiteral(node *sitter.Node) bool {
+	return node.Kind() == "string" || node.Kind() == "concatenated_string"
+}
+
+// pythonTextwrapDedent reports whether a call is textwrap.dedent through
+// the imports of the file: `textwrap.dedent` or `tw.dedent` after
+// `import textwrap as tw`, or `dedent` or `dd` after `from textwrap import
+// dedent as dd`. Any other function named dedent belongs to the program
+// and can return other text, so it stays a call that runs at run time.
+func pythonTextwrapDedent(call *sitter.Node, callee string, source []byte) bool {
+	root := call
+	for root.Parent() != nil {
+		root = root.Parent()
+	}
+	if module, name, dotted := strings.Cut(callee, "."); dotted {
+		if name != "dedent" {
+			return false
+		}
+		for _, site := range pythonModuleAliasSites(root, source) {
+			if site.module == "textwrap" && site.alias == module {
+				return true
+			}
+		}
+		return false
+	}
+	for _, site := range pythonImportSites(root, source) {
+		if site.binding.module == "textwrap" && site.binding.name == "dedent" && site.binding.alias == callee {
+			return true
+		}
+	}
+	return false
+}
+
+// pythonDedent reads textwrap.dedent("""...""") as the dedented text of its
+// literal, which is what the program sends. A write puts the margin back in
+// front of each line and keeps the indent of the closing quotes, so the
+// source keeps its layout. A call with another argument shape is nil.
+func pythonDedent(call *sitter.Node, source []byte) *adapter.Node {
+	arguments := call.ChildByFieldName("arguments")
+	if arguments == nil {
+		return nil
+	}
+	children := code.NamedChildren(arguments)
+	if len(children) != 1 || children[0].Kind() != "string" {
+		return nil
+	}
+	literal := children[0]
+	literalStart, literalEnd := int(literal.StartByte()), int(literal.EndByte())
+	raw, quote, err := code.DecodePythonString(source[literalStart:literalEnd])
+	if err != nil {
+		return nil
+	}
+	value, margin := code.Dedent(raw)
+	// The closing quotes often sit on their own indented line. That indent
+	// is a line of whitespace only, which Dedent turns into an empty line.
+	closingIndent := ""
+	if at := strings.LastIndex(raw, "\n"); at >= 0 && strings.TrimSpace(raw[at+1:]) == "" {
+		closingIndent = raw[at+1:]
+	}
+	start, end := int(call.StartByte()), int(call.EndByte())
+	return adapter.String(value, start, end, func(text string) ([]byte, error) {
+		if err := pythonDedentWriteError(text); err != nil {
+			return nil, err
+		}
+		body := code.Indent(text, margin)
+		if closingIndent != "" && strings.HasSuffix(body, "\n") {
+			body += closingIndent
+		}
+		var encoded []byte
+		encoded = append(encoded, source[start:literalStart]...)
+		encoded = append(encoded, code.EncodePythonString(body, quote)...)
+		encoded = append(encoded, source[literalEnd:end]...)
+		return code.MatchLineEndings(encoded, source[start:end]), nil
+	})
+}
+
+// pythonDedentWriteError reports a value that textwrap.dedent cannot give
+// back after a write. The write puts the margin in front of each line, and
+// dedent removes the margin again. Dedent also turns a line of spaces only
+// into an empty line, and it removes the spaces that every line shares, so
+// a value with either one reads back as different text.
+func pythonDedentWriteError(text string) error {
+	indented, plain := false, false
+	for index, line := range strings.Split(text, "\n") {
+		if line == "" {
+			continue
+		}
+		switch {
+		case strings.TrimLeft(line, " \t") == "":
+			return fmt.Errorf(
+				"textwrap.dedent() turns line %d, which has only spaces, into an empty line, so sync cannot write the value back. Remove the spaces from that line, or use a plain string literal.",
+				index+1,
+			)
+		case line[0] == ' ' || line[0] == '\t':
+			indented = true
+		default:
+			plain = true
+		}
+	}
+	if indented && !plain {
+		return fmt.Errorf("every line of the value starts with spaces, which textwrap.dedent() removes, so sync cannot write the value back. %s", code.PlainStringFix)
+	}
+	return nil
 }
 
 // pythonNumber reads an integer or float literal, with a sign, digit

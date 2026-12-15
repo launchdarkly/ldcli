@@ -107,6 +107,181 @@ func TestIndexedSelectionBaselineBlocksReorderedItems(t *testing.T) {
 	assert.Equal(t, ActionUpdateServer, resource.Action)
 }
 
+// A hand edit to the select or the map of a descriptor is a valid change.
+// The row keeps its action against the old baseline, and the sync records
+// the new digests. The indexed selections of the old select do not count,
+// and the adapter check still runs.
+func TestChangedDescriptorMappingIsPlannedNotBlocked(t *testing.T) {
+	reference := syncdomain.Reference{
+		File: "agents.py", Format: "python", Select: "agents[0]",
+		Map: map[string]string{"prompt": "messages[1]"},
+	}
+	baseline := sourceBaseline(t, reference, "python/1", []syncdomain.IndexedSelection{
+		{Path: "map.prompt#0", CollectionLength: 2, Fingerprint: "sha256:" + strings.Repeat("a", 64)},
+		{Path: "select#0", CollectionLength: 1, Fingerprint: "sha256:" + strings.Repeat("b", 64)},
+	})
+	edited := reference
+	edited.Select = "agents[1]"
+	moved := []syncdomain.IndexedSelection{
+		{Path: "map.prompt#0", CollectionLength: 2, Fingerprint: "sha256:" + strings.Repeat("c", 64)},
+		{Path: "select#0", CollectionLength: 1, Fingerprint: "sha256:" + strings.Repeat("d", 64)},
+	}
+	resource := PlannedResource{
+		ID: syncdomain.VariationID("project", "config", "default"), Action: ActionUpdateServer,
+		Source: &edited, IndexedSelections: moved,
+	}
+
+	checkSourceBaseline(&resource, baseline, true)
+
+	assert.Nil(t, resource.Problem, "the selections of the old select do not count")
+	assert.Equal(t, ActionUpdateServer, resource.Action)
+
+	// A lock from an older fingerprint schema still needs a new link.
+	older := baseline
+	older.FingerprintSchema = "launchdarkly.config.projection/0"
+	checkSourceBaseline(&resource, older, true)
+	require.NotNil(t, resource.Problem)
+	assert.Equal(t, syncdomain.ErrorBindingStale, resource.Problem.Code)
+
+	// A new adapter behavior needs a review, with or without a descriptor edit.
+	upgraded := baseline
+	upgraded.AdapterBehavior = "python/0"
+	resource = PlannedResource{
+		ID: syncdomain.VariationID("project", "config", "default"), Action: ActionUpdateServer,
+		Source: &edited, IndexedSelections: moved,
+	}
+	checkSourceBaseline(&resource, upgraded, true)
+	require.NotNil(t, resource.Problem)
+	assert.Equal(t, syncdomain.ErrorBindingStale, resource.Problem.Code)
+	assert.Equal(t, "adapter behavior changed", resource.Problem.Message)
+}
+
+// A hand edit to the map alone keeps the select, so a reordered item at the
+// indexed select still blocks the row. The selections of the map paths can
+// belong to the edited map entry, so they do not count.
+func TestChangedDescriptorMapKeepsTheIndexedSelectCheck(t *testing.T) {
+	reference := syncdomain.Reference{
+		File: "agents.py", Format: "python", Select: "agents[0]",
+		Map: map[string]string{"prompt": "messages[1]"},
+	}
+	selected := syncdomain.IndexedSelection{Path: "select#0", CollectionLength: 2, Fingerprint: "sha256:" + strings.Repeat("a", 64)}
+	mapped := syncdomain.IndexedSelection{Path: "map.prompt#0", CollectionLength: 2, Fingerprint: "sha256:" + strings.Repeat("b", 64)}
+	baseline := sourceBaseline(t, reference, "python/1", []syncdomain.IndexedSelection{mapped, selected})
+	edited := reference
+	edited.Map = map[string]string{"prompt": "messages[0]"}
+	id := syncdomain.VariationID("project", "config", "default")
+
+	reordered := selected
+	reordered.Fingerprint = "sha256:" + strings.Repeat("c", 64)
+	resource := PlannedResource{
+		ID: id, Action: ActionUpdateServer, Source: &edited,
+		IndexedSelections: []syncdomain.IndexedSelection{mapped, reordered},
+	}
+	checkSourceBaseline(&resource, baseline, true)
+	require.NotNil(t, resource.Problem, "a reorder at the indexed select blocks a map edit")
+	assert.Equal(t, syncdomain.ErrorIndexedSelectionChanged, resource.Problem.Code)
+
+	remapped := mapped
+	remapped.Fingerprint = "sha256:" + strings.Repeat("d", 64)
+	resource = PlannedResource{
+		ID: id, Action: ActionUpdateServer, Source: &edited,
+		IndexedSelections: []syncdomain.IndexedSelection{remapped, selected},
+	}
+	checkSourceBaseline(&resource, baseline, true)
+	assert.Nil(t, resource.Problem, "the edited map entry selects a new item")
+	assert.Equal(t, ActionUpdateServer, resource.Action)
+
+	// A lock from an older ldcli has no selection digest, so it cannot tell
+	// a select edit from a map edit. It compares the selections of the
+	// select, and a select edit with an indexed item needs a new link.
+	older := baseline
+	older.SelectionDigest = ""
+	reselected := reference
+	reselected.Select = "agents[1]"
+	resource = PlannedResource{
+		ID: id, Action: ActionUpdateServer, Source: &reselected,
+		IndexedSelections: []syncdomain.IndexedSelection{mapped, reordered},
+	}
+	checkSourceBaseline(&resource, older, true)
+	require.NotNil(t, resource.Problem)
+	assert.Equal(t, syncdomain.ErrorIndexedSelectionChanged, resource.Problem.Code)
+}
+
+// sourceBaseline is the lock entry of a linked resource that a sync recorded
+// from reference.
+func sourceBaseline(
+	t *testing.T,
+	reference syncdomain.Reference,
+	behavior string,
+	selections []syncdomain.IndexedSelection,
+) syncmanifest.Resource {
+	t.Helper()
+	digest, err := syncdomain.ReferenceDigest(reference)
+	require.NoError(t, err)
+	selection, err := syncdomain.SelectionDigest(reference)
+	require.NoError(t, err)
+	return syncmanifest.Resource{
+		ResourceKind: syncdomain.KindVariation, ProjectKey: "project", LookupKey: "config/default",
+		Fingerprint: "sha256:" + strings.Repeat("b", 64), FingerprintSchema: syncdomain.ProjectionFingerprintSchema,
+		ReferenceDigest: digest, SelectionDigest: selection, AdapterBehavior: behavior,
+		IndexedSelections: selections,
+	}
+}
+
+// A descriptor that gained a tools list counts LaunchDarkly as unchanged
+// only when the list keeps every tool that the variation has there. An
+// attach seeds the list from LaunchDarkly, so its push keeps those tools. A
+// list without one of them is a real difference, so the row is a conflict.
+func TestServerUnchangedBeforeRelationshipsKeepsLaunchDarklyAttachments(t *testing.T) {
+	id := syncdomain.VariationID("project", "config", "default")
+	reference := syncdomain.Reference{File: "prompt.md", Format: "markdown", Map: map[string]string{"prompt": "$"}}
+	server := testVariation("server")
+	bare, err := syncdomain.ProjectVariation(server, reference)
+	require.NoError(t, err)
+	baseline, err := syncdomain.FingerprintProjection(id, bare)
+	require.NoError(t, err)
+	tools := []syncdomain.AttachmentRef{{Key: "existing"}, {Key: "search"}}
+	reference.Tools = &tools
+
+	server.Tools = []syncdomain.AttachmentRef{{Key: "existing", Version: 2}}
+	assert.True(t, serverUnchangedBeforeRelationships(id, server, reference, baseline), "the list keeps the tool")
+
+	server.Tools = nil
+	assert.True(t, serverUnchangedBeforeRelationships(id, server, reference, baseline), "an empty list is no list")
+
+	server.Tools = []syncdomain.AttachmentRef{{Key: "existing", Version: 2}, {Key: "other", Version: 1}}
+	assert.False(t, serverUnchangedBeforeRelationships(id, server, reference, baseline), "the list drops a tool")
+
+	server.Tools = []syncdomain.AttachmentRef{{Key: "existing", Version: 2}}
+	server.Instructions = "Changed"
+	assert.False(t, serverUnchangedBeforeRelationships(id, server, reference, baseline), "another field changed")
+}
+
+// A descriptor that already lists skills keeps that list in the comparison
+// when it gains a tools list. The baseline includes the skills, so only the
+// gained list leaves the projection, and a changed skills list in
+// LaunchDarkly still counts.
+func TestServerUnchangedBeforeRelationshipsLeavesOutOnlyTheGainedList(t *testing.T) {
+	id := syncdomain.VariationID("project", "config", "default")
+	skills := []syncdomain.AttachmentRef{{Key: "review"}}
+	reference := syncdomain.Reference{
+		File: "prompt.md", Format: "markdown", Map: map[string]string{"prompt": "$"}, Skills: &skills,
+	}
+	server := testVariation("server")
+	server.Skills = []syncdomain.AttachmentRef{{Key: "review", Version: 1}}
+	before, err := syncdomain.ProjectVariation(server, reference)
+	require.NoError(t, err)
+	baseline, err := syncdomain.FingerprintProjection(id, before)
+	require.NoError(t, err)
+	tools := []syncdomain.AttachmentRef{{Key: "search"}}
+	reference.Tools = &tools
+
+	assert.True(t, serverUnchangedBeforeRelationships(id, server, reference, baseline), "the tools list is the gained list")
+
+	server.Skills = []syncdomain.AttachmentRef{{Key: "review", Version: 1}, {Key: "triage", Version: 1}}
+	assert.False(t, serverUnchangedBeforeRelationships(id, server, reference, baseline), "LaunchDarkly changed the skills list")
+}
+
 func TestBuildPlanFirstSync(t *testing.T) {
 	local := testVariation("local")
 	different := testVariation("server")
@@ -905,7 +1080,7 @@ func TestPushClearCheckIsAPlanProblem(t *testing.T) {
 		},
 	}}
 
-	checkSourcePublications(t.TempDir(), resources)
+	checkSourcePublications(t.TempDir(), resources, nil)
 
 	assert.Equal(t, ActionError, resources[0].Action, "the plan shows the problem before the review")
 	require.NotNil(t, resources[0].Problem)
@@ -1140,4 +1315,29 @@ func TestLinkedAttachmentPushKeepsItsProjection(t *testing.T) {
 	assert.Equal(t, "Local", *local.Tool.Description, "the mapped field comes from the source")
 	assert.Equal(t, []string{"kept"}, local.Tool.Tags, "an unowned field comes from LaunchDarkly")
 	assert.Equal(t, projection, local.Projection, "the publish merges the projection onto the latest copy")
+}
+
+// A linked tool whose schema comes from type hints or from a zod object has
+// no schema to send, so its create is refused at plan time with the command
+// that creates the tool with a schema.
+func TestRejectSchemalessToolCreateNamesTheAddCommand(t *testing.T) {
+	id := syncdomain.ResourceID{Kind: syncdomain.KindTool, ProjectKey: "production", LookupKey: "cancel_order"}
+	resource := PlannedResource{ID: id, Action: ActionCreateServer, Source: &syncdomain.Reference{File: "tools.py"}}
+
+	rejectSchemalessToolCreate(&resource, syncdomain.Attachment{
+		Kind: syncdomain.AttachmentTool, Tool: &syncdomain.Tool{Key: "cancel_order", Description: pointerTo("Cancel an order.")},
+	})
+
+	require.NotNil(t, resource.Problem)
+	assert.Equal(t, ActionError, resource.Action)
+	assert.Equal(t, syncdomain.ErrorSchemaRequired, resource.Problem.Code)
+	assert.Equal(t, `LaunchDarkly needs a JSON schema to create tool "cancel_order", and the schema in the code is read-only`, resource.Problem.Message)
+	assert.Contains(t, resource.Problem.Suggestion, "ldcli sync tools add --project production --key cancel_order --json-schema '<schema>'")
+
+	withSchema := PlannedResource{ID: id, Action: ActionCreateServer, Source: &syncdomain.Reference{File: "tools.json"}}
+	rejectSchemalessToolCreate(&withSchema, syncdomain.Attachment{
+		Kind: syncdomain.AttachmentTool, Tool: &syncdomain.Tool{Key: "cancel_order", Schema: map[string]any{"type": "object"}},
+	})
+	assert.Nil(t, withSchema.Problem)
+	assert.Equal(t, ActionCreateServer, withSchema.Action)
 }

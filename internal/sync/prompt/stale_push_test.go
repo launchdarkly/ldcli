@@ -57,9 +57,9 @@ func TestCodeOwnedVariationRefusesAPushOverANewerLaunchDarklyVersion(t *testing.
 		"both sides change": variation("Local"),
 	} {
 		t.Run(name, func(t *testing.T) {
+			// LaunchDarkly changed after the last sync, and no other working
+			// copy recorded the change in the remote manifest.
 			root, api := writeCodeOwnedVariation(t, &base, local, variation("Newer"))
-			// Another working copy synced the newer version.
-			writeRemoteManifest(t, root, variation("Newer"))
 
 			stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
 			require.Error(t, err)
@@ -82,7 +82,6 @@ func TestCodeOwnedVariationRefusesAPushOverANewerLaunchDarklyVersion(t *testing.
 			assert.Contains(t, err.Error(), "Suggestion: "+launchDarklyNewerNextStep)
 			assert.Contains(t, stderr, "1 conflict.")
 			assert.Contains(t, stderr, "LaunchDarkly has a newer version")
-			assert.Contains(t, stderr, "To overwrite the change, pass --force.")
 			assert.NotContains(t, stderr, "choose a side with --conflict")
 			assert.Equal(t, "Newer", api.variation.Name, "LaunchDarkly keeps the newer version")
 			assert.Zero(t, variationPatches(api))
@@ -100,6 +99,41 @@ func TestCodeOwnedVariationForcePushesOverANewerLaunchDarklyVersion(t *testing.T
 	assert.Contains(t, stdout, `"action": "update_server"`)
 	assert.Equal(t, "Base", api.variation.Name, "--force replaces the LaunchDarkly version")
 	assert.Equal(t, 1, variationPatches(api))
+}
+
+// When another working copy synced the newer version, the row pulls it, or
+// asks when the file changed too. --force pushes over it.
+func TestCodeOwnedVariationSyncedElsewhere(t *testing.T) {
+	base := variation("Base")
+	for name, test := range map[string]struct {
+		local     syncdomain.Variation
+		arguments []string
+		action    string
+		want      string
+	}{
+		"local unchanged pulls": {base, nil, "update_local", "Newer"},
+		"force pushes":          {variation("Local"), []string{"--force"}, "update_server", "Local"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, api := writeCodeOwnedVariation(t, &base, test.local, variation("Newer"))
+			writeRemoteManifest(t, root, variation("Newer"))
+
+			arguments := append([]string{"--yes", "--no-input", "--output", "json"}, test.arguments...)
+			stdout, _, err := runPrompt(t, root, api, arguments...)
+
+			require.NoError(t, err)
+			assert.Contains(t, stdout, `"action": "`+test.action+`"`)
+			assert.Equal(t, test.want, api.variation.Name)
+		})
+	}
+
+	root, api := writeCodeOwnedVariation(t, &base, variation("Local"), variation("Newer"))
+	writeRemoteManifest(t, root, variation("Newer"))
+	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
+	require.Error(t, err)
+	assert.Equal(t, []string{"variation support/default conflict"}, planRows(t, stdout))
+	assert.NotContains(t, stdout, string(syncdomain.ErrorLaunchDarklyNewer), "a change of another copy is a choice of sides")
+	assert.Zero(t, variationPatches(api))
 }
 
 // Without a baseline, sync cannot tell which side changed. A first sync of a

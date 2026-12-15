@@ -63,7 +63,9 @@ func TestMarkdownAndAgentSkillSafetyForms(t *testing.T) {
 
 	root, err := parseAgentSkill(adapter.Document{Path: "SKILL.md", Data: []byte("---\ndescription: |\n  long text\n---\nBody\n")})
 	require.NoError(t, err)
-	assert.Equal(t, adapter.CapabilityReadOnly, root.Fields["frontmatter"].Fields["description"].Capability)
+	description := root.Fields["frontmatter"].Fields["description"]
+	assert.Equal(t, adapter.CapabilityDirect, description.Capability, "a block scalar description syncs")
+	assert.Equal(t, "long text\n", description.Value)
 
 	headings := sections([]byte("    # indented\n````\n# hidden\n````\n## Visible ##\nbody\n"), 0)
 	require.Len(t, headings, 1)
@@ -125,4 +127,23 @@ func TestMarkersInsideIndentedCodeDoNotCount(t *testing.T) {
 	markers := root.Fields["markers"].Items
 	require.Len(t, markers, 1)
 	assert.Equal(t, "real", markers[0].Fields["id"].Value)
+}
+
+// A selector that misses in the sections or the markers of a document gets
+// the plain advice. No framework call fills a Markdown document, so the
+// advice about frameworks does not apply.
+func TestMarkdownSelectorMissGetsThePlainAdvice(t *testing.T) {
+	root, err := parse(adapter.Document{Path: "README.md", Data: []byte("Plain text without a heading.\n")}, false)
+	require.NoError(t, err)
+
+	_, err = root.Resolve(`sections[heading="Intro"]`)
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, syncdomain.ErrorPathNotFound, problem.Code)
+	assert.Equal(t, "Update the selector or restore the source value.", problem.Suggestion)
+
+	_, err = root.Resolve(`markers[id="intro"]`)
+	problem, ok = syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, "Update the selector or restore the source value.", problem.Suggestion)
 }

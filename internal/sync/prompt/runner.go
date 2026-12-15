@@ -76,7 +76,7 @@ func (runner Runner) Run(options Options) error {
 	workspace := syncWorkspace{
 		root:      resolved.Root,
 		local:     local,
-		baselines: syncmanifest.NewBaselineStore(syncmanifest.NewStore(runner.api(options), resolved.Source), local),
+		baselines: runner.baselines(options, local),
 		force:     options.Force,
 	}
 
@@ -89,6 +89,8 @@ func (runner Runner) Run(options Options) error {
 		return runner.runDetach(options, workspace, action)
 	case SourceLinkAction:
 		return runner.runSourceLink(options, workspace, action)
+	case ListAction:
+		return runner.runList(options, workspace, action)
 	case AttachAction:
 		attached, err := runner.runAttach(options, workspace, action)
 		if err != nil || !attached {
@@ -103,6 +105,16 @@ func (runner Runner) Run(options Options) error {
 }
 
 func (runner Runner) runSourceLink(options Options, workspace syncWorkspace, action SourceLinkAction) error {
+	if action.ID == (syncdomain.ResourceID{}) {
+		// The flags left out a part of the target, so ask for it, or name
+		// every missing flag at once.
+		id, canceled, err := runner.linkTarget(options, runner.api(options), action)
+		if err != nil || canceled {
+			return err
+		}
+		action.ID = id
+		options.Action = action
+	}
 	prepared, err := synclink.Prepare(synclink.Options{
 		Store:            workspace.local,
 		RepositoryRoot:   workspace.root,
@@ -178,6 +190,10 @@ func (runner Runner) runSync(options Options, workspace syncWorkspace, action Sy
 	ctx, stop := signal.NotifyContext(options.Context, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	options.Context = ctx
+	// The baseline store was built before the signal context existed. Build
+	// it again, so that a retry wait of a manifest read or write ends when
+	// the user stops the watch.
+	workspace.baselines = runner.baselines(options, workspace.local)
 	return runner.watch(ctx, workspace.root, watchDebounce, func(watcher *sourceWatcher) error {
 		return runner.runWorkspaceSync(options, workspace, watcher)
 	}, options.ErrorOutput)
@@ -269,9 +285,19 @@ func (runner Runner) bootstrapOptions(options Options, workspace syncWorkspace, 
 	}
 }
 
-// api returns the LaunchDarkly client for the command.
+// baselines returns the baseline store of a workspace. Its API client
+// carries the context of the options, so that a retry wait of a manifest
+// read or write ends when the command stops.
+func (runner Runner) baselines(options Options, local synclocal.Store) syncmanifest.Baselines {
+	return syncmanifest.NewBaselineStore(syncmanifest.NewStore(runner.api(options), runner.source), local)
+}
+
+// api returns the LaunchDarkly client for the command. The client stops a
+// retry wait when the context of the command ends.
 func (runner Runner) api(options Options) syncapi.Client {
-	return syncapi.NewClient(runner.client, options.AccessToken, options.BaseURI).WithSource(runner.source)
+	return syncapi.NewClient(runner.client, options.AccessToken, options.BaseURI).
+		WithSource(runner.source).
+		WithContext(options.Context)
 }
 
 // interactive reports whether the command can ask the user for input.

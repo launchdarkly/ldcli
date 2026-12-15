@@ -338,13 +338,27 @@ func (model *searchModel[T]) rebuildList(loadedMore bool) {
 
 // Select asks the user to choose one value.
 func Select[T any](input io.Reader, output io.Writer, title string, choices []Choice[T]) (T, bool, error) {
-	return selectChoice(context.Background(), input, output, title, choices, true)
+	return selectChoice(context.Background(), input, output, title, "", choices, true)
 }
 
 // SelectInline asks the user to choose one value below the current output,
 // so that the text above the question stays visible. It stops when ctx ends.
 func SelectInline[T any](ctx context.Context, input io.Reader, output io.Writer, title string, choices []Choice[T]) (T, bool, error) {
-	return selectChoice(ctx, input, output, title, choices, false)
+	return selectChoice(ctx, input, output, title, "", choices, false)
+}
+
+// SelectInlineWithPlaceholder asks the user to choose one value below the
+// current output, with the cursor on a placeholder row that cannot be
+// chosen. Enter on the placeholder asks again, so no choice is preselected.
+func SelectInlineWithPlaceholder[T any](
+	ctx context.Context,
+	input io.Reader,
+	output io.Writer,
+	title string,
+	placeholder string,
+	choices []Choice[T],
+) (T, bool, error) {
+	return selectChoice(ctx, input, output, title, placeholder, choices, false)
 }
 
 func selectChoice[T any](
@@ -352,6 +366,7 @@ func selectChoice[T any](
 	input io.Reader,
 	output io.Writer,
 	title string,
+	placeholder string,
 	choices []Choice[T],
 	fullScreen bool,
 ) (T, bool, error) {
@@ -361,15 +376,25 @@ func selectChoice[T any](
 	}
 
 	selected := 0
-	options := make([]huh.Option[int], len(choices))
+	options := make([]huh.Option[int], 0, len(choices)+1)
+	if placeholder != "" {
+		selected = -1
+		options = append(options, huh.NewOption(placeholder, -1))
+	}
 	for index, choice := range choices {
-		options[index] = huh.NewOption(choiceLabel(choice), index)
+		options = append(options, huh.NewOption(choiceLabel(choice), index))
 	}
 
 	field := huh.NewSelect[int]().
 		Title(title).
 		Options(options...).
-		Value(&selected)
+		Value(&selected).
+		Validate(func(index int) error {
+			if index < 0 {
+				return errors.New("choose one of the options")
+			}
+			return nil
+		})
 	// A select with a height pads to it. Inline, it fits its options instead.
 	if fullScreen {
 		field.Height(selectionHeight)

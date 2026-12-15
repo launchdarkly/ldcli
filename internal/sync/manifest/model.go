@@ -33,6 +33,11 @@ type Resource struct {
 	FingerprintSchema string `yaml:"fingerprintSchema,omitempty"`
 	// ReferenceDigest detects a descriptor mapping change.
 	ReferenceDigest string `yaml:"referenceDigest,omitempty"`
+	// SelectionDigest is the digest of the file, the format, and the select
+	// of the descriptor. The indexed selections belong to this selection, so
+	// a change to it makes them stale, and a change to the map alone does not.
+	// A lock from an older ldcli does not have it.
+	SelectionDigest string `yaml:"selectionDigest,omitempty"`
 	// AdapterBehavior is the behavior version of the adapter that produced
 	// the fingerprint, such as python/1. A new version needs a review.
 	AdapterBehavior string `yaml:"adapterBehavior,omitempty"`
@@ -88,11 +93,15 @@ func (manifest *Manifest) SetSource(
 	}
 	resource := &manifest.Resources[index]
 	if reference == nil {
-		resource.FingerprintSchema, resource.ReferenceDigest = "", ""
+		resource.FingerprintSchema, resource.ReferenceDigest, resource.SelectionDigest = "", "", ""
 		resource.AdapterBehavior, resource.IndexedSelections = "", nil
 		return nil
 	}
 	digest, err := syncdomain.ReferenceDigest(*reference)
+	if err != nil {
+		return err
+	}
+	selection, err := syncdomain.SelectionDigest(*reference)
 	if err != nil {
 		return err
 	}
@@ -102,6 +111,7 @@ func (manifest *Manifest) SetSource(
 	})
 	resource.FingerprintSchema = syncdomain.ProjectionFingerprintSchema
 	resource.ReferenceDigest = digest
+	resource.SelectionDigest = selection
 	resource.AdapterBehavior = behavior
 	resource.IndexedSelections = selections
 	return nil
@@ -165,6 +175,7 @@ func (resource Resource) SameContent(other Resource) bool {
 	return resource.Fingerprint == other.Fingerprint &&
 		resource.FingerprintSchema == other.FingerprintSchema &&
 		resource.ReferenceDigest == other.ReferenceDigest &&
+		resource.SelectionDigest == other.SelectionDigest &&
 		resource.AdapterBehavior == other.AdapterBehavior &&
 		slices.Equal(resource.IndexedSelections, other.IndexedSelections)
 }
@@ -229,10 +240,13 @@ func (manifest Manifest) Validate() error {
 		case resource.FingerprintSchema != "" && (resource.ReferenceDigest == "" || resource.AdapterBehavior == ""):
 			return fmt.Errorf("incomplete source metadata for %s", id)
 		case resource.FingerprintSchema == "" &&
-			(resource.ReferenceDigest != "" || resource.AdapterBehavior != "" || len(resource.IndexedSelections) != 0):
+			(resource.ReferenceDigest != "" || resource.SelectionDigest != "" ||
+				resource.AdapterBehavior != "" || len(resource.IndexedSelections) != 0):
 			return fmt.Errorf("source metadata without a fingerprint schema for %s", id)
 		case resource.ReferenceDigest != "" && !fingerprintPattern.MatchString(resource.ReferenceDigest):
 			return fmt.Errorf("invalid reference digest for %s", id)
+		case resource.SelectionDigest != "" && !fingerprintPattern.MatchString(resource.SelectionDigest):
+			return fmt.Errorf("invalid selection digest for %s", id)
 		case resource.Version < 0:
 			return fmt.Errorf("invalid version for %s", id)
 		}

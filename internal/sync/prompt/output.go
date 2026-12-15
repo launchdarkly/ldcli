@@ -14,6 +14,7 @@ import (
 
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 	syncconsole "github.com/launchdarkly/ldcli/internal/sync/console"
+	synclocal "github.com/launchdarkly/ldcli/internal/sync/local"
 )
 
 // The output kinds that the --output flag selects.
@@ -101,6 +102,7 @@ func writePlanOutput(out io.Writer, outputKind string, plan Plan, showDiffs bool
 		ErrorColumn     int                  `json:"errorColumn,omitempty"`
 		NextStep        string               `json:"nextStep,omitempty"`
 		Diff            variationDiffFields  `json:"diff,omitempty"`
+		Files           []fileDiffOutput     `json:"files,omitempty"`
 		Source          *sourceOutput        `json:"source,omitempty"`
 	}
 	resources := make([]planResourceOutput, 0, len(plan.Resources))
@@ -112,6 +114,7 @@ func writePlanOutput(out io.Writer, outputKind string, plan Plan, showDiffs bool
 			Suggestion:      staleSuggestion(resource),
 			Error:           resource.Error,
 			Diff:            resource.Diff,
+			Files:           fileDiffOutputs(resource.Files),
 			Source:          plannedSource(resource),
 		}
 		if resource.Problem != nil {
@@ -136,6 +139,7 @@ func jsonDocument(resources any, plan Plan) map[string]any {
 			notes = append(notes, syncdomain.ManagedInLaunchDarklyMessage(resource.ID))
 		}
 	}
+	notes = append(notes, plan.flagNotes...)
 	if len(notes) > 0 {
 		document["notes"] = notes
 	}
@@ -173,12 +177,14 @@ func writeOutcomeOutput(out io.Writer, outputKind string, plan Plan, outcomes []
 
 	var rows []reviewRow
 	var failures []ResourceOutcome
-	inSync := 0
+	recorded, inSync := 0, 0
 	for _, outcome := range outcomes {
 		resource := planned[outcome.ID]
 		switch {
 		case outcome.Status != OutcomeSucceeded:
 			failures = append(failures, outcome)
+		case outcome.Action == ActionInSync && resource.SyncedElsewhere:
+			recorded++
 		case outcome.Action == ActionInSync:
 			inSync++
 		default:
@@ -190,14 +196,15 @@ func writeOutcomeOutput(out io.Writer, outputKind string, plan Plan, outcomes []
 	}
 
 	console := syncconsole.New(out)
+	width := terminalWidth(out)
 	if len(rows) != 0 {
-		writeRows(console, outputKind, []string{"Result", "Resource", "Reason"}, rows, terminalWidth(out))
+		writeRows(console, outputKind, []string{"Result", "Resource", "Reason"}, rows, width)
 		_ = console.Line("")
 	}
 	for _, failure := range failures {
-		_ = console.Printf("Failed: %s: %s\n", failure.ID.Label(), failure.Error)
+		_ = console.Wrapf(width, failedIndent, "Failed: %s: %s\n", failure.ID.Label(), failure.Error)
 	}
-	_ = console.Line(resultTotals(len(rows), len(failures), inSync))
+	_ = console.Line(resultTotals(len(rows), len(failures), recorded, inSync))
 	return nil
 }
 
@@ -247,8 +254,8 @@ func writePlanReview(out io.Writer, outputKind string, plan Plan, width int, sho
 		if resource.Action == ActionInSync {
 			continue
 		}
-		presentation := diffPresentation(resource.Action)
-		added, removed, err := diffSize(resource.Diff, presentation)
+		presentation := diffPresentation(resource)
+		added, removed, err := diffSize(resource.Diff, resource.Files, presentation)
 		if err != nil {
 			return err
 		}
@@ -257,7 +264,7 @@ func writePlanReview(out io.Writer, outputKind string, plan Plan, width int, sho
 			cells: []string{actionWordFor(resource).plan, resource.ID.String(), planReason(resource), diffSizeText(added, removed, color)},
 		}
 		if len(resource.Diff) != 0 && (showDiffs || resource.Action == ActionConflict) {
-			if row.diff, err = renderVariationDiff(resource.Diff, outputKind, width, presentation); err != nil {
+			if row.diff, err = renderVariationDiff(resource.Diff, resource.Files, outputKind, width, presentation); err != nil {
 				return err
 			}
 		}
@@ -284,18 +291,22 @@ func emptyPlanMessage(scope syncdomain.Scope) string {
 
 // writePlanNotes writes one line for each resource that another working copy
 // synced after this working copy wrote its sync.lock file, and one line for
-// the standalone tool and skill files that a prompts plan leaves out.
-func writePlanNotes(out io.Writer, plan Plan) {
+// the standalone tool and skill files that a prompts plan leaves out. The
+// notes wrap at width columns, and a width of zero means no wrapping.
+func writePlanNotes(out io.Writer, plan Plan, width int) {
 	console := syncconsole.New(out)
 	for _, resource := range plan.Resources {
 		if resource.SyncedElsewhere {
-			_ = console.Printf(
+			_ = console.Wrapf(width, noteIndent,
 				"Note: Another working copy synced %s after your sync.lock. %s\n", resource.ID.Label(), staleSuggestion(resource),
 			)
 		}
 		if resource.showsManagedNote() {
-			_ = console.Printf("Note: %s\n", syncdomain.ManagedInLaunchDarklyMessage(resource.ID))
+			_ = console.Wrapf(width, noteIndent, "Note: %s\n", syncdomain.ManagedInLaunchDarklyMessage(resource.ID))
 		}
+	}
+	for _, note := range plan.flagNotes {
+		_ = console.Wrapf(width, noteIndent, "Note: %s\n", note)
 	}
 
 	var counts []string
@@ -311,14 +322,16 @@ func writePlanNotes(out io.Writer, plan Plan) {
 		if total == 1 {
 			verb = "is"
 		}
-		_ = console.Printf("Note: %s %s not in this plan. Run ldcli sync all to include them.\n", strings.Join(counts, " and "), verb)
+		_ = console.Wrapf(width, noteIndent,
+			"Note: %s %s not in this plan. Run ldcli sync all to include them.\n", strings.Join(counts, " and "), verb)
 	}
 }
 
 // writeRepinNotes writes one line for each local variation that uses a tool or
 // a skill that a sync of tools or skills pushed. That sync does not write
-// variations, so the variation repins on the next sync of prompts.
-func writeRepinNotes(out io.Writer, plan Plan, outcomes []ResourceOutcome) {
+// variations, so the variation repins on the next sync of prompts. The notes
+// wrap at width columns.
+func writeRepinNotes(out io.Writer, plan Plan, outcomes []ResourceOutcome, width int) {
 	if plan.Scope.Includes(syncdomain.KindVariation) {
 		return
 	}
@@ -328,7 +341,8 @@ func writeRepinNotes(out io.Writer, plan Plan, outcomes []ResourceOutcome) {
 			continue
 		}
 		for _, variation := range plan.Resources[index].usedBy {
-			_ = console.Printf("Note: Prompt %s uses %s %s. It repins on the next ldcli sync prompts or ldcli sync all.\n",
+			_ = console.Wrapf(width, noteIndent,
+				"Note: Prompt %s uses %s %s. It repins on the next ldcli sync prompts or ldcli sync all.\n",
 				variation, outcome.ID.Kind, outcome.ID.LookupKey)
 		}
 	}
@@ -342,14 +356,18 @@ func planSummary(plan Plan) string {
 		word int
 	}
 	counts := make(map[change]int)
-	var changes, conflicts, failures, inSync int
+	var changes, conflicts, failures, records, inSync int
 	for _, resource := range plan.Resources {
-		switch resource.Action {
-		case ActionInSync:
+		switch {
+		case resource.Action == ActionInSync && resource.SyncedElsewhere:
+			// The row has nothing to pull or push, but the apply writes this
+			// copy's entry to the remote manifest over the other copy's entry.
+			records++
+		case resource.Action == ActionInSync:
 			inSync++
-		case ActionConflict:
+		case resource.Action == ActionConflict:
 			conflicts++
-		case ActionError:
+		case resource.Action == ActionError:
 			failures++
 		default:
 			changes++
@@ -373,6 +391,9 @@ func planSummary(plan Plan) string {
 	if failures != 0 {
 		clauses = append(clauses, countOf(failures, "error")+".")
 	}
+	if records != 0 {
+		clauses = append(clauses, manifestEntries(records)+" to record.")
+	}
 	if len(clauses) == 0 {
 		clauses = append(clauses, "No changes.")
 	}
@@ -383,11 +404,15 @@ func planSummary(plan Plan) string {
 }
 
 // resultTotals describes the results in one line, for example
-// "3 applied, 1 failed. 4 in sync."
-func resultTotals(applied, failed, inSync int) string {
+// "3 applied, 1 failed. 4 in sync." A row that another working copy synced
+// and that is in sync counts as a recorded manifest entry.
+func resultTotals(applied, failed, recorded, inSync int) string {
 	totals := fmt.Sprintf("%d applied", applied)
 	if failed != 0 {
 		totals += fmt.Sprintf(", %d failed", failed)
+	}
+	if recorded != 0 {
+		totals += ", " + manifestEntries(recorded) + " recorded"
 	}
 	totals += "."
 	if inSync != 0 {
@@ -482,13 +507,14 @@ func planReason(resource PlannedResource) string {
 }
 
 // resultReason gives the short reason of a result row. A write names the new
-// version of a tool or a skill, or the versions that a variation pins.
-// Otherwise the result has the reason of its plan row.
+// version of a tool or a skill. A variation write names the versions that it
+// pins when the plan moved the pins. Otherwise the result has the reason of
+// its plan row, for example "messages changed".
 func resultReason(resource PlannedResource, outcome ResourceOutcome) string {
 	if outcome.Version != 0 {
 		return fmt.Sprintf("version %d", outcome.Version)
 	}
-	if len(outcome.pins) == 0 {
+	if len(outcome.pins) == 0 || !movesPins(resource) {
 		return planReason(resource)
 	}
 	pins := make([]string, 0, len(outcome.pins))
@@ -496,6 +522,30 @@ func resultReason(resource PlannedResource, outcome ResourceOutcome) string {
 		pins = append(pins, fmt.Sprintf("%s v%d", pin.Key, pin.Version))
 	}
 	return "pins " + strings.Join(pins, ", ")
+}
+
+// movesPins reports whether the plan row moves the tool or skill pins of a
+// variation: LaunchDarkly pinned stale versions, or the attachments changed.
+// A linked variation keeps its tools and skills inside the "projection" part,
+// so a change to those keys counts too. A linked create has no server
+// projection, so every key of its projection counts as changed.
+func movesPins(resource PlannedResource) bool {
+	if resource.ServerHasStaleAttachmentPins {
+		return true
+	}
+	for _, field := range []string{"attachment versions", "tools", "skills"} {
+		if _, ok := resource.Diff[field]; ok {
+			return true
+		}
+	}
+	if part, ok := resource.Diff["projection"]; ok {
+		for _, field := range changedKeys(part.Before, part.After) {
+			if field == "tools" || field == "skills" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // changedFieldsReason names the fields that the diff of a row changes, for
@@ -616,7 +666,9 @@ func writeRows(console syncconsole.Writer, outputKind string, headers []string, 
 }
 
 // writeTextRows lines up the columns of every row. Each diff follows its row,
-// with a blank line before the next row.
+// with a blank line before the next row. When the rows are wider than the
+// terminal, the reason cells wrap under their column, or the cells of each
+// row stack one per line. See fitColumns.
 func writeTextRows(console syncconsole.Writer, columns int, groups [][]reviewRow, width int) {
 	widths := make([]int, columns)
 	for _, group := range groups {
@@ -626,6 +678,7 @@ func writeTextRows(console syncconsole.Writer, columns int, groups [][]reviewRow
 			}
 		}
 	}
+	widths, fits := fitColumns(widths, width)
 
 	afterDiff := false
 	for _, group := range groups {
@@ -637,14 +690,9 @@ func writeTextRows(console syncconsole.Writer, columns int, groups [][]reviewRow
 			if index > 0 && group[index-1].diff != "" {
 				_ = console.Line("")
 			}
-			var line strings.Builder
-			for column, cell := range row.cells {
-				line.WriteString(cell)
-				if column < len(row.cells)-1 {
-					line.WriteString(strings.Repeat(" ", widths[column]-lipgloss.Width(cell)+3))
-				}
+			for _, line := range rowLines(row.cells, widths, width, fits) {
+				_ = console.Line(line)
 			}
-			_ = console.Printf("  %s\n", strings.TrimRight(line.String(), " "))
 			_ = console.Write(row.diff)
 		}
 		afterDiff = group[len(group)-1].diff != ""
@@ -697,22 +745,82 @@ func countOf(count int, noun string) string {
 	return fmt.Sprintf("%d %s", count, noun)
 }
 
+// manifestEntries counts manifest entries, for example "1 manifest entry"
+// or "2 manifest entries".
+func manifestEntries(count int) string {
+	if count == 1 {
+		return "1 manifest entry"
+	}
+	return fmt.Sprintf("%d manifest entries", count)
+}
+
 // staleSuggestion tells the user what to do when another working copy synced
 // the resource. It returns an empty string for a resource that is not stale.
 func staleSuggestion(resource PlannedResource) string {
-	switch {
-	case !resource.SyncedElsewhere:
+	if !resource.SyncedElsewhere {
 		return ""
-	case resource.serverNewer:
-		return "Run git pull to get the other change, and then run sync again. To overwrite the change, pass --force."
-	case resource.Action == ActionUpdateLocal:
-		return "If the other working copy pushed its change to Git, run git pull before you sync. " +
-			"Then your sync.lock does not get a merge conflict."
-	case resource.Action == ActionConflict:
-		return "Run git pull to get the other change, and then run sync again. " +
-			"If the conflict remains, choose a side with --conflict or --resolve."
+	}
+	switch resource.Action {
+	case ActionUpdateLocal:
+		return stalePullSentence(resource) + " Run git pull afterwards, so that your sync.lock and theirs agree."
+	case ActionConflict:
+		return staleConflictSentence(resource) + " Choose a side with --conflict or --resolve, " +
+			"or run git pull to get the other change first and then run sync again."
+	}
+	return staleActionSentence(resource) + " Run git pull afterwards, so that both sync.lock files agree."
+}
+
+// stalePullSentence says why a stale row pulls. LaunchDarkly holds the other
+// copy's change only when it differs from this copy's lock. When it still
+// matches the lock, a LaunchDarkly rule or the managed setting turned a push
+// of a local edit into the pull, or the file is missing.
+func stalePullSentence(resource PlannedResource) string {
+	switch {
+	case resource.ServerFingerprint != resource.BaselineFingerprint:
+		return "LaunchDarkly holds that change, so this sync pulls it."
+	case !resource.hasLocal():
+		return "Your file is missing, so this sync restores it from LaunchDarkly."
 	default:
-		return "Run git pull to get the latest .launchdarkly files and sync.lock, and then run sync again."
+		return "A LaunchDarkly sync rule or the managed setting owns the resource, " +
+			"so this sync pulls LaunchDarkly over your local edit."
+	}
+}
+
+// staleConflictSentence says which local change blocks the pull of a stale
+// row. The file itself changed, or a tool or skill that it uses changed.
+func staleConflictSentence(resource PlannedResource) string {
+	switch {
+	case resource.attachmentConflict:
+		return "A tool or skill that your file uses changed locally too."
+	case resource.LocalFingerprint != resource.BaselineFingerprint:
+		return "Your file changed too."
+	default:
+		return "A local change blocks the pull."
+	}
+}
+
+// staleActionSentence names what the sync does for a stale row that neither
+// pulls nor has a conflict. Each such row also writes this copy's entry to
+// the remote manifest over the other copy's entry.
+func staleActionSentence(resource PlannedResource) string {
+	switch resource.Action {
+	case ActionInSync, ActionUpdateManifest:
+		return "This sync records your entry in the remote manifest."
+	case ActionCreateServer:
+		return "This sync creates your file in LaunchDarkly."
+	case ActionUpdateServer:
+		if repinsOnly(resource) {
+			return "This sync repins the tools and skills of your file in LaunchDarkly."
+		}
+		return "This sync pushes your file to LaunchDarkly."
+	case ActionDeleteLocal:
+		return "This sync removes your file, because LaunchDarkly no longer has the resource."
+	case ActionRemoveManifest:
+		return "This sync forgets the resource in the remote manifest."
+	case ActionError:
+		return "This sync applies nothing to it until you fix the error."
+	default:
+		return "This sync writes your entry to the remote manifest."
 	}
 }
 
@@ -724,16 +832,50 @@ func reviewHeading(value string, width int) string {
 	return lipgloss.NewStyle().Foreground(lipgloss.Color("67")).Bold(true).Render(value)
 }
 
+// fileDiffOutput is the content of one repository file before and after the
+// sync, in the JSON output. Before is null when the sync creates the file.
+type fileDiffOutput struct {
+	Path   string  `json:"path"`
+	Before *string `json:"before"`
+	After  string  `json:"after"`
+}
+
+// fileDiffOutputs converts the file previews of a row for the JSON output.
+func fileDiffOutputs(files []synclocal.FilePreview) []fileDiffOutput {
+	outputs := make([]fileDiffOutput, 0, len(files))
+	for _, file := range files {
+		output := fileDiffOutput{Path: file.Path, After: string(file.After)}
+		if file.Exists {
+			before := string(file.Before)
+			output.Before = &before
+		}
+		outputs = append(outputs, output)
+	}
+	return outputs
+}
+
 // variationDiffPresentation is the labels and the direction of a diff.
 type variationDiffPresentation struct {
 	beforeLabel string
 	afterLabel  string
 	// reverse shows the local file as "before", because the local file changes.
 	reverse bool
+	// source is the repository path of the linked source file of the row,
+	// or empty for a managed file. The labels of a mapped field name it.
+	source string
 }
 
-// diffPresentation returns the labels that describe the change of an action.
-func diffPresentation(action Action) variationDiffPresentation {
+// diffPresentation returns the labels that describe the change of a row.
+func diffPresentation(resource PlannedResource) variationDiffPresentation {
+	presentation := actionDiffPresentation(resource.Action)
+	if resource.Source != nil {
+		presentation.source = resource.Source.File
+	}
+	return presentation
+}
+
+// actionDiffPresentation returns the labels that describe the change of an action.
+func actionDiffPresentation(action Action) variationDiffPresentation {
 	switch action {
 	case ActionUpdateLocal, ActionDeleteLocal:
 		return variationDiffPresentation{beforeLabel: "Local file now", afterLabel: "Local file after sync", reverse: true}

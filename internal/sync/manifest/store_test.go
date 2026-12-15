@@ -23,7 +23,9 @@ type manifestClient struct {
 	manifests      map[string]syncapi.SyncManifest
 	patchResponses []syncapi.SyncManifest
 	patchErr       error
-	patches        []patchCall
+	// patchErrProject limits patchErr to one project. Empty fails every patch.
+	patchErrProject string
+	patches         []patchCall
 }
 
 func (client *manifestClient) GetSyncManifest(projectKey, _ string) (syncapi.SyncManifest, error) {
@@ -41,7 +43,7 @@ func (client *manifestClient) PatchSyncManifest(
 		upserts:    append([]syncapi.SyncManifestUpsert(nil), upserts...),
 		deletions:  append([]syncapi.SyncManifestDeletion(nil), deletions...),
 	})
-	if client.patchErr != nil {
+	if client.patchErr != nil && (client.patchErrProject == "" || client.patchErrProject == projectKey) {
 		return syncapi.SyncManifest{}, client.patchErr
 	}
 	response := client.patchResponses[0]

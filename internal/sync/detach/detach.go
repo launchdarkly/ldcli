@@ -137,14 +137,25 @@ func Run(options Options) error {
 	return nil
 }
 
+// missingTargetFlags names the flags that replace the resource question. A
+// variation needs its config, so --key alone is not enough for one.
+func missingTargetFlags(options Options) string {
+	switch {
+	case options.Filter.Project == "" && options.Kind == syncdomain.KindVariation:
+		return "--project, --config-key, and --key"
+	case options.Filter.Project == "":
+		return "--project and --key"
+	case options.Filter.ConfigKey == "" && options.Kind == syncdomain.KindVariation:
+		return "--config-key and --key"
+	default:
+		return "--key values"
+	}
+}
+
 // promptForResources asks the user to choose one or more synced resources.
 // The bool result is true when the user cancels.
 func promptForResources(options Options, synced []syncdomain.ResourceID) ([]syncdomain.ResourceID, bool, error) {
-	arguments := "--project and --key"
-	if options.Filter.Project != "" {
-		arguments = "--key values"
-	}
-	if err := syncinteractive.RequireTerminal(options.Input, options.Output, options.NoInput, arguments, "resource selection"); err != nil {
+	if err := syncinteractive.RequireTerminal(options.Input, options.Output, options.NoInput, missingTargetFlags(options), "resource selection"); err != nil {
 		return nil, false, err
 	}
 	choices := make([]syncinteractive.Choice[syncdomain.ResourceID], 0, len(synced))

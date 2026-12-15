@@ -153,7 +153,7 @@ func TestCreateAdoptsATaggedToolWithTheSameSchema(t *testing.T) {
 	stdout, notes, err := runScoped(t, root, api, syncprompt.Options{Scope: syncdomain.ScopeTools, Action: action, Yes: true})
 
 	require.NoError(t, err)
-	assert.Equal(t, "Bootstrapped 1 tool file in .launchdarkly.\n", stdout)
+	assert.Equal(t, "Added 1 tool file in .launchdarkly.\n", stdout)
 	assert.Equal(t, "Note: tool production/refund already exists in LaunchDarkly with this content, so add started syncing it.\n", notes)
 	requireOnlyReads(t, api.requests)
 	file := readLocalFile(t, root, "tools/refund.json")
@@ -645,7 +645,7 @@ func TestCreateAdoptsAVariationWhoseModelConfigHasANewerVersion(t *testing.T) {
 	stdout, notes, err := runScoped(t, root, api, syncprompt.Options{Scope: syncdomain.ScopePrompts, Action: action, Yes: true})
 
 	require.NoError(t, err)
-	assert.Equal(t, "Bootstrapped 1 variation file in .launchdarkly.\n", stdout)
+	assert.Equal(t, "Added 1 variation file in .launchdarkly.\n", stdout)
 	assert.Equal(t, "Note: variation production/support/escalation already exists in LaunchDarkly with this content, "+
 		"so add started syncing it.\n", notes)
 	requireOnlyReads(t, api.requests)

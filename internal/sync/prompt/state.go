@@ -162,7 +162,9 @@ func loadWorkspacePlan(
 	// a pull over a changed tool into a conflict, before anything looks at
 	// the actions: the rows for the tools and skills that a push or a
 	// conflict can publish, and the publication checks, all see the final
-	// side.
+	// side. The stale check runs first, because a row that another working
+	// copy synced keeps its pull or its conflict under code ownership.
+	markSyncedElsewhere(plan.Resources, baseline)
 	if link != nil {
 		allowRelink(plan.Resources, link.id)
 	}
@@ -172,7 +174,7 @@ func loadWorkspacePlan(
 	if err := checkAttachmentBaselines(repositoryRoot, plan.Resources, baseline.Lock); err != nil {
 		return Plan{}, nil, err
 	}
-	referenced, err := planReferencedAttachments(repositoryRoot, client, baseline.Lock, attachments, plan.Resources, proposal, force)
+	referenced, err := planReferencedAttachments(repositoryRoot, client, baseline, attachments, plan.Resources, proposal, force)
 	if err != nil {
 		return Plan{}, nil, err
 	}
@@ -182,10 +184,9 @@ func loadWorkspacePlan(
 	})
 
 	checkAttachmentDeletes(plan.Resources, variations)
-	checkSourcePublications(repositoryRoot, plan.Resources)
+	checkSourcePublications(repositoryRoot, plan.Resources, localFiles)
 	for index := range plan.Resources {
 		resource := &plan.Resources[index]
-		resource.SyncedElsewhere = baseline.Stale(resource.ID)
 		if resource.ID.Kind != syncdomain.KindVariation {
 			resource.usedBy = usersOf(variations, resource.ID)
 		}
@@ -198,7 +199,21 @@ func loadWorkspacePlan(
 	return plan, localFiles, nil
 }
 
-func checkSourcePublications(repositoryRoot string, resources []PlannedResource) {
+// markSyncedElsewhere flags each row whose resource another working copy
+// synced after this working copy wrote its lock.
+func markSyncedElsewhere(resources []PlannedResource, baseline syncmanifest.Baseline) {
+	for index := range resources {
+		resources[index].SyncedElsewhere = baseline.Stale(resources[index].ID)
+	}
+}
+
+// checkSourcePublications checks each pull into a local file before the
+// review, and keeps the text of the files that the pull writes. localFiles
+// has each local variation as its file stores it, or is nil when the plan
+// has no variation rows.
+func checkSourcePublications(
+	repositoryRoot string, resources []PlannedResource, localFiles map[ResourceID]syncdomain.SyncedResource,
+) {
 	// A push merges onto the LaunchDarkly copy and cannot clear a field, so
 	// the plan reports that before the review, as it does for a pull.
 	for index := range resources {
@@ -212,7 +227,14 @@ func checkSourcePublications(repositoryRoot string, resources []PlannedResource)
 			}
 		}
 	}
+	store := synclocal.NewStore(repositoryRoot)
 	for _, indexes := range sourcePullGroups(repositoryRoot, resources) {
+		// A conflict that LaunchDarkly wins becomes a pull, and the check
+		// runs again on the resolved plan. Each row drops the previews of
+		// the first pass, so that a row that fails now does not keep them.
+		for _, index := range indexes {
+			resources[index].Files = nil
+		}
 		replacements := make([]synclocal.SourceReplacement, 0, len(indexes))
 		var groupErr error
 		for _, index := range indexes {
@@ -223,18 +245,89 @@ func checkSourcePublications(repositoryRoot string, resources []PlannedResource)
 			}
 			replacements = append(replacements, replacement)
 		}
+		// The rows of a group edit one file together, so the check and the
+		// preview run on them as one unit, as the apply writes them. A
+		// preview of one row alone would see the edits of the other rows as
+		// changes to an unrelated binding and refuse a valid group.
+		var previews []synclocal.FilePreview
 		if groupErr == nil {
-			groupErr = synclocal.NewStore(repositoryRoot).CheckSources(replacements)
+			previews, groupErr = store.PreviewSources(replacements)
 		}
 		if groupErr != nil {
 			for _, index := range indexes {
-				if problem, ok := syncdomain.ProblemFrom(groupErr); ok {
-					setProblem(&resources[index], problem)
-				} else {
-					resources[index].Action, resources[index].Error = ActionError, groupErr.Error()
-				}
+				failSourcePull(&resources[index], groupErr)
 			}
+			continue
 		}
+		// Each row keeps the text of the files that its own pull writes, so
+		// that the review shows the file instead of the JSON of the fields. A
+		// file that two rows edit together is on both rows.
+		for _, index := range indexes {
+			resources[index].Files = filesWrittenFor(resources[index].ID, previews)
+		}
+	}
+	previewManagedPulls(store, resources, localFiles)
+}
+
+// filesWrittenFor returns the previews of the files that the pull of one
+// resource writes, in the order of the previews.
+func filesWrittenFor(id ResourceID, previews []synclocal.FilePreview) []synclocal.FilePreview {
+	var files []synclocal.FilePreview
+	for _, preview := range previews {
+		if slices.Contains(preview.Resources, id) {
+			files = append(files, preview)
+		}
+	}
+	return files
+}
+
+// failSourcePull records the error of a pull into a source on its row. The
+// row shows no file preview, because the pull writes no file.
+func failSourcePull(resource *PlannedResource, err error) {
+	resource.Files = nil
+	if problem, ok := syncdomain.ProblemFrom(err); ok {
+		setProblem(resource, problem)
+		return
+	}
+	resource.Action, resource.Error = ActionError, err.Error()
+}
+
+// previewManagedPulls keeps the text of the managed file that each pull of a
+// variation writes, so that the review shows the file instead of its JSON.
+// The preview writes the variation in the form of the local file, as the
+// apply does, so that a file that follows the latest model config keeps that
+// form in the preview. The preview reads the repository only. If it fails,
+// the row keeps its JSON diff, and the apply reports the error.
+func previewManagedPulls(
+	store synclocal.Store, resources []PlannedResource, localFiles map[ResourceID]syncdomain.SyncedResource,
+) {
+	for index := range resources {
+		resource := &resources[index]
+		if resource.Action != ActionUpdateLocal || resource.Source != nil ||
+			resource.ID.Kind != syncdomain.KindVariation || resource.Server == nil {
+			continue
+		}
+		configKey, _, err := resource.ID.VariationKeys()
+		if err != nil {
+			continue
+		}
+		var localFile *syncdomain.Variation
+		if file, ok := localFiles[resource.ID]; ok {
+			localFile = &file.Variation
+		}
+		// A second pass previews again, so the row keeps no preview of the
+		// first pass if this one fails.
+		resource.Files = nil
+		files, err := store.PreviewVariations([]synclocal.VariationReplacement{{
+			ProjectKey:      resource.ID.ProjectKey,
+			ConfigKey:       configKey,
+			CreateIfMissing: resource.Local == nil,
+			Variation:       variationForLocalFile(*resource.Server, localFile, resource.Local),
+		}})
+		if err != nil {
+			continue
+		}
+		resource.Files = files
 	}
 }
 
@@ -314,7 +407,10 @@ func applySettings(client syncapi.Client, resources []PlannedResource) error {
 						),
 					).WithResource(resource.ID)
 				}
-				enforceDirection(resource, owner.Direction)
+				// A tool or skill without a rule may move either way, as a
+				// variation may: the server_canonical default of the settings
+				// API does not make its first link pull over the file.
+				enforceOwnership(resource, owner)
 			}
 		}
 	}
@@ -403,11 +499,21 @@ func enforceDirection(resource *PlannedResource, direction syncdomain.SyncDirect
 	case syncdomain.SyncDirectionCodeCanonical:
 		switch resource.Action {
 		case ActionUpdateLocal, ActionConflict:
+			if resource.SyncedElsewhere && resource.hasLocal() && resource.hasServer() {
+				// Another working copy synced the resource after this copy
+				// wrote its lock, so LaunchDarkly holds that copy's change
+				// and this copy's file is the older one. Code owns the
+				// resource, but the newest code is in LaunchDarkly, so the
+				// row pulls, or asks, instead of pushing the old file over it.
+				// --force still pushes it.
+				resource.staleUnderCode = true
+				return
+			}
 			switch {
 			case resource.hasLocal() && resource.hasServer() && launchDarklyChangedSinceSync(*resource):
 				// LaunchDarkly has a newer version than the last sync of this
-				// working copy, usually from a sync of another working copy.
-				// A push from a checkout that is behind would replace it, so
+				// working copy, and no other working copy recorded it, for
+				// example an edit in LaunchDarkly. A push would replace it, so
 				// the row stays a conflict until the user passes --force.
 				resource.Action, resource.serverNewer = ActionConflict, true
 				resource.Problem = launchDarklyNewer(resource.ID)
@@ -463,16 +569,22 @@ func launchDarklyNewer(id ResourceID) *syncdomain.Problem {
 	).WithResource(id)
 }
 
-// forcePushes turns each conflict that launchDarklyNewer reports into a push,
-// as --force asks. The push replaces the LaunchDarkly version.
+// forcePushes turns each row that keeps a newer LaunchDarkly version of a
+// resource that the repository owns into a push, as --force asks: a conflict
+// that launchDarklyNewer reports, and the pull or the conflict of a row that
+// another working copy synced. The push replaces the LaunchDarkly version.
 func forcePushes(resources []PlannedResource) {
 	for index := range resources {
 		resource := &resources[index]
-		if !resource.serverNewer || resource.Action != ActionConflict {
+		newer := resource.serverNewer && resource.Action == ActionConflict
+		stale := resource.staleUnderCode &&
+			(resource.Action == ActionUpdateLocal || resource.Action == ActionConflict)
+		if !newer && !stale {
 			continue
 		}
 		resource.Action, resource.directionOverride = ActionUpdateServer, true
-		resource.serverNewer, resource.Problem, resource.Error = false, nil, ""
+		resource.serverNewer, resource.staleUnderCode = false, false
+		resource.Problem, resource.Error = nil, ""
 	}
 }
 
@@ -692,7 +804,7 @@ func planAttachmentRows(
 func planReferencedAttachments(
 	repositoryRoot string,
 	client syncapi.Client,
-	lock syncmanifest.Manifest,
+	baseline syncmanifest.Baseline,
 	attachments *attachmentCache,
 	resources []PlannedResource,
 	proposal *synclocal.SourceDefinition,
@@ -748,12 +860,13 @@ func planReferencedAttachments(
 			!slices.ContainsFunc(resources, func(resource PlannedResource) bool { return resource.ID == id })
 	}
 
-	rows, err := planAttachmentRows(repositoryRoot, lock, attachments, referenced, proposal, nil)
+	rows, err := planAttachmentRows(repositoryRoot, baseline.Lock, attachments, referenced, proposal, nil)
 	if err != nil {
 		return nil, err
 	}
 	// The sync settings decide the side of each row before the unchanged
 	// rows go, so that a row that a setting blocks stays.
+	markSyncedElsewhere(rows, baseline)
 	if err := applySourceDirections(client, rows, force); err != nil {
 		return nil, err
 	}

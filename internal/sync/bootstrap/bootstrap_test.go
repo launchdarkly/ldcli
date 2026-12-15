@@ -473,13 +473,12 @@ func TestWriteSummary(t *testing.T) {
 
 	writeSummary(
 		&output,
-		true,
 		2,
 		"variation",
 	)
 	assert.Equal(
 		t,
-		"Bootstrapped 2 variation files in .launchdarkly.\n",
+		"Added 2 variation files in .launchdarkly.\n",
 		output.String(),
 	)
 
