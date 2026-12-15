@@ -14,6 +14,7 @@ import (
 
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 	syncconsole "github.com/launchdarkly/ldcli/internal/sync/console"
+	synclocal "github.com/launchdarkly/ldcli/internal/sync/local"
 )
 
 // The output kinds that the --output flag selects.
@@ -101,6 +102,7 @@ func writePlanOutput(out io.Writer, outputKind string, plan Plan, showDiffs bool
 		ErrorColumn     int                  `json:"errorColumn,omitempty"`
 		NextStep        string               `json:"nextStep,omitempty"`
 		Diff            variationDiffFields  `json:"diff,omitempty"`
+		Files           []fileDiffOutput     `json:"files,omitempty"`
 		Source          *sourceOutput        `json:"source,omitempty"`
 	}
 	resources := make([]planResourceOutput, 0, len(plan.Resources))
@@ -112,6 +114,7 @@ func writePlanOutput(out io.Writer, outputKind string, plan Plan, showDiffs bool
 			Suggestion:      staleSuggestion(resource),
 			Error:           resource.Error,
 			Diff:            resource.Diff,
+			Files:           fileDiffOutputs(resource.Files),
 			Source:          plannedSource(resource),
 		}
 		if resource.Problem != nil {
@@ -250,8 +253,8 @@ func writePlanReview(out io.Writer, outputKind string, plan Plan, width int, sho
 		if resource.Action == ActionInSync {
 			continue
 		}
-		presentation := diffPresentation(resource.Action)
-		added, removed, err := diffSize(resource.Diff, presentation)
+		presentation := diffPresentation(resource)
+		added, removed, err := diffSize(resource.Diff, resource.Files, presentation)
 		if err != nil {
 			return err
 		}
@@ -260,7 +263,7 @@ func writePlanReview(out io.Writer, outputKind string, plan Plan, width int, sho
 			cells: []string{actionWordFor(resource).plan, resource.ID.String(), planReason(resource), diffSizeText(added, removed, color)},
 		}
 		if len(resource.Diff) != 0 && (showDiffs || resource.Action == ActionConflict) {
-			if row.diff, err = renderVariationDiff(resource.Diff, outputKind, width, presentation); err != nil {
+			if row.diff, err = renderVariationDiff(resource.Diff, resource.Files, outputKind, width, presentation); err != nil {
 				return err
 			}
 		}
@@ -824,16 +827,50 @@ func reviewHeading(value string, width int) string {
 	return lipgloss.NewStyle().Foreground(lipgloss.Color("67")).Bold(true).Render(value)
 }
 
+// fileDiffOutput is the content of one repository file before and after the
+// sync, in the JSON output. Before is null when the sync creates the file.
+type fileDiffOutput struct {
+	Path   string  `json:"path"`
+	Before *string `json:"before"`
+	After  string  `json:"after"`
+}
+
+// fileDiffOutputs converts the file previews of a row for the JSON output.
+func fileDiffOutputs(files []synclocal.FilePreview) []fileDiffOutput {
+	outputs := make([]fileDiffOutput, 0, len(files))
+	for _, file := range files {
+		output := fileDiffOutput{Path: file.Path, After: string(file.After)}
+		if file.Exists {
+			before := string(file.Before)
+			output.Before = &before
+		}
+		outputs = append(outputs, output)
+	}
+	return outputs
+}
+
 // variationDiffPresentation is the labels and the direction of a diff.
 type variationDiffPresentation struct {
 	beforeLabel string
 	afterLabel  string
 	// reverse shows the local file as "before", because the local file changes.
 	reverse bool
+	// source is the repository path of the linked source file of the row,
+	// or empty for a managed file. The labels of a mapped field name it.
+	source string
 }
 
-// diffPresentation returns the labels that describe the change of an action.
-func diffPresentation(action Action) variationDiffPresentation {
+// diffPresentation returns the labels that describe the change of a row.
+func diffPresentation(resource PlannedResource) variationDiffPresentation {
+	presentation := actionDiffPresentation(resource.Action)
+	if resource.Source != nil {
+		presentation.source = resource.Source.File
+	}
+	return presentation
+}
+
+// actionDiffPresentation returns the labels that describe the change of an action.
+func actionDiffPresentation(action Action) variationDiffPresentation {
 	switch action {
 	case ActionUpdateLocal, ActionDeleteLocal:
 		return variationDiffPresentation{beforeLabel: "Local file now", afterLabel: "Local file after sync", reverse: true}

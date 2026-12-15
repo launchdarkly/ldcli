@@ -84,7 +84,7 @@ func (runner Runner) runWorkspaceSyncWithSource(
 	// A conflict that LaunchDarkly wins becomes a pull now, so the source
 	// publication checks run on it before the review, as they did on the
 	// pulls of the unresolved plan.
-	checkSourcePublications(workspace.root, resolved.Resources)
+	checkSourcePublications(workspace.root, resolved.Resources, reviewed.localFiles)
 	proceed, err := reviewAndConfirmPlan(options, resolved, interactive)
 	if err != nil {
 		return err

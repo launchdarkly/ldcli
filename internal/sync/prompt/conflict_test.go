@@ -579,3 +579,16 @@ func TestIgnoredConflictChoicesNameTheFlagAndTheReason(t *testing.T) {
 		"--resolve support/default=launchdarkly has no effect on variation production/support/default: the repository owns it, so sync pushes.",
 	}, ignoredConflictChoices(ConflictPolicy{Overrides: map[ResourceID]ConflictResolution{id: ConflictUseLaunchDarkly}}, Plan{Resources: []PlannedResource{pushed}}))
 }
+
+func TestWriteConflictNamesTheSourceFileOfALinkedVariation(t *testing.T) {
+	conflict := linkedReviewRow(ActionConflict, "Server text", "Local text")
+
+	var output bytes.Buffer
+	require.NoError(t, writeConflict(&output, conflictGroup{resources: []PlannedResource{conflict}}))
+
+	rendered := output.String()
+	assert.Contains(t, rendered, "\n      instructions (changed)\n")
+	assert.Contains(t, rendered, "        --- LaunchDarkly now\n        +++ agents.py (now)\n")
+	assert.Contains(t, rendered, "        -Server text\n        +Local text\n")
+	assert.NotContains(t, rendered, `"instructions"`)
+}

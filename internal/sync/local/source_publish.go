@@ -76,6 +76,9 @@ func (store Store) prepareSourceReplacements(replacements []SourceReplacement) (
 	// link, so every map here is keyed by the resolved path of the file.
 	before := newSourceSnapshot(store.repositoryRoot)
 	edits := make(map[string][]syncadapter.TextEdit)
+	// writers has the resources whose edits touch each file, in the order of
+	// the replacements, so that the review can put the file on their rows.
+	writers := make(map[string][]syncdomain.ResourceID)
 	for _, replacement := range replacements {
 		bundle, err := before.bundle(replacement.Reference)
 		if err != nil {
@@ -91,6 +94,9 @@ func (store Store) prepareSourceReplacements(replacements []SourceReplacement) (
 				return nil, err
 			}
 			edits[key] = append(edits[key], edit)
+			if !slices.Contains(writers[key], replacement.ID) {
+				writers[key] = append(writers[key], replacement.ID)
+			}
 		}
 	}
 
@@ -126,6 +132,7 @@ func (store Store) prepareSourceReplacements(replacements []SourceReplacement) (
 			return nil, err
 		}
 		if !bytes.Equal(next.original, next.replacement) {
+			next.resources = writers[key]
 			staged = append(staged, next)
 		}
 	}
@@ -135,6 +142,7 @@ func (store Store) prepareSourceReplacements(replacements []SourceReplacement) (
 			return nil, err
 		}
 		if changed {
+			next.resources = []syncdomain.ResourceID{replacement.ID}
 			staged = append(staged, next)
 		}
 	}

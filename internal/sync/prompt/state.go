@@ -181,7 +181,7 @@ func loadWorkspacePlan(
 	})
 
 	checkAttachmentDeletes(plan.Resources, variations)
-	checkSourcePublications(repositoryRoot, plan.Resources)
+	checkSourcePublications(repositoryRoot, plan.Resources, localFiles)
 	for index := range plan.Resources {
 		resource := &plan.Resources[index]
 		if resource.ID.Kind != syncdomain.KindVariation {
@@ -204,7 +204,13 @@ func markSyncedElsewhere(resources []PlannedResource, baseline syncmanifest.Base
 	}
 }
 
-func checkSourcePublications(repositoryRoot string, resources []PlannedResource) {
+// checkSourcePublications checks each pull into a local file before the
+// review, and keeps the text of the files that the pull writes. localFiles
+// has each local variation as its file stores it, or is nil when the plan
+// has no variation rows.
+func checkSourcePublications(
+	repositoryRoot string, resources []PlannedResource, localFiles map[ResourceID]syncdomain.SyncedResource,
+) {
 	// A push merges onto the LaunchDarkly copy and cannot clear a field, so
 	// the plan reports that before the review, as it does for a pull.
 	for index := range resources {
@@ -218,7 +224,14 @@ func checkSourcePublications(repositoryRoot string, resources []PlannedResource)
 			}
 		}
 	}
+	store := synclocal.NewStore(repositoryRoot)
 	for _, indexes := range sourcePullGroups(repositoryRoot, resources) {
+		// A conflict that LaunchDarkly wins becomes a pull, and the check
+		// runs again on the resolved plan. Each row drops the previews of
+		// the first pass, so that a row that fails now does not keep them.
+		for _, index := range indexes {
+			resources[index].Files = nil
+		}
 		replacements := make([]synclocal.SourceReplacement, 0, len(indexes))
 		var groupErr error
 		for _, index := range indexes {
@@ -229,18 +242,89 @@ func checkSourcePublications(repositoryRoot string, resources []PlannedResource)
 			}
 			replacements = append(replacements, replacement)
 		}
+		// The rows of a group edit one file together, so the check and the
+		// preview run on them as one unit, as the apply writes them. A
+		// preview of one row alone would see the edits of the other rows as
+		// changes to an unrelated binding and refuse a valid group.
+		var previews []synclocal.FilePreview
 		if groupErr == nil {
-			groupErr = synclocal.NewStore(repositoryRoot).CheckSources(replacements)
+			previews, groupErr = store.PreviewSources(replacements)
 		}
 		if groupErr != nil {
 			for _, index := range indexes {
-				if problem, ok := syncdomain.ProblemFrom(groupErr); ok {
-					setProblem(&resources[index], problem)
-				} else {
-					resources[index].Action, resources[index].Error = ActionError, groupErr.Error()
-				}
+				failSourcePull(&resources[index], groupErr)
 			}
+			continue
 		}
+		// Each row keeps the text of the files that its own pull writes, so
+		// that the review shows the file instead of the JSON of the fields. A
+		// file that two rows edit together is on both rows.
+		for _, index := range indexes {
+			resources[index].Files = filesWrittenFor(resources[index].ID, previews)
+		}
+	}
+	previewManagedPulls(store, resources, localFiles)
+}
+
+// filesWrittenFor returns the previews of the files that the pull of one
+// resource writes, in the order of the previews.
+func filesWrittenFor(id ResourceID, previews []synclocal.FilePreview) []synclocal.FilePreview {
+	var files []synclocal.FilePreview
+	for _, preview := range previews {
+		if slices.Contains(preview.Resources, id) {
+			files = append(files, preview)
+		}
+	}
+	return files
+}
+
+// failSourcePull records the error of a pull into a source on its row. The
+// row shows no file preview, because the pull writes no file.
+func failSourcePull(resource *PlannedResource, err error) {
+	resource.Files = nil
+	if problem, ok := syncdomain.ProblemFrom(err); ok {
+		setProblem(resource, problem)
+		return
+	}
+	resource.Action, resource.Error = ActionError, err.Error()
+}
+
+// previewManagedPulls keeps the text of the managed file that each pull of a
+// variation writes, so that the review shows the file instead of its JSON.
+// The preview writes the variation in the form of the local file, as the
+// apply does, so that a file that follows the latest model config keeps that
+// form in the preview. The preview reads the repository only. If it fails,
+// the row keeps its JSON diff, and the apply reports the error.
+func previewManagedPulls(
+	store synclocal.Store, resources []PlannedResource, localFiles map[ResourceID]syncdomain.SyncedResource,
+) {
+	for index := range resources {
+		resource := &resources[index]
+		if resource.Action != ActionUpdateLocal || resource.Source != nil ||
+			resource.ID.Kind != syncdomain.KindVariation || resource.Server == nil {
+			continue
+		}
+		configKey, _, err := resource.ID.VariationKeys()
+		if err != nil {
+			continue
+		}
+		var localFile *syncdomain.Variation
+		if file, ok := localFiles[resource.ID]; ok {
+			localFile = &file.Variation
+		}
+		// A second pass previews again, so the row keeps no preview of the
+		// first pass if this one fails.
+		resource.Files = nil
+		files, err := store.PreviewVariations([]synclocal.VariationReplacement{{
+			ProjectKey:      resource.ID.ProjectKey,
+			ConfigKey:       configKey,
+			CreateIfMissing: resource.Local == nil,
+			Variation:       variationForLocalFile(*resource.Server, localFile, resource.Local),
+		}})
+		if err != nil {
+			continue
+		}
+		resource.Files = files
 	}
 }
 
