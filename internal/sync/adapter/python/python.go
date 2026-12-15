@@ -2032,23 +2032,168 @@ func pythonAttributeConstant(node *sitter.Node, source []byte, constants map[str
 	if pythonLocalBinding(node, parts[0], source) {
 		return nil
 	}
-	// A parameter or a local assignment named like the module or the class
-	// hides it, so the chain reads a value of the program. The def or class
-	// statement that owns the constant binds the name too, and that binding
-	// does not hide it, so the binding of the first name must be the owner
-	// of the constant that the chain resolves to.
+	// The statement that binds the first name when the code runs decides
+	// what the chain reads. The import statement of a module owns the
+	// constants of the module, and the class statement of a class owns its
+	// fields. A def binds a function, which has no field of its own, and a
+	// parameter or an assignment binds a value of the program, so a chain
+	// on such a name reads no constant.
 	chain := strings.Join(parts, ".")
 	rest := "." + strings.Join(parts[1:], ".")
 	bound := pythonBoundName(node, parts[0], source, constants)
-	hides := func(scoped string) bool { return bound != "" && bound != strings.TrimSuffix(scoped, rest) }
-	if value, scoped := pythonModuleMember(node, chain, use, source, constants); value != nil && !hides(scoped) {
+	var effective *sitter.Node
+	if bound != "" {
+		effective = pythonBindingInEffect(node, parts[0], bound, source)
+	}
+	owns := func(scoped string, kinds ...string) bool {
+		if bound == "" {
+			return true
+		}
+		if bound != strings.TrimSuffix(scoped, rest) || effective == nil {
+			return false
+		}
+		return slices.Contains(kinds, effective.Kind())
+	}
+	if value, scoped := pythonModuleMember(node, chain, use, source, constants); value != nil &&
+		owns(scoped, "import_statement", "import_from_statement") {
 		return value
 	}
 	declared := func(id string) bool { _, ok := constants[id]; return ok }
-	if hides(pythonScopedName(node, chain, source, declared)) {
+	if !owns(pythonScopedName(node, chain, source, declared), "class_definition") {
 		return nil
 	}
 	return pythonConstant(node, chain, use, source, constants)
+}
+
+// pythonBindingInEffect returns the statement that binds name in the scope
+// of the binding id bound when the code at node runs: the last binding of
+// the scope before the use, or the last binding of the scope at all when
+// the use is in a function body that runs later. A parameter binds at the
+// start of its function. It returns nil when no binding is in effect.
+func pythonBindingInEffect(node *sitter.Node, name, bound string, source []byte) *sitter.Node {
+	depth := strings.Count(bound, ".")
+	scope := pythonScopeNodeAt(node, depth, source)
+	if scope == nil {
+		return nil
+	}
+	deferred := pythonDeferredUseAt(node, depth, source)
+	use := node.StartByte()
+	var effective *sitter.Node
+	for _, binding := range pythonBindingsOf(scope, name, source) {
+		if !deferred && binding.StartByte() >= use {
+			break
+		}
+		effective = binding
+	}
+	return effective
+}
+
+// pythonScopeNodeAt returns the definition that is the scope at depth
+// around a node, counted from the module outward in: the root at depth 0,
+// the outermost enclosing def or class at depth 1, and so on. It returns
+// nil when the node has fewer scopes.
+func pythonScopeNodeAt(node *sitter.Node, depth int, source []byte) *sitter.Node {
+	var definitions []*sitter.Node
+	root := node
+	for parent := node.Parent(); parent != nil; parent = parent.Parent() {
+		root = parent
+		if parent.Kind() != "function_definition" && parent.Kind() != "class_definition" {
+			continue
+		}
+		if parent.Kind() == "function_definition" && pythonInParameterDefault(node, parent) {
+			continue
+		}
+		if parent.ChildByFieldName("name") != nil {
+			definitions = append([]*sitter.Node{parent}, definitions...)
+		}
+	}
+	if depth == 0 {
+		return root
+	}
+	if depth > len(definitions) {
+		return nil
+	}
+	return definitions[depth-1]
+}
+
+// pythonBindingsOf returns the statements of a scope that bind name, in
+// source order: the parameters of a function, a def or class of the name,
+// an import that binds it, and an assignment, a loop, a with, an except, a
+// case, an augmented assignment, or a del of it. A nested def or class
+// binds its own locals in its own scope, so the walk does not enter it.
+func pythonBindingsOf(scope *sitter.Node, name string, source []byte) []*sitter.Node {
+	var bindings []*sitter.Node
+	body := scope
+	if scope.Kind() == "function_definition" || scope.Kind() == "class_definition" {
+		if parameters := scope.ChildByFieldName("parameters"); parameters != nil {
+			for _, parameter := range code.NamedChildren(parameters) {
+				if pythonParameterName(parameter, source) == name {
+					bindings = append(bindings, parameters)
+					break
+				}
+			}
+		}
+		body = scope.ChildByFieldName("body")
+	}
+	var visit func(*sitter.Node)
+	visit = func(node *sitter.Node) {
+		for _, child := range code.NamedChildren(node) {
+			switch child.Kind() {
+			case "function_definition", "class_definition":
+				if defined := pythonDefinedName(child); defined != nil && code.Text(defined, source) == name {
+					bindings = append(bindings, child)
+				}
+				continue
+			case "lambda":
+				continue
+			case "import_statement", "import_from_statement":
+				if slices.Contains(pythonImportBoundNames(child, source), name) {
+					bindings = append(bindings, child)
+				}
+				continue
+			}
+			if declared, _ := pythonDeclaredVariable(child); declared != nil && code.Text(declared, source) == name {
+				bindings = append(bindings, child)
+			}
+			for _, target := range append(pythonBindingTargets(child), pythonRebindingTargets(child)...) {
+				if slices.Contains(pythonBoundNames(target, source), name) {
+					bindings = append(bindings, child)
+					break
+				}
+			}
+			visit(child)
+		}
+	}
+	if body != nil {
+		visit(body)
+	}
+	return bindings
+}
+
+// pythonImportBoundNames returns the names that an import statement binds:
+// the alias of an aliased import, the first segment of a dotted module in
+// an import statement, and the name of a from-import.
+func pythonImportBoundNames(statement *sitter.Node, source []byte) []string {
+	var names []string
+	for index := uint(0); index < statement.ChildCount(); index++ {
+		child := statement.Child(index)
+		if statement.FieldNameForChild(uint32(index)) != "name" {
+			continue
+		}
+		switch child.Kind() {
+		case "aliased_import":
+			if alias := child.ChildByFieldName("alias"); alias != nil {
+				names = append(names, code.Text(alias, source))
+			}
+		case "dotted_name":
+			text := code.Text(child, source)
+			if statement.Kind() == "import_statement" {
+				text, _, _ = strings.Cut(text, ".")
+			}
+			names = append(names, text)
+		}
+	}
+	return names
 }
 
 // pythonChainParts returns the names of a chain of identifiers, such as

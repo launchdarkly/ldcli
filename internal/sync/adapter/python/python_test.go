@@ -3026,11 +3026,12 @@ func TestPythonAttributeChainsRespectLocalNamesAndModuleBindings(t *testing.T) {
 	assert.Empty(t, resolve(`agents[name="L"].instructions`).References, "a local assignment hides the module")
 }
 
-// The def or class statement that owns a constant binds its name in the
-// enclosing function. That binding does not hide the name, so a nested
-// class reaches its own field from the function that defines it and from
-// its own methods, and a nested def reaches its own constant.
-func TestPythonAttributeChainsReachTheClassOrDefThatOwnsTheName(t *testing.T) {
+// The class statement that owns a field binds its name in the enclosing
+// function. That binding does not hide the name, so a nested class reaches
+// its own field from the function that defines it and from its own
+// methods. A def binds a function, which has no field, so a chain on the
+// name of a nested def reads none of its local constants.
+func TestPythonAttributeChainsReachTheClassThatOwnsTheName(t *testing.T) {
 	document := adapter.Document{Path: "app/agents.py", Data: []byte(
 		"from agents import Agent\n" +
 			"def build():\n" +
@@ -3052,12 +3053,54 @@ func TestPythonAttributeChainsReachTheClassOrDefThatOwnsTheName(t *testing.T) {
 		return node
 	}
 	system := resolve(`constants[id="build.Prompts.SYSTEM"]`)
-	local := resolve(`constants[id="build.prompts.NAME"]`)
+	resolve(`constants[id="build.prompts.NAME"]`)
 
 	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
 		resolve(`agents[id="build.a"].instructions`).References, "the function that defines the class reads its field")
 	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
 		resolve(`agents[name="M"].instructions`).References, "a method of the class reads its field")
-	assert.Equal(t, []adapter.ConstantReference{{Start: local.Start, End: local.End}},
-		resolve(`agents[id="build.b"].instructions`).References, "a nested def owns the constant under its name")
+	assert.Empty(t, resolve(`agents[id="build.b"].instructions`).References, "a function has no field, so its name reads no local constant")
+}
+
+// The binding of the first name of a chain that is in effect at the use
+// decides what the chain reads. An assignment after the use does not hide
+// the class or the module, an assignment before the use does, and a use
+// in a nested function sees the last binding of the enclosing scope.
+func TestPythonAttributeChainsFollowTheBindingInEffect(t *testing.T) {
+	bundle := adapter.SourceBundle{
+		Primary: adapter.Document{Path: "app/agents.py", Data: []byte(
+			"from agents import Agent\n" +
+				"import prompts\n" +
+				"x = Agent(name=\"X\", instructions=f\"{prompts.NAME} Be brief.\")\n" +
+				"prompts = load()\n" +
+				"y = Agent(name=\"Y\", instructions=f\"{prompts.NAME} Be brief.\")\n" +
+				"def build():\n" +
+				"    class Prompts:\n" +
+				"        SYSTEM = \"System.\"\n" +
+				"    def later():\n" +
+				"        return Agent(name=\"L\", instructions=f\"{Prompts.SYSTEM} Be brief.\")\n" +
+				"    a = Agent(name=\"A\", instructions=f\"{Prompts.SYSTEM} Be brief.\")\n" +
+				"    Prompts = load()\n" +
+				"    b = Agent(name=\"B\", instructions=f\"{Prompts.SYSTEM} Be brief.\")\n" +
+				"    return a, b, later\n")},
+		Dependencies: map[string]adapter.Document{
+			"prompts.py": {Path: "prompts.py", Data: []byte("NAME = \"Sort.\"\n")},
+		},
+	}
+	root, err := adapter.Parse(bundle, "python")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	system := resolve(`constants[id="build.Prompts.SYSTEM"]`)
+
+	assert.Equal(t, []adapter.ConstantReference{{File: "prompts.py", Start: 7, End: 14}},
+		resolve(`agents[id="x"].instructions`).References, "the import is in effect before the module is rebound")
+	assert.Empty(t, resolve(`agents[id="y"].instructions`).References, "the assignment is in effect after it rebinds the module")
+	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
+		resolve(`agents[id="build.a"].instructions`).References, "the class is in effect before it is rebound")
+	assert.Empty(t, resolve(`agents[id="build.b"].instructions`).References, "the assignment is in effect after it rebinds the class")
+	assert.Empty(t, resolve(`agents[name="L"].instructions`).References, "a nested function runs after the last binding of its scope")
 }
