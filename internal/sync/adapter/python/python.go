@@ -117,7 +117,7 @@ func parsePython(document adapter.Document, imported map[string]*adapter.Node) (
 		calls := pythonPromptCalls(value, aliases, document.Data)
 		for index, call := range calls {
 			fields := pythonPromptFields(call, aliases, document.Data, constants)
-			resource := adapter.Resource(id, fields)
+			resource := adapter.ResourceAt(id, fields, int(node.StartByte()), int(node.EndByte()))
 			switch {
 			case len(calls) > 1:
 				// The ordinal is the position of the prompt in the chain.
@@ -150,7 +150,7 @@ func parsePython(document adapter.Document, imported map[string]*adapter.Node) (
 			callable := code.Text(node.ChildByFieldName("function"), document.Data)
 			fields := pythonPromptFields(node, aliases, document.Data, constants)
 			id := pythonQualifiedCallID(node, callable, document.Data)
-			resource := adapter.Resource(id, fields)
+			resource := adapter.ResourceAt(id, fields, int(node.StartByte()), int(node.EndByte()))
 			fallbacks.Distinguish(resource, id)
 			collections["prompts"] = append(collections["prompts"], resource)
 		}
@@ -217,7 +217,9 @@ func parsePython(document adapter.Document, imported map[string]*adapter.Node) (
 			)
 		}
 		// The function name is a stable identity, so the id is not positional.
-		collections[collection] = append(collections[collection], adapter.Resource(id, fields))
+		collections[collection] = append(
+			collections[collection], adapter.ResourceAt(id, fields, int(node.StartByte()), int(node.EndByte())),
+		)
 	})
 	for _, name := range []string{"agents", "prompts", "tools"} {
 		code.DistinguishDuplicates(collections[name])
@@ -1147,7 +1149,7 @@ func pythonConstants(root *sitter.Node, source []byte, imported map[string]*adap
 		}
 		values[item.id] = value
 		code.RecordDeclaration(values, item.id, int(item.node.EndByte()))
-		resource := code.Constant(item.id, value)
+		resource := code.ConstantAt(item.id, value, int(item.node.StartByte()), int(item.node.EndByte()))
 		resources = append(resources, resource)
 		// A name that is assigned more than once has no one value, so each
 		// of its assignments is a read-only constant with an id of its own.

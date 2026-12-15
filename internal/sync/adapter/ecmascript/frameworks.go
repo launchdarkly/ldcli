@@ -251,13 +251,9 @@ func typeScriptFrameworkCall(
 	if rule.placeholders != "" {
 		switch rule.collection {
 		case "agents":
-			fields = code.TranslateFields(
-				fields, rule.placeholders, "instructions", "prompt", "system",
-			)
+			fields = code.TranslateFields(fields, rule.placeholders, adapter.AgentTextFields...)
 		case "prompts":
-			fields = code.TranslateFields(
-				fields, rule.placeholders, "instructions", "prompt", "system", "messages",
-			)
+			fields = code.TranslateFields(fields, rule.placeholders, adapter.PromptTextFields...)
 		}
 	}
 	if id == "" {
@@ -269,7 +265,7 @@ func typeScriptFrameworkCall(
 	if id == "" {
 		id = typeScriptQualifiedID(call, callable, source)
 	}
-	return rule.collection, adapter.Resource(id, fields), true
+	return rule.collection, adapter.ResourceAt(id, fields, int(call.StartByte()), int(call.EndByte())), true
 }
 
 // typeScriptMCPRegisteredTool reads `server.registerTool(name, config,
@@ -289,7 +285,7 @@ func typeScriptMCPRegisteredTool(
 		id = static
 	}
 	fields := typeScriptObject(arguments[1], source, constants).Fields
-	return "tools", adapter.Resource(id, fields), id != ""
+	return "tools", resourceOfArguments(id, fields, arguments), id != ""
 }
 
 func typeScriptMCPTool(
@@ -324,7 +320,7 @@ func typeScriptMCPTool(
 	if len(options) != 0 {
 		fields["schema"] = typeScriptValue(options[0], source, constants)
 	}
-	return "tools", adapter.Resource(id, fields), id != ""
+	return "tools", resourceOfArguments(id, fields, arguments), id != ""
 }
 
 func typeScriptMCPPrompt(
@@ -361,5 +357,13 @@ func typeScriptMCPPrompt(
 		int(arguments[0].StartByte()), int(arguments[len(arguments)-1].EndByte()),
 		"prompt built by a handler is read-only",
 	)
-	return "prompts", adapter.Resource(id, fields), id != ""
+	return "prompts", resourceOfArguments(id, fields, arguments), id != ""
+}
+
+// resourceOfArguments returns a resource whose span runs from the first
+// argument of its call to the last one.
+func resourceOfArguments(id string, fields map[string]*adapter.Node, arguments []*sitter.Node) *adapter.Node {
+	return adapter.ResourceAt(
+		id, fields, int(arguments[0].StartByte()), int(arguments[len(arguments)-1].EndByte()),
+	)
 }

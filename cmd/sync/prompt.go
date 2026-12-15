@@ -32,6 +32,7 @@ const (
 	fileFlag           = "file"
 	jsonSchemaFlag     = "json-schema"
 	keyFlag            = "key"
+	listFlag           = "list"
 	modeFlag           = "mode"
 	modelConfigKeyFlag = "model-config-key"
 	nameFlag           = "name"
@@ -537,6 +538,12 @@ func validatedArgs(validate cobra.PositionalArgs) cobra.PositionalArgs {
 func configuredProjectYields(cmd *cobra.Command, args []string, fromCommandLine map[string]bool) bool {
 	if cmd.Flags().Lookup(toFlag) != nil {
 		return fromCommandLine[toFlag]
+	}
+	// A link with --list names no target, so the configuration does not
+	// fill --project. The flag must be true on the command line: a link with
+	// --list=false links as usual.
+	if list, _ := cmd.Flags().GetBool(listFlag); list && fromCommandLine[listFlag] {
+		return true
 	}
 	return len(args) != 0
 }

@@ -555,3 +555,61 @@ func TestSyncCommandOutputErrorKeepsEveryLeafOfAJoinedError(t *testing.T) {
 	asJSON := syncCommandOutputError(err, "json")
 	assert.JSONEq(t, `{"code":"invalid_request","message":"write .launchdarkly/tools.yaml: disk full; tool production/cancel: create tool \"cancel\": /properties/schema/type got null, want object."}`, asJSON.Error())
 }
+
+// --list takes only --file. A selection flag or a target flag with it is an
+// error, and the action names the kind and the file.
+func TestLinkListTakesOnlyTheFile(t *testing.T) {
+	command := newLinkCmd(nil, syncdomain.KindTool)
+	require.NoError(t, command.ParseFlags([]string{"--file", "tools.py", "--list"}))
+	action, err := linkListAction(command, syncdomain.KindTool)
+	require.NoError(t, err)
+	assert.Equal(t, syncprompt.ListAction{Kind: syncdomain.KindTool, File: "tools.py"}, action)
+
+	for _, flags := range [][]string{
+		{"--select", `tools[id="lookup_order"]`},
+		{"--map", "description=description"},
+		{"--upsert"},
+		{"--dry-run"},
+		{"--project", "production"},
+		{"--key", "lookup_order"},
+	} {
+		command := newLinkCmd(nil, syncdomain.KindTool)
+		require.NoError(t, command.ParseFlags(append([]string{"--file", "tools.py", "--list"}, flags...)))
+		_, err := linkListAction(command, syncdomain.KindTool)
+		require.Error(t, err, flags)
+		assert.Contains(t, err.Error(), "--list does not take "+flags[0]+".", flags)
+	}
+}
+
+// A link with --list names no target, so the project configuration does not
+// fill --project, and the list does not see it as a target flag.
+func TestLinkListIgnoresTheConfiguredProject(t *testing.T) {
+	t.Cleanup(viper.Reset)
+	viper.Reset()
+	viper.SetEnvPrefix("LD")
+	viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+	viper.AutomaticEnv()
+	viper.SetConfigType("yaml")
+	require.NoError(t, viper.ReadConfig(strings.NewReader("project: from-config\noutput: json\n")))
+	t.Setenv("LD_BASE_URI", "https://example.test")
+
+	link, _, err := NewSyncCmd(nil, nil).Find([]string{"prompts", "link"})
+	require.NoError(t, err)
+	require.NoError(t, link.ParseFlags([]string{"--file", "agents.py", "--list"}))
+	require.NoError(t, link.Args(link, nil))
+	assert.False(t, link.Flags().Lookup("project").Changed, "the list does not take the configured project")
+	_, err = linkListAction(link, syncdomain.KindVariation)
+	require.NoError(t, err)
+
+	link, _, err = NewSyncCmd(nil, nil).Find([]string{"prompts", "link"})
+	require.NoError(t, err)
+	require.NoError(t, link.ParseFlags([]string{"--file", "agents.py"}))
+	require.NoError(t, link.Args(link, nil))
+	assert.Equal(t, "from-config", mustString(link, "project"), "a link without --list takes the configured project")
+
+	link, _, err = NewSyncCmd(nil, nil).Find([]string{"prompts", "link"})
+	require.NoError(t, err)
+	require.NoError(t, link.ParseFlags([]string{"--file", "agents.py", "--list=false"}))
+	require.NoError(t, link.Args(link, nil))
+	assert.Equal(t, "from-config", mustString(link, "project"), "a link with --list=false takes the configured project")
+}
