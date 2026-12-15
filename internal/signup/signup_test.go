@@ -214,6 +214,15 @@ func TestVerify(t *testing.T) {
 	})
 }
 
+func TestIsCodeError(t *testing.T) {
+	for _, code := range []string{"invalid_code", "code_expired", "max_attempts"} {
+		assert.True(t, signup.IsCodeError(code), code)
+	}
+	for _, code := range []string{"", "invalid_request", "rate_limited"} {
+		assert.False(t, signup.IsCodeError(code), code)
+	}
+}
+
 func TestIsTrialLimit(t *testing.T) {
 	assert.True(t, signup.IsTrialLimit("trial_limit_reached"))
 	assert.True(t, signup.IsTrialLimit("trial_account_limit"))

@@ -347,20 +347,25 @@ func apiError(outputKind string, err error, newCodeCommand string) error {
 			strings.TrimSuffix(apiErr.Error(), ".")+". LaunchDarkly did not create an account. Run `ldcli login` to use an existing account.",
 			map[string]interface{}{"statusCode": apiErr.StatusCode})
 
-	case apiErr.StatusCode == http.StatusBadRequest && code == "" && newCodeCommand != "":
-		// A code error from the verify route: wrong, expired, or too many attempts.
+	case apiErr.StatusCode == http.StatusBadRequest && (code == "" || signup.IsCodeError(code)) && newCodeCommand != "":
+		// A code error from the verify route: wrong, expired, or too many
+		// attempts. If the server sends no code, the attempts tell them apart.
 		message := apiErr.Error()
 		extra := map[string]interface{}{"statusCode": apiErr.StatusCode}
 		if apiErr.AttemptsRemaining != nil {
 			extra["attemptsRemaining"] = *apiErr.AttemptsRemaining
 		}
-		if apiErr.AttemptsRemaining != nil && *apiErr.AttemptsRemaining > 0 {
+		canRetry := code == "" || code == signup.CodeInvalidCode
+		if canRetry && apiErr.AttemptsRemaining != nil && *apiErr.AttemptsRemaining > 0 {
 			message += fmt.Sprintf(" Attempts left: %d.", *apiErr.AttemptsRemaining)
 		} else {
 			message += " To get a new code, run: " + newCodeCommand
 			extra["nextCommand"] = newCodeCommand
 		}
-		return newSignupError(outputKind, "invalid_code", message, extra)
+		if code == "" {
+			code = signup.CodeInvalidCode
+		}
+		return newSignupError(outputKind, code, message, extra)
 	}
 
 	message := apiErr.Error()

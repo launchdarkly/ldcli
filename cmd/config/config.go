@@ -323,8 +323,11 @@ func isUpdatingAccessToken(fields []string) bool {
 	return updatingAccessToken
 }
 
-// WriteAccessToken sets access-token in the configuration file. The login and
-// signup commands use it. If the configuration file does not exist, it makes the file.
+// WriteAccessToken sets access-token in the configuration file. The login,
+// signup and claim commands use it. If the configuration file does not exist,
+// it makes the file. It also writes the base URI that the command used if that
+// URI is not the default or is different from the saved one. Then later
+// commands reach the instance that made the token.
 func WriteAccessToken(token string) error {
 	filename := viper.ConfigFileUsed()
 	if filename == "" {
@@ -343,10 +346,28 @@ func WriteAccessToken(token string) error {
 	if err != nil {
 		return err
 	}
-	conf, _, err = conf.Update([]string{cliflags.AccessTokenFlag, token})
+	kvs := []string{cliflags.AccessTokenFlag, token}
+	if baseURI := baseURIToSave(conf.BaseURI, viper.GetString(cliflags.BaseURIFlag)); baseURI != "" {
+		kvs = append(kvs, cliflags.BaseURIFlag, baseURI)
+	}
+	conf, _, err = conf.Update(kvs)
 	if err != nil {
 		return err
 	}
 
 	return Write(conf, SetKey)
+}
+
+// baseURIToSave returns the base URI to write with a new access token, or ""
+// if the configuration file does not need it.
+func baseURIToSave(saved, used string) string {
+	used = strings.TrimRight(used, "/")
+	if used == "" || used == strings.TrimRight(saved, "/") {
+		return ""
+	}
+	if saved == "" && used == cliflags.BaseURIDefault {
+		return ""
+	}
+
+	return used
 }

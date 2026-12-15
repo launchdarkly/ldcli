@@ -123,11 +123,13 @@ ldcli signup --email dev@example.com --code 123456
 
 Step 2 writes an access token with the Owner role to the configuration file. The output shows a link to set a password for the web app. The token has full control of the account, so keep the configuration file private.
 
+If you give a `--base-uri` that is not the default, step 2 also writes `base-uri` to the configuration file. Then later commands use the same LaunchDarkly instance. `ldcli login` does this too.
+
 If stdin is a terminal, step 1 asks for the code and then does step 2.
 
 If your email domain matches an existing account, step 2 creates nothing. It shows a link to join that account. To create a new account, run step 2 again with `--new-account`.
 
-If an access token is already set, `signup --email` stops and tells you to run `ldcli login`. If the server does not support signup from the terminal, step 1 opens the signup page in your browser.
+If an access token is already set, `signup --email` stops and tells you to run `ldcli login`. If LaunchDarkly rejects the token in the configuration file (HTTP 401), `ldcli login` replaces it. For example, this occurs after the token expires. If the server does not support signup from the terminal, step 1 opens the signup page in your browser.
 
 ### Observability Commands
 
