@@ -116,7 +116,7 @@ func TestSignupThroughRoot_PendingWritesTokenToConfigFile(t *testing.T) {
 	)
 
 	require.NoError(t, err)
-	assert.Contains(t, string(out), "SDK key: sdk-123")
+	assert.Contains(t, string(out), "SDK key (test environment): sdk-123")
 	conf, err := config.New(filepath.Join(dir, "ldcli", "config.yml"), os.ReadFile)
 	require.NoError(t, err)
 	assert.Equal(t, "api-pending", conf.AccessToken)

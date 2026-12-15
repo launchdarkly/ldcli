@@ -3,6 +3,7 @@ package signup
 import (
 	stderrors "errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -122,7 +123,7 @@ func run(d Deps) func(*cobra.Command, []string) error {
 				}
 				return writeCodeSent(cmd, email, outputKind)
 			}
-			code, err = PromptForCode(cmd, d.Stdin, email)
+			code, err = PromptForCode(cmd, d.Stdin, email, "")
 			if err != nil {
 				return err
 			}
@@ -142,7 +143,7 @@ func createPending(cmd *cobra.Command, d Deps, outputKind string) error {
 		return openSignupPage(cmd, d, outputKind)
 	}
 	if err != nil {
-		return ClientError(outputKind, err, "")
+		return pendingError(outputKind, err)
 	}
 
 	if err := d.WriteToken(pending.AccessToken); err != nil {
@@ -266,6 +267,9 @@ func writePending(cmd *cobra.Command, pending signup.PendingAccount, outputKind 
 	if outputKind == "json" {
 		WriteJSON(cmd, map[string]interface{}{
 			"status":       "pending",
+			"accountId":    pending.AccountID,
+			"projectKey":   pending.ProjectKey,
+			"environments": pending.Environments,
 			"sdkKey":       pending.SDKKey,
 			"claimUrl":     pending.ClaimURL,
 			"expiresAt":    pending.ExpiresAt,
@@ -278,13 +282,44 @@ func writePending(cmd *cobra.Command, pending signup.PendingAccount, outputKind 
 
 	w := cmd.OutOrStdout()
 	fmt.Fprintln(w, "LaunchDarkly created a pending account. The command wrote its access token to the configuration file.")
-	fmt.Fprintf(w, "SDK key: %s\n", pending.SDKKey)
+	envKeys := make([]string, 0, len(pending.Environments))
+	for _, env := range pending.Environments {
+		envKeys = append(envKeys, env.Key)
+	}
+	fmt.Fprintf(w, "Account ID: %s\n", pending.AccountID)
+	fmt.Fprintf(w, "Project: %s\n", pending.ProjectKey)
+	fmt.Fprintf(w, "Environments: %s\n", strings.Join(envKeys, ", "))
+	fmt.Fprintf(w, "SDK key (test environment): %s\n", pending.SDKKey)
 	fmt.Fprintf(w, "Claim link: %s\n", pending.ClaimURL)
 	fmt.Fprintf(w, "Expires: %s\n", expires)
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "Warning: %s\n", warning)
 	fmt.Fprintf(w, "To claim the account, open the claim link or run: %s\n", claimCommand)
 	fmt.Fprintln(w, "Next step: run `ldcli setup` to add LaunchDarkly to your app.")
+}
+
+// pendingError gives the error for a failed pending-account request. The
+// request has no email address, so the rate-limit message names only the network.
+func pendingError(outputKind string, err error) error {
+	var apiErr *signup.APIError
+	if stderrors.As(err, &apiErr) {
+		switch {
+		case apiErr.StatusCode == http.StatusTooManyRequests:
+			message := "LaunchDarkly got too many requests for pending accounts from this network. Try again later."
+			extra := map[string]interface{}{"statusCode": apiErr.StatusCode}
+			if apiErr.RetryAfter != "" {
+				message = fmt.Sprintf("LaunchDarkly got too many requests for pending accounts from this network. Try again in %s seconds.", apiErr.RetryAfter)
+				extra["retryAfter"] = apiErr.RetryAfter
+			}
+			return NewError(outputKind, signup.CodeRateLimited, message, extra)
+		case apiErr.Code == signup.CodeServiceUnavailable || apiErr.StatusCode == http.StatusServiceUnavailable:
+			return NewError(outputKind, signup.CodeServiceUnavailable,
+				"LaunchDarkly cannot create a pending account now. Try again later, or run `ldcli signup --email <address>`.",
+				map[string]interface{}{"statusCode": apiErr.StatusCode})
+		}
+	}
+
+	return ClientError(outputKind, err, "")
 }
 
 // formatExpiry shows an RFC 3339 time in UTC. If the time is not RFC 3339, it shows the value as it is.

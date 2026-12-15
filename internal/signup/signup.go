@@ -32,6 +32,8 @@ const (
 	// The server created nothing. The response has a joinUrl. The code stays
 	// valid, so the CLI can send it again with newAccount.
 	OutcomeDomainMatch = "domain_match"
+	// OutcomeClaimed is the outcome of a claim verify request that claimed the account.
+	OutcomeClaimed = "claimed"
 )
 
 // Error codes that the routes can return. The CLI gives a next step for each one.
@@ -49,8 +51,12 @@ const (
 	CodeRateLimited = "rate_limited"
 	// CodeAlreadyClaimed means that somebody claimed the pending account already.
 	CodeAlreadyClaimed = "already_claimed"
-	// CodePendingExpired means that the pending account expired.
+	// CodePendingExpired (410) means that the pending account expired.
 	CodePendingExpired = "pending_account_expired"
+	// CodeUnauthorized (401) means that the token is not the token of a pending account.
+	CodeUnauthorized = "unauthorized"
+	// CodeServiceUnavailable (503) means that the server cannot create a pending account now.
+	CodeServiceUnavailable = "service_unavailable"
 )
 
 // IsTrialLimit reports whether code is a trial-limit code.
@@ -107,10 +113,14 @@ type PendingInput struct {
 // PendingAccount is the result of a pending-account request.
 type PendingAccount struct {
 	AccessToken string `json:"accessToken"`
-	SDKKey      string `json:"sdkKey"`
-	ClaimURL    string `json:"claimUrl"`
+	// SDKKey is the server-side SDK key of the test environment.
+	SDKKey   string `json:"sdkKey"`
+	ClaimURL string `json:"claimUrl"`
 	// ExpiresAt is an RFC 3339 time. LaunchDarkly deletes the account then unless somebody claims it.
-	ExpiresAt string `json:"expiresAt"`
+	ExpiresAt    string        `json:"expiresAt"`
+	AccountID    string        `json:"accountId"`
+	ProjectKey   string        `json:"projectKey"`
+	Environments []Environment `json:"environments"`
 }
 
 // ClaimStartInput is the body of the claim start request.

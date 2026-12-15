@@ -50,8 +50,13 @@ func DefaultDeps(trackerFn analytics.TrackerFn, client signup.Client) Deps {
 }
 
 // PromptForCode asks for the six-digit code on stderr and reads it from stdin.
-func PromptForCode(cmd *cobra.Command, stdin io.Reader, email string) (string, error) {
-	fmt.Fprintf(cmd.ErrOrStderr(), "LaunchDarkly sent a six-digit code to %s.\nEnter the code: ", email)
+// If note is not empty, the prompt shows it before it asks for the code.
+func PromptForCode(cmd *cobra.Command, stdin io.Reader, email, note string) (string, error) {
+	fmt.Fprintf(cmd.ErrOrStderr(), "LaunchDarkly sent a six-digit code to %s.\n", email)
+	if note != "" {
+		fmt.Fprintln(cmd.ErrOrStderr(), note)
+	}
+	fmt.Fprint(cmd.ErrOrStderr(), "Enter the code: ")
 	line, err := bufio.NewReader(stdin).ReadString('\n')
 	if err != nil && line == "" {
 		return "", errors.NewError("The command did not get a code.")

@@ -124,10 +124,13 @@ func TestSignupHelp(t *testing.T) {
 }
 
 var pendingAccount = signup.PendingAccount{
-	AccessToken: "api-pending",
-	SDKKey:      "sdk-123",
-	ClaimURL:    "https://app.example.com/claim/tok",
-	ExpiresAt:   "2026-12-22T10:00:00Z",
+	AccessToken:  "api-pending",
+	SDKKey:       "sdk-123",
+	ClaimURL:     "https://app.example.com/claim/tok",
+	ExpiresAt:    "2026-12-22T10:00:00Z",
+	AccountID:    "acct-9",
+	ProjectKey:   "default",
+	Environments: []signup.Environment{{Key: "test", Name: "Test", ClientSideID: "cs-test"}, {Key: "production", Name: "Production"}},
 }
 
 func TestSignupPending(t *testing.T) {
@@ -140,7 +143,10 @@ func TestSignupPending(t *testing.T) {
 		require.NoError(t, r.err)
 		assert.Equal(t, "api-pending", h.token)
 		assert.Contains(t, r.stdout, "LaunchDarkly created a pending account.")
-		assert.Contains(t, r.stdout, "SDK key: sdk-123")
+		assert.Contains(t, r.stdout, "Account ID: acct-9")
+		assert.Contains(t, r.stdout, "Project: default")
+		assert.Contains(t, r.stdout, "Environments: test, production")
+		assert.Contains(t, r.stdout, "SDK key (test environment): sdk-123")
 		assert.Contains(t, r.stdout, "Claim link: https://app.example.com/claim/tok")
 		assert.Contains(t, r.stdout, "Expires: 2026-12-22 10:00 UTC")
 		assert.Contains(t, r.stdout, "LaunchDarkly deletes this account on 2026-12-22 10:00 UTC unless somebody claims it.")
@@ -165,6 +171,9 @@ func TestSignupPending(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(r.stdout), &out))
 		assert.Equal(t, "pending", out["status"])
 		assert.Equal(t, "sdk-123", out["sdkKey"])
+		assert.Equal(t, "acct-9", out["accountId"])
+		assert.Equal(t, "default", out["projectKey"])
+		assert.Len(t, out["environments"], 2)
 		assert.Equal(t, "https://app.example.com/claim/tok", out["claimUrl"])
 		assert.Equal(t, "2026-12-22T10:00:00Z", out["expiresAt"])
 		assert.Equal(t, "ldcli claim --email <address>", out["nextCommand"])
@@ -217,7 +226,36 @@ func TestSignupPending(t *testing.T) {
 
 		r := h.run(t)
 
-		assert.ErrorContains(t, r.err, "too many signup requests")
+		assert.EqualError(t, r.err, "LaunchDarkly got too many requests for pending accounts from this network. Try again later.")
+		assert.NotContains(t, r.err.Error(), "email address")
+		assert.Empty(t, h.token)
+	})
+
+	t.Run("gives the Retry-After time of the rate limit", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("CreatePending", baseURI, mock.Anything).
+			Return(signup.PendingAccount{}, &signup.APIError{StatusCode: 429, Code: signup.CodeRateLimited, RetryAfter: "3600"}).Once()
+
+		r := h.run(t)
+
+		require.Error(t, r.err)
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(r.err.Error()), &out))
+		assert.Equal(t, "rate_limited", out["code"])
+		assert.Equal(t, "3600", out["retryAfter"])
+		assert.Contains(t, out["message"], "Try again in 3600 seconds.")
+	})
+
+	t.Run("explains a 503 service_unavailable", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("CreatePending", baseURI, mock.Anything).
+			Return(signup.PendingAccount{}, &signup.APIError{StatusCode: 503, Code: signup.CodeServiceUnavailable,
+				Message: "Pending accounts can't be created right now. Try again later."}).Once()
+
+		r := h.run(t)
+
+		assert.EqualError(t, r.err, "LaunchDarkly cannot create a pending account now. Try again later, or run `ldcli signup --email <address>`.")
 		assert.Empty(t, h.token)
 	})
 }

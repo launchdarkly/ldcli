@@ -222,7 +222,10 @@ func TestCreatePending(t *testing.T) {
 			"accessToken": "api-pending",
 			"sdkKey": "sdk-123",
 			"claimUrl": "https://app.example.com/claim/tok",
-			"expiresAt": "2026-12-22T10:00:00Z"
+			"expiresAt": "2026-12-22T10:00:00Z",
+			"accountId": "acct-9",
+			"projectKey": "default",
+			"environments": [{"key": "test", "name": "Test", "clientSideId": "cs-test"}]
 		}`)
 		c := signup.NewClient(resources.NewClient("test"))
 
@@ -233,10 +236,13 @@ func TestCreatePending(t *testing.T) {
 		assert.JSONEq(t, `{"deviceName":"laptop"}`, got.body)
 		assert.Empty(t, got.auth)
 		assert.Equal(t, signup.PendingAccount{
-			AccessToken: "api-pending",
-			SDKKey:      "sdk-123",
-			ClaimURL:    "https://app.example.com/claim/tok",
-			ExpiresAt:   "2026-12-22T10:00:00Z",
+			AccessToken:  "api-pending",
+			SDKKey:       "sdk-123",
+			ClaimURL:     "https://app.example.com/claim/tok",
+			ExpiresAt:    "2026-12-22T10:00:00Z",
+			AccountID:    "acct-9",
+			ProjectKey:   "default",
+			Environments: []signup.Environment{{Key: "test", Name: "Test", ClientSideID: "cs-test"}},
 		}, res)
 	})
 
@@ -303,6 +309,19 @@ func TestClaimVerify(t *testing.T) {
 		assert.JSONEq(t, `{"email":"dev@example.com","code":"123456","deviceName":"laptop"}`, got.body)
 		assert.Equal(t, "api-claimed", res.AccessToken)
 		assert.Equal(t, "https://app.example.com/reset/abc", res.PasswordResetURL)
+	})
+
+	t.Run("reads the outcome claimed", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusCreated, `{"outcome":"claimed","accessToken":"api-claimed","accountId":"acct-1",
+			"projectKey":"default","environments":[{"key":"test","name":"Test","clientSideId":"cs-test"}],
+			"passwordResetUrl":"https://app.example.com/forgot"}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		res, err := c.ClaimVerify(server.URL, "api-pending", signup.ClaimVerifyInput{Email: "dev@example.com", Code: "123456"})
+
+		require.NoError(t, err)
+		assert.Equal(t, "api-claimed", res.AccessToken)
+		assert.Equal(t, "https://app.example.com/forgot", res.PasswordResetURL)
 	})
 
 	t.Run("reads the outcome field of the signup verify shape", func(t *testing.T) {

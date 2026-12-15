@@ -133,7 +133,7 @@ To create a pending account, run `signup` with no flags:
 ldcli signup
 ```
 
-A pending account has no email address and is on the Developer plan. The command writes its access token to the configuration file. It shows an SDK key, a claim link, and an expiry date.
+A pending account has no email address and is on the Developer plan. The command writes its access token to the configuration file. It shows the account, the server-side SDK key of the `test` environment, a claim link, and an expiry date.
 
 LaunchDarkly deletes a pending account at the expiry date, 7 days after creation, unless somebody claims it. Then the SDK key stops working, and your app gets the default values in your code.
 
@@ -147,7 +147,9 @@ ldcli claim --email dev@example.com
 ldcli claim --email dev@example.com --code 123456
 ```
 
-Step 2 replaces the access token in the configuration file with a new token. The SDK keys do not change. You can also claim the account in your browser with the claim link. Then run `ldcli login` to get a new access token.
+Step 2 replaces the access token in the configuration file with a new token. The SDK keys do not change. You can also claim the account in your browser with the claim link. Then remove the old token with `ldcli config --unset access-token`, and run `ldcli login` to get a new access token.
+
+If your email address already has a LaunchDarkly account, step 1 sends a sign-in email and no code. Then claim the account in your browser with the claim link.
 
 If an access token is already set, `signup` stops and tells you to run `ldcli login`. If the server does not support signup from the terminal, `signup` opens the signup page in your browser.
 

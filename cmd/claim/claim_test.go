@@ -152,6 +152,8 @@ func TestClaimStart(t *testing.T) {
 		require.NoError(t, r.err)
 		assert.Contains(t, r.stdout, "Code sent.")
 		assert.Contains(t, r.stdout, "ldcli claim --email dev@example.com --code <code>")
+		assert.Contains(t, r.stdout, "If you do not get a code, this email address already has a LaunchDarkly account")
+		assert.Contains(t, r.stdout, "open the claim link")
 		assert.Empty(t, h.token)
 		h.client.AssertNotCalled(t, "ClaimVerify", mock.Anything, mock.Anything, mock.Anything)
 	})
@@ -164,7 +166,12 @@ func TestClaimStart(t *testing.T) {
 		r := h.run(t, "--email", email)
 
 		require.NoError(t, r.err)
-		assert.JSONEq(t, `{"status":"code_sent","email":"dev@example.com","nextCommand":"ldcli claim --email dev@example.com --code <code>"}`, r.stdout)
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(r.stdout), &out))
+		assert.Equal(t, "code_sent", out["status"])
+		assert.Equal(t, "ldcli claim --email dev@example.com --code <code>", out["nextCommand"])
+		assert.Contains(t, out["note"], "already has a LaunchDarkly account")
+		assert.Contains(t, out["note"], "claim link")
 	})
 
 	t.Run("asks for the code when stdin is a terminal", func(t *testing.T) {
@@ -178,6 +185,7 @@ func TestClaimStart(t *testing.T) {
 
 		require.NoError(t, r.err)
 		assert.Contains(t, r.stderr, "Enter the code:")
+		assert.Contains(t, r.stderr, "If you do not get a code")
 		assert.Equal(t, "api-claimed", h.token)
 		assert.Equal(t, []string{"CLI Claim Completed"}, h.events())
 	})
@@ -199,6 +207,7 @@ func TestClaimStart(t *testing.T) {
 		r := h.run(t, "--email", email)
 
 		assert.ErrorContains(t, r.err, "LaunchDarkly did not accept the access token.")
+		assert.ErrorContains(t, r.err, "ldcli config --unset access-token")
 	})
 }
 
@@ -311,3 +320,70 @@ func TestClaimVerify(t *testing.T) {
 }
 
 func intPtr(n int) *int { return &n }
+
+func TestClaimServerShapes(t *testing.T) {
+	t.Run("explains a 410 for an expired pending account at claim start", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimStart", baseURI, pendingToken, startInput()).
+			Return(&signup.APIError{StatusCode: 410, Code: signup.CodePendingExpired, Message: "This pending account has expired. Run ldcli signup to start again."}).Once()
+
+		r := h.run(t, "--email", email)
+
+		require.Error(t, r.err)
+		assert.Contains(t, r.err.Error(), "The pending account expired")
+		assert.Contains(t, r.err.Error(), "ldcli config --unset access-token")
+		assert.Contains(t, r.err.Error(), "ldcli signup --email <address>")
+	})
+
+	t.Run("reads a 410 with no code as expired", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("123456")).
+			Return(signup.Account{}, &signup.APIError{StatusCode: 410}).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		assert.ErrorContains(t, r.err, "The pending account expired")
+	})
+
+	t.Run("gives the trial-limit reason for a claim", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("123456")).
+			Return(signup.Account{}, &signup.APIError{StatusCode: 403, Code: signup.CodeTrialLimit,
+				Message: "This email address is already in the most trial accounts allowed. Run ldcli login to use an existing account."}).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		require.Error(t, r.err)
+		assert.Contains(t, r.err.Error(), "You did not claim the account.")
+		assert.Equal(t, 1, strings.Count(r.err.Error(), "ldcli login"))
+		assert.Empty(t, h.token)
+	})
+
+	t.Run("sends an SSO domain to the claim link", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimStart", baseURI, pendingToken, signup.ClaimStartInput{Email: "dev@ssoco.com", DeviceName: "laptop"}).
+			Return(&signup.APIError{StatusCode: 409, Code: signup.CodeSSOEnforced, Message: "Your team uses single sign-on (SSO)."}).Once()
+
+		r := h.run(t, "--email", "dev@ssoco.com")
+
+		require.Error(t, r.err)
+		assert.Contains(t, r.err.Error(), "sign in with SSO to claim the account")
+		assert.NotContains(t, r.err.Error(), "did not create an account")
+	})
+
+	t.Run("points to login after a claim in the browser", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("123456")).
+			Return(signup.Account{}, &signup.APIError{StatusCode: 409, Code: signup.CodeAlreadyClaimed, Message: "This account has already been claimed."}).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		require.Error(t, r.err)
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(r.err.Error()), &out))
+		assert.Equal(t, "already_claimed", out["code"])
+		assert.Contains(t, out["message"], "ldcli config --unset access-token")
+		assert.Contains(t, out["message"], "ldcli login")
+	})
+}

@@ -42,8 +42,12 @@ account in two steps:
 
 If stdin is a terminal, step 1 asks for the code and then does step 2.
 
+If the email address already has a LaunchDarkly account, step 1 sends a
+sign-in email and no code. Then claim the account in your browser.
+
 You can also claim the account in your browser with the claim link that
-ldcli signup showed. Then run ldcli login to get a new access token.`
+ldcli signup showed. Then remove the old token with
+ldcli config --unset access-token, and run ldcli login to get a new token.`
 
 func NewClaimCmd(analyticsTrackerFn analytics.TrackerFn, client signup.Client) *cobra.Command {
 	return newClaimCmd(signupcmd.DefaultDeps(analyticsTrackerFn, client))
@@ -100,7 +104,7 @@ func run(d signupcmd.Deps) func(*cobra.Command, []string) error {
 			if !d.StdinIsTerminal() {
 				return writeCodeSent(cmd, email, outputKind)
 			}
-			code, err = signupcmd.PromptForCode(cmd, d.Stdin, email)
+			code, err = signupcmd.PromptForCode(cmd, d.Stdin, email, noCodeNote)
 			if err != nil {
 				return err
 			}
@@ -145,15 +149,25 @@ func tokenOverride(cmd *cobra.Command) string {
 	return ""
 }
 
+// noCodeNote explains the email that a person with an existing account gets.
+// The server answers the same for that person, but it sends no code.
+const noCodeNote = "If you do not get a code, this email address already has a LaunchDarkly account, " +
+	"and LaunchDarkly sent a sign-in email instead. Then open the claim link that `ldcli signup` showed, " +
+	"and sign in to claim the account in your browser."
+
+// unsetTokenStep is the step before `ldcli signup` or `ldcli login`, which refuse while a token is set.
+const unsetTokenStep = "remove the old token with `ldcli config --unset access-token`"
+
 func writeCodeSent(cmd *cobra.Command, email, outputKind string) error {
 	next := fmt.Sprintf("ldcli claim --email %s --code <code>", email)
 	if outputKind == "json" {
-		signupcmd.WriteJSON(cmd, map[string]interface{}{"status": "code_sent", "email": email, "nextCommand": next})
+		signupcmd.WriteJSON(cmd, map[string]interface{}{"status": "code_sent", "email": email, "nextCommand": next, "note": noCodeNote})
 		return nil
 	}
 
 	fmt.Fprintf(cmd.OutOrStdout(), "Code sent. LaunchDarkly sent a six-digit code to %s.\n", email)
 	fmt.Fprintf(cmd.OutOrStdout(), "To claim the account, run: %s\n", next)
+	fmt.Fprintln(cmd.OutOrStdout(), noCodeNote)
 
 	return nil
 }
@@ -169,23 +183,39 @@ func claimError(outputKind string, err error, newCodeCommand string) error {
 
 	var apiErr *signup.APIError
 	if stderrors.As(err, &apiErr) {
+		extra := map[string]interface{}{"statusCode": apiErr.StatusCode}
 		switch {
-		case apiErr.Code == signup.CodeAlreadyClaimed:
-			return signupcmd.NewError(outputKind, apiErr.Code,
-				"Somebody claimed this account already. If it was you, run `ldcli login`.",
-				nil)
-		case apiErr.Code == signup.CodePendingExpired:
-			return signupcmd.NewError(outputKind, apiErr.Code,
-				"The pending account expired, and LaunchDarkly deleted it. Run `ldcli signup --email <address>` to create an account.",
-				nil)
+		case apiErr.Code == signup.CodeAlreadyClaimed || (apiErr.StatusCode == http.StatusConflict && apiErr.Code == ""):
+			return signupcmd.NewError(outputKind, signup.CodeAlreadyClaimed,
+				"Somebody claimed this account already. If it was you, "+unsetTokenStep+", then run `ldcli login`.",
+				extra)
+		case apiErr.Code == signup.CodePendingExpired || apiErr.StatusCode == http.StatusGone:
+			return signupcmd.NewError(outputKind, signup.CodePendingExpired,
+				"The pending account expired, and LaunchDarkly deleted it. To create an account, "+unsetTokenStep+
+					", then run `ldcli signup --email <address>`.",
+				extra)
 		case apiErr.StatusCode == http.StatusUnauthorized:
-			return signupcmd.NewError(outputKind, "unauthorized",
-				"LaunchDarkly did not accept the access token. The token is not for a pending account, or somebody claimed the account, or it expired.",
-				map[string]interface{}{"statusCode": apiErr.StatusCode})
-		case apiErr.StatusCode == http.StatusForbidden && !signup.IsTrialLimit(apiErr.Code):
+			return signupcmd.NewError(outputKind, signup.CodeUnauthorized,
+				"LaunchDarkly did not accept the access token. The token is not for a pending account, "+
+					"or the account was claimed in the browser. If you claimed it, "+unsetTokenStep+", then run `ldcli login`.",
+				extra)
+		case signup.IsTrialLimit(apiErr.Code):
+			reason := apiErr.Message
+			if reason == "" {
+				reason = "This email address has too many trial accounts."
+			}
+			message := reason + " You did not claim the account."
+			if !strings.Contains(reason, "ldcli login") {
+				message += " Run `ldcli login` to use an existing account."
+			}
+			return signupcmd.NewError(outputKind, apiErr.Code, message, extra)
+		case apiErr.Code == signup.CodeSSOEnforced:
+			return signupcmd.NewError(outputKind, apiErr.Code,
+				"Your team uses single sign-on (SSO). Open the claim link that `ldcli signup` showed, and sign in with SSO to claim the account.",
+				extra)
+		case apiErr.StatusCode == http.StatusForbidden:
 			// Not a signup, so the signup message for a 403 does not apply.
-			return signupcmd.NewError(outputKind, apiErr.Code, apiErr.Error(),
-				map[string]interface{}{"statusCode": apiErr.StatusCode})
+			return signupcmd.NewError(outputKind, apiErr.Code, apiErr.Error(), extra)
 		}
 	}
 
