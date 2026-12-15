@@ -128,7 +128,7 @@ func TestVerify(t *testing.T) {
 	})
 
 	t.Run("returns an APIError for the trial limit", func(t *testing.T) {
-		server, _ := newServer(t, http.StatusForbidden, `{"code":"trial_account_limit","message":"This email address is already in the most trial accounts allowed. Run ldcli login to use an existing account."}`)
+		server, _ := newServer(t, http.StatusForbidden, `{"code":"trial_limit_reached","message":"This email address is already in the most trial accounts allowed. Run ldcli login to use an existing account."}`)
 		c := signup.NewClient(resources.NewClient("test"))
 
 		_, err := c.Verify(server.URL, input)
@@ -137,6 +137,18 @@ func TestVerify(t *testing.T) {
 		require.ErrorAs(t, err, &apiErr)
 		assert.Equal(t, signup.CodeTrialLimit, apiErr.Code)
 		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+	})
+
+	t.Run("returns an APIError for an existing account", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusConflict, `{"code":"account_exists","message":"This email address already has a LaunchDarkly account. Run ldcli login to use it."}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		_, err := c.Verify(server.URL, input)
+
+		var apiErr *signup.APIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, signup.CodeAccountExists, apiErr.Code)
+		assert.Equal(t, http.StatusConflict, apiErr.StatusCode)
 	})
 
 	t.Run("returns the attempts left for a wrong code", func(t *testing.T) {
@@ -200,4 +212,11 @@ func TestVerify(t *testing.T) {
 
 		assert.ErrorContains(t, err, "no access token")
 	})
+}
+
+func TestIsTrialLimit(t *testing.T) {
+	assert.True(t, signup.IsTrialLimit("trial_limit_reached"))
+	assert.True(t, signup.IsTrialLimit("trial_account_limit"))
+	assert.False(t, signup.IsTrialLimit("forbidden"))
+	assert.False(t, signup.IsTrialLimit(""))
 }
