@@ -611,6 +611,51 @@ func TestSignupVerify(t *testing.T) {
 		assert.NotContains(t, out, "attemptsRemaining")
 	})
 
+	t.Run("reads the code of a verify-code error", func(t *testing.T) {
+		tests := map[string]struct {
+			code     string
+			attempts *int
+			wantNext bool
+		}{
+			"invalid_code with attempts left": {code: signup.CodeInvalidCode, attempts: intPtr(2)},
+			"invalid_code with no attempts":   {code: signup.CodeInvalidCode, attempts: intPtr(0), wantNext: true},
+			"code_expired":                    {code: signup.CodeCodeExpired, wantNext: true},
+			"max_attempts with attempts left": {code: signup.CodeMaxAttempts, attempts: intPtr(1), wantNext: true},
+		}
+		for name, tt := range tests {
+			t.Run(name, func(t *testing.T) {
+				h := newHarness(t)
+				h.output = "json"
+				h.client.On("Verify", baseURI, verifyInput("000000", false)).
+					Return(signup.VerifyResult{}, &signup.APIError{StatusCode: 400, Code: tt.code, Message: "Server message.", AttemptsRemaining: tt.attempts}).Once()
+
+				r := h.run(t, "--email", email, "--code", "000000")
+
+				require.Error(t, r.err)
+				var out map[string]interface{}
+				require.NoError(t, json.Unmarshal([]byte(r.err.Error()), &out))
+				assert.Equal(t, tt.code, out["code"])
+				if tt.wantNext {
+					assert.Equal(t, "ldcli signup --email dev@example.com", out["nextCommand"])
+					assert.NotContains(t, out["message"], "Attempts left")
+				} else {
+					assert.NotContains(t, out, "nextCommand")
+					assert.Contains(t, out["message"], "Attempts left: 2.")
+				}
+			})
+		}
+	})
+
+	t.Run("does not treat another 400 code as a code error", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("Verify", baseURI, verifyInput("abc", false)).
+			Return(signup.VerifyResult{}, &signup.APIError{StatusCode: 400, Code: "invalid_request", Message: "Code must be a 6-digit number"}).Once()
+
+		r := h.run(t, "--email", email, "--code", "abc")
+
+		assert.EqualError(t, r.err, "Code must be a 6-digit number (code: invalid_request)")
+	})
+
 	t.Run("explains the IP lockout", func(t *testing.T) {
 		h := newHarness(t)
 		h.client.On("Verify", baseURI, verifyInput("123456", false)).

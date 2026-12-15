@@ -43,6 +43,12 @@ const (
 	// CodeTrialLimitOld is the code that the first version of gonfalon #85082 sent
 	// for the trial limit. IsTrialLimit accepts it too.
 	CodeTrialLimitOld = "trial_account_limit"
+	// CodeInvalidCode (400) means that the code is wrong. The body also has attemptsRemaining.
+	CodeInvalidCode = "invalid_code"
+	// CodeCodeExpired (400) means that the code expired.
+	CodeCodeExpired = "code_expired"
+	// CodeMaxAttempts (400) means that the person used all the attempts for this code.
+	CodeMaxAttempts = "max_attempts"
 	// CodeAccountExists (409) means that the email address already has an account.
 	CodeAccountExists = "account_exists"
 	// CodeSSOEnforced (409) means that the email domain belongs to a team that uses SSO.
@@ -62,6 +68,12 @@ const (
 // IsTrialLimit reports whether code is a trial-limit code.
 func IsTrialLimit(code string) bool {
 	return code == CodeTrialLimit || code == CodeTrialLimitOld
+}
+
+// IsCodeError returns true for the codes of a verify-code 400 response.
+// Older servers send no code for these errors.
+func IsCodeError(code string) bool {
+	return code == CodeInvalidCode || code == CodeCodeExpired || code == CodeMaxAttempts
 }
 
 // ErrNotAvailable means that the server does not have the CLI signup routes,
@@ -139,7 +151,8 @@ type ClaimVerifyInput struct {
 // APIError is an error response from a CLI signup route.
 type APIError struct {
 	StatusCode int
-	// Code is empty for the code errors of the verify route, for example a wrong code.
+	// Code can be empty for the code errors of the verify route, for example a
+	// wrong code. Newer servers send invalid_code, code_expired or max_attempts.
 	Code    string
 	Message string
 	// AttemptsRemaining is set for a wrong code and for too many attempts.

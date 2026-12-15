@@ -47,6 +47,35 @@ func TestSignupThroughRoot_WritesTokenToConfigFile(t *testing.T) {
 	conf, err := config.New(filepath.Join(dir, "ldcli", "config.yml"), os.ReadFile)
 	require.NoError(t, err)
 	assert.Equal(t, "api-secret", conf.AccessToken)
+	assert.Empty(t, conf.BaseURI)
+	client.AssertExpectations(t)
+}
+
+func TestSignupThroughRoot_WritesBaseURIToConfigFile(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+
+	client := &signup.MockClient{}
+	client.On("Verify", "http://localhost:8090", mock.Anything).Return(signup.VerifyResult{Account: &signup.Account{
+		AccessToken: "api-secret",
+		AccountID:   "acct-1",
+		ProjectKey:  "default",
+	}}, nil).Once()
+
+	_, err := cmd.CallCmd(
+		t,
+		cmd.APIClients{SignupClient: client},
+		analytics.NoopClientFn{}.Tracker(),
+		[]string{"signup", "--email", "dev@example.com", "--code", "123456", "--base-uri", "http://localhost:8090"},
+	)
+
+	require.NoError(t, err)
+	conf, err := config.New(filepath.Join(dir, "ldcli", "config.yml"), os.ReadFile)
+	require.NoError(t, err)
+	assert.Equal(t, "api-secret", conf.AccessToken)
+	assert.Equal(t, "http://localhost:8090", conf.BaseURI)
 	client.AssertExpectations(t)
 }
 
