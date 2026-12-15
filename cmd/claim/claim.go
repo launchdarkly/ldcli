@@ -95,7 +95,7 @@ func run(d signupcmd.Deps) func(*cobra.Command, []string) error {
 		if code == "" {
 			err := d.Client.ClaimStart(baseURI, token, signup.ClaimStartInput{Email: email, DeviceName: d.DeviceName()})
 			if err != nil {
-				return claimError(outputKind, err)
+				return claimError(outputKind, err, "")
 			}
 			if !d.StdinIsTerminal() {
 				return writeCodeSent(cmd, email, outputKind)
@@ -112,7 +112,7 @@ func run(d signupcmd.Deps) func(*cobra.Command, []string) error {
 			DeviceName: d.DeviceName(),
 		})
 		if err != nil {
-			return claimError(outputKind, err)
+			return claimError(outputKind, err, fmt.Sprintf("ldcli claim --email %s", email))
 		}
 
 		if err := d.WriteToken(account.AccessToken); err != nil {
@@ -159,7 +159,8 @@ func writeCodeSent(cmd *cobra.Command, email, outputKind string) error {
 }
 
 // claimError gives a next step for the claim errors that the command knows.
-func claimError(outputKind string, err error) error {
+// newCodeCommand is the command that sends a new code, or "" for claim start.
+func claimError(outputKind string, err error, newCodeCommand string) error {
 	if stderrors.Is(err, signup.ErrNotAvailable) {
 		return signupcmd.NewError(outputKind, "not_available",
 			"Claim from the terminal is not available on this server. Open the claim link that `ldcli signup` showed.",
@@ -181,8 +182,12 @@ func claimError(outputKind string, err error) error {
 			return signupcmd.NewError(outputKind, "unauthorized",
 				"LaunchDarkly did not accept the access token. The token is not for a pending account, or somebody claimed the account, or it expired.",
 				map[string]interface{}{"statusCode": apiErr.StatusCode})
+		case apiErr.StatusCode == http.StatusForbidden && apiErr.Code != signup.CodeTrialLimit:
+			// Not a signup, so the signup message for a 403 does not apply.
+			return signupcmd.NewError(outputKind, apiErr.Code, apiErr.Error(),
+				map[string]interface{}{"statusCode": apiErr.StatusCode})
 		}
 	}
 
-	return signupcmd.ClientError(outputKind, err)
+	return signupcmd.ClientError(outputKind, err, newCodeCommand)
 }

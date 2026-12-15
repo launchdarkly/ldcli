@@ -142,7 +142,7 @@ func createPending(cmd *cobra.Command, d Deps, outputKind string) error {
 		return openSignupPage(cmd, d, outputKind)
 	}
 	if err != nil {
-		return ClientError(outputKind, err)
+		return ClientError(outputKind, err, "")
 	}
 
 	if err := d.WriteToken(pending.AccessToken); err != nil {
@@ -167,7 +167,7 @@ func start(cmd *cobra.Command, d Deps, email, outputKind string) (bool, error) {
 		return false, openSignupPage(cmd, d, outputKind)
 	}
 	if err != nil {
-		return false, ClientError(outputKind, err)
+		return false, ClientError(outputKind, err, "")
 	}
 
 	SendEvent(d, "", func(t analytics.Tracker) { t.SendSignupStartedEvent(methodEmailCode) })
@@ -189,12 +189,12 @@ func verify(cmd *cobra.Command, d Deps, email, code string, newAccount bool, out
 			nil)
 	}
 	if err != nil {
-		return ClientError(outputKind, err)
+		return ClientError(outputKind, err, fmt.Sprintf("ldcli signup --email %s", email))
 	}
 
 	if res.Account == nil {
 		rerun := fmt.Sprintf("ldcli signup --email %s --code %s --new-account", email, code)
-		return NewError(outputKind, signup.CodeDomainMatch,
+		return NewError(outputKind, signup.OutcomeDomainMatch,
 			fmt.Sprintf("An account for your email domain already exists, so LaunchDarkly did not create an account.\n"+
 				"To join the existing account, open %s\n"+
 				"To create a new account, run: %s", res.JoinURL, rerun),

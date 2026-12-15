@@ -278,14 +278,36 @@ func TestClaimVerify(t *testing.T) {
 		assert.Contains(t, out["message"], "expired")
 	})
 
-	t.Run("shows the server error for a wrong code", func(t *testing.T) {
+	t.Run("shows the attempts left for a wrong code", func(t *testing.T) {
 		h := newHarness(t)
 		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("000000")).
-			Return(signup.Account{}, &signup.APIError{StatusCode: 400, Code: "invalid_code", Message: "The code is not correct."}).Once()
+			Return(signup.Account{}, &signup.APIError{StatusCode: 400, Message: "Invalid verification code.", AttemptsRemaining: intPtr(2)}).Once()
 
 		r := h.run(t, "--email", email, "--code", "000000")
 
-		assert.EqualError(t, r.err, "The code is not correct. (code: invalid_code)")
+		assert.EqualError(t, r.err, "Invalid verification code. Attempts left: 2.")
 		assert.Empty(t, h.events())
 	})
+
+	t.Run("tells the user to get a new claim code for an expired code", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("123456")).
+			Return(signup.Account{}, &signup.APIError{StatusCode: 400, Message: "Verification code has expired. Please request a new code."}).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		assert.EqualError(t, r.err, "Verification code has expired. Please request a new code. To get a new code, run: ldcli claim --email dev@example.com")
+	})
+
+	t.Run("shows the server message for a 403", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimStart", baseURI, pendingToken, startInput()).
+			Return(&signup.APIError{StatusCode: 403, Code: "forbidden", Message: "You do not have permission to perform this operation"}).Once()
+
+		r := h.run(t, "--email", email)
+
+		assert.EqualError(t, r.err, "You do not have permission to perform this operation")
+	})
 }
+
+func intPtr(n int) *int { return &n }

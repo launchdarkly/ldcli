@@ -6,6 +6,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 
@@ -105,33 +106,76 @@ func WriteTokenError(what string, account signup.Account, err error) error {
 }
 
 // ClientError turns an error from the signup client into the command error. It
-// gives a next step for the errors that the commands know.
-func ClientError(outputKind string, err error) error {
+// gives a next step for the errors that the commands know. newCodeCommand is
+// the command that sends a new code. It is empty for a request that sends no code.
+func ClientError(outputKind string, err error, newCodeCommand string) error {
 	var apiErr *signup.APIError
 	if !stderrors.As(err, &apiErr) {
 		return NewError(outputKind, "", err.Error(), nil)
 	}
+	code := apiErr.Code
 
-	switch apiErr.Code {
-	case signup.CodeTrialLimit:
+	switch {
+	case code == signup.CodeTrialLimit:
 		reason := apiErr.Message
 		if reason == "" {
 			reason = "This email address has too many trial accounts."
 		}
-		return NewError(outputKind, apiErr.Code,
-			reason+" LaunchDarkly did not create an account. Run `ldcli login` to use an existing account.",
+		message := reason + " LaunchDarkly did not create an account."
+		if !strings.Contains(reason, "ldcli login") {
+			message += " Run `ldcli login` to use an existing account."
+		}
+		return NewError(outputKind, code, message, nil)
+
+	case code == signup.CodeSSOEnforced:
+		return NewError(outputKind, code,
+			"Your team uses single sign-on (SSO), so LaunchDarkly did not create an account. "+
+				"Sign in to your team's account with SSO in the browser, then run `ldcli login`.",
 			nil)
-	case signup.CodeAccountExists:
-		return NewError(outputKind, apiErr.Code,
-			"This email address already has a LaunchDarkly account. Run `ldcli login` to use it.",
-			nil)
+
+	case apiErr.StatusCode == http.StatusTooManyRequests:
+		if code == "" {
+			code = signup.CodeRateLimited
+		}
+		message := "LaunchDarkly got too many signup requests from this network or for this email address. Try again later."
+		extra := map[string]interface{}{"statusCode": apiErr.StatusCode}
+		if apiErr.RetryAfter != "" {
+			message = fmt.Sprintf("LaunchDarkly got too many signup requests from this network or for this email address. Try again in %s seconds.", apiErr.RetryAfter)
+			extra["retryAfter"] = apiErr.RetryAfter
+		}
+		return NewError(outputKind, code, message, extra)
+
+	case apiErr.StatusCode == http.StatusForbidden:
+		return NewError(outputKind, code,
+			"LaunchDarkly does not accept new signups now, so the command did not sign you up.",
+			map[string]interface{}{"statusCode": apiErr.StatusCode})
+
+	case apiErr.StatusCode == http.StatusConflict:
+		return NewError(outputKind, code,
+			strings.TrimSuffix(apiErr.Error(), ".")+". LaunchDarkly did not create an account. Run `ldcli login` to use an existing account.",
+			map[string]interface{}{"statusCode": apiErr.StatusCode})
+
+	case apiErr.StatusCode == http.StatusBadRequest && code == "" && newCodeCommand != "":
+		// A code error from a verify route: wrong, expired, or too many attempts.
+		message := apiErr.Error()
+		extra := map[string]interface{}{"statusCode": apiErr.StatusCode}
+		if apiErr.AttemptsRemaining != nil {
+			extra["attemptsRemaining"] = *apiErr.AttemptsRemaining
+		}
+		if apiErr.AttemptsRemaining != nil && *apiErr.AttemptsRemaining > 0 {
+			message += fmt.Sprintf(" Attempts left: %d.", *apiErr.AttemptsRemaining)
+		} else {
+			message += " To get a new code, run: " + newCodeCommand
+			extra["nextCommand"] = newCodeCommand
+		}
+		return NewError(outputKind, "invalid_code", message, extra)
 	}
 
 	message := apiErr.Error()
-	if outputKind != "json" && apiErr.Code != "" {
-		message = fmt.Sprintf("%s (code: %s)", message, apiErr.Code)
+	if outputKind != "json" && code != "" {
+		message = fmt.Sprintf("%s (code: %s)", message, code)
 	}
-	return NewError(outputKind, apiErr.Code, message, map[string]interface{}{"statusCode": apiErr.StatusCode})
+	return NewError(outputKind, code, message, map[string]interface{}{"statusCode": apiErr.StatusCode})
 }
 
 // NewError makes an error that the root command prints. For JSON output
