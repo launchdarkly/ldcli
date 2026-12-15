@@ -2668,3 +2668,128 @@ const top = client.chat.completions.create({ model: "gpt-5", messages: [{ role: 
 	}
 	assert.Equal(t, []string{"top"}, contents, "every local form of the name hides the module client")
 }
+
+// A value that sync cannot read records the constants that it reads, by the
+// file and the span of their literals. An alias of an import and a static
+// field of a class resolve as a plain use does. A name inside a string
+// literal is text, not a read.
+func TestTypeScriptExpressionRecordsTheConstantsThatItReads(t *testing.T) {
+	bundle := adapter.SourceBundle{
+		Primary: adapter.Document{Path: "app/agents.ts", Data: []byte(
+			"import { Agent } from \"@openai/agents\";\n" +
+				"import { TONE as T } from \"./prompts\";\n" +
+				"const PROMPT = \"Sort the request.\";\n" +
+				"class Prompts { static system = \"System.\"; }\n" +
+				"export const joined = new Agent({ name: \"A\", instructions: `${PROMPT} ${T} ${Prompts.system}` });\n" +
+				"export const mention = new Agent({ name: \"B\", instructions: load(\"PROMPT\") });\n")},
+		Dependencies: map[string]adapter.Document{
+			"app/prompts.ts": {Path: "app/prompts.ts", Data: []byte("export const TONE = \"Kind.\";\n")},
+		},
+	}
+	root, err := adapter.Parse(bundle, "typescript")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	prompt := resolve(`constants[id="PROMPT"]`)
+	system := resolve(`constants[id="Prompts.static.system"]`)
+
+	assert.Equal(t, []adapter.ConstantReference{
+		{Start: prompt.Start, End: prompt.End},
+		{File: "app/prompts.ts", Start: 20, End: 27},
+		{Start: system.Start, End: system.End},
+	}, resolve(`agents[id="joined"].instructions`).References, "the template reads the module constant, the aliased import, and the class field")
+	assert.Empty(t, resolve(`agents[id="mention"].instructions`).References, "a name inside a string literal is not a read")
+}
+
+// A member chain in a template reads a constant as a plain read of the
+// chain does: values.PROMPT reads an export of a namespace import, and
+// values.CONFIG reads an object export, so a change below it compares.
+func TestTypeScriptNamespaceMembersRecordTheConstantsThatTheyRead(t *testing.T) {
+	bundle := adapter.SourceBundle{
+		Primary: adapter.Document{Path: "app/agents.ts", Data: []byte(
+			"import { Agent } from \"@openai/agents\";\n" +
+				"import * as values from \"./prompts\";\n" +
+				"export const a = new Agent({ name: \"A\", instructions: `${values.PROMPT} Be brief.` });\n" +
+				"export const b = new Agent({ name: \"B\", instructions: `${values.CONFIG.instructions} Be brief.` });\n")},
+		Dependencies: map[string]adapter.Document{
+			"app/prompts.ts": {Path: "app/prompts.ts", Data: []byte(
+				"export const PROMPT = \"Sort.\";\n" +
+					"export const CONFIG = { instructions: \"Help.\" };\n")},
+		},
+	}
+	root, err := adapter.Parse(bundle, "typescript")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+
+	assert.Contains(t, resolve(`agents[id="a"].instructions`).References,
+		adapter.ConstantReference{File: "app/prompts.ts", Start: 22, End: 29}, "the chain reads the export of the namespace import")
+	assert.Contains(t, resolve(`agents[id="b"].instructions`).References,
+		adapter.ConstantReference{File: "app/prompts.ts", Start: 53, End: 78}, "the chain reads the object export")
+}
+
+// A parameter or a local variable named like a class hides the class in its
+// function, so a chain on the name reads no class field there. The chain at
+// module level still reads the field.
+func TestTypeScriptClassFieldChainsRespectLocalNames(t *testing.T) {
+	document := adapter.Document{Path: "app/agents.ts", Data: []byte(
+		"import { Agent } from \"@openai/agents\";\n" +
+			"class Prompts { static system = \"System.\"; }\n" +
+			"export const a = new Agent({ name: \"A\", instructions: `${Prompts.system} Be brief.` });\n" +
+			"function make(Prompts: unknown) { return new Agent({ name: \"M\", instructions: `${Prompts.system} Be brief.` }); }\n" +
+			"function build() { const Prompts = load(); return new Agent({ name: \"L\", instructions: `${Prompts.system} Be brief.` }); }\n")}
+	root, err := adapter.ParseDocument(document, "typescript")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	system := resolve(`constants[id="Prompts.static.system"]`)
+
+	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
+		resolve(`agents[id="a"].instructions`).References, "the chain at module level reads the class field")
+	assert.Empty(t, resolve(`agents[name="M"].instructions`).References, "a parameter hides the class")
+	assert.Empty(t, resolve(`agents[name="L"].instructions`).References, "a local variable hides the class")
+}
+
+// A class in a nested block is recorded under a block id. A chain on its
+// name inside the block still reaches its own static field, while a
+// variable of the same name in another block still hides the class.
+func TestTypeScriptBlockScopedClassReachesItsOwnStaticField(t *testing.T) {
+	document := adapter.Document{Path: "app/agents.ts", Data: []byte(
+		"import { Agent } from \"@openai/agents\";\n" +
+			"export function build(flag: boolean) {\n" +
+			"  if (flag) {\n" +
+			"    class Prompts { static system = \"System.\"; }\n" +
+			"    return new Agent({ name: \"A\", instructions: `${Prompts.system} Be brief.` });\n" +
+			"  }\n" +
+			"  return null;\n" +
+			"}\n" +
+			"export function other(flag: boolean) {\n" +
+			"  class Prompts { static system = \"Other.\"; }\n" +
+			"  if (flag) {\n" +
+			"    const Prompts = load();\n" +
+			"    return new Agent({ name: \"B\", instructions: `${Prompts.system} Be brief.` });\n" +
+			"  }\n" +
+			"  return null;\n" +
+			"}\n")}
+	root, err := adapter.ParseDocument(document, "typescript")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	system := resolve(`constants[id="build.Prompts.static.system"]`)
+
+	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
+		resolve(`agents[name="A"].instructions`).References, "the block that declares the class reads its field")
+	assert.Empty(t, resolve(`agents[name="B"].instructions`).References, "a variable of the name in a block hides the class")
+}

@@ -43,7 +43,8 @@ func TestStringCodecsHandleSupportedEscapes(t *testing.T) {
 }
 
 func TestStringCodecsPreserveQuotesControlsAndMultilineText(t *testing.T) {
-	assert.Equal(t, "\"\"\"line\n\\\"\\\"\\\"end\"\"\"", string(EncodePythonString("line\n\"\"\"end", `"""`)))
+	assert.Equal(t, "\"\"\"line\n\\\"\"\"end\"\"\"", string(EncodePythonString("line\n\"\"\"end", `"""`)),
+		"only the first quote of a run of three is escaped")
 	encoded, err := EncodeJSString("line\n\t\r\x01\"", '"')
 	require.NoError(t, err)
 	assert.Equal(t, `"line\n\t\r\u0001\""`, string(encoded))
@@ -211,4 +212,14 @@ func TestLocateConstantsMakesTheValuesOfAReadOnlyDependencyReadOnly(t *testing.T
 	assert.Equal(t, "app/schema_pb2.py is generated, vendored, or minified, so sync does not write it", generated["TEXT"].Reason)
 	assert.Equal(t, adapter.CapabilityReadOnly, generated["ITEMS"].Items[0].Capability, "every value below the constant is read-only too")
 	assert.Nil(t, generated["GONE"], "a reassigned name stays unresolved")
+}
+
+// A value with a line break goes into a triple-quoted string, and quotes
+// inside triple quotes stay as they are unless they would close the string.
+func TestEncodePythonStringUsesTripleQuotesForMultiLineValues(t *testing.T) {
+	assert.Equal(t, "\"\"\"one\ntwo\"\"\"", string(EncodePythonString("one\ntwo", `"`)))
+	assert.Equal(t, "'''one\ntwo'''", string(EncodePythonString("one\ntwo", `'`)))
+	assert.Equal(t, `"one two"`, string(EncodePythonString("one two", `"`)), "a single line keeps its quote")
+	assert.Equal(t, "\"\"\"say \"hi\"\nnext\"\"\"", string(EncodePythonString("say \"hi\"\nnext", `"`)), "a quote inside needs no escape")
+	assert.Equal(t, "\"\"\"line\nends with \\\"\"\"\"", string(EncodePythonString("line\nends with \"", `"`)), "a quote before the closing quotes is escaped")
 }

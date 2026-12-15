@@ -34,6 +34,34 @@ type Node struct {
 	Reason     string
 	Code       syncdomain.ErrorCode
 	Encode     func(any) ([]byte, error)
+	// References lists the constants that a read-only expression reads,
+	// such as the names in an f-string, a sum, or a call, so that a change
+	// of one of them counts as a change of the expression.
+	References []ConstantReference
+}
+
+// ConstantReference names a constant that an expression reads: the file and
+// the byte span of the literal that holds the value of the constant. An
+// empty File is the file of the expression.
+type ConstantReference struct {
+	File  string
+	Start int
+	End   int
+}
+
+// ReferenceTo returns the reference of a resolved constant, or false when
+// the node is nil or has no span.
+func ReferenceTo(constant *Node) (ConstantReference, bool) {
+	if constant == nil || constant.End <= constant.Start {
+		return ConstantReference{}, false
+	}
+	return ConstantReference{File: constant.File, Start: constant.Start, End: constant.End}, true
+}
+
+// Expression reports whether a node is a value that sync cannot read and
+// that has no readable parts: no value, no fields, and no items.
+func (node *Node) Expression() bool {
+	return node != nil && node.Value == nil && len(node.Fields) == 0 && len(node.Items) == 0 && node.Reason != ""
 }
 
 // PositionalIDReason marks the id of a resource that has no name of its own,

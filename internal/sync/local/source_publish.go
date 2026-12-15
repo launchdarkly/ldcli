@@ -2,6 +2,7 @@ package local
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -106,7 +107,14 @@ func (store Store) prepareSourceReplacements(replacements []SourceReplacement) (
 	if err := verifyTargetProjections(after, replacements); err != nil {
 		return nil, err
 	}
-	if err := store.verifyOtherBindings(before, after, updated, replacements); err != nil {
+	bindings, err := store.sourceBindings()
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyOtherBindings(before, after, updated, replacements, bindings); err != nil {
+		return nil, err
+	}
+	if err := verifyUnlinkedResources(before, after, updated, replacements, bindings); err != nil {
 		return nil, err
 	}
 
@@ -303,18 +311,15 @@ func withSortedRelationships(projection syncdomain.Projection) syncdomain.Projec
 
 // verifyOtherBindings proves that no other descriptor that reads an edited
 // file sees a different projection after the edits.
-func (store Store) verifyOtherBindings(
+func verifyOtherBindings(
 	before, after *sourceSnapshot,
 	updated map[string]syncadapter.Document,
 	replacements []SourceReplacement,
+	bindings []sourceBinding,
 ) error {
 	targets := make(map[syncdomain.ResourceID]struct{}, len(replacements))
 	for _, replacement := range replacements {
 		targets[replacement.ID] = struct{}{}
-	}
-	bindings, err := store.sourceBindings()
-	if err != nil {
-		return err
 	}
 	for _, binding := range bindings {
 		if _, target := targets[binding.id]; target {
@@ -349,6 +354,357 @@ func (store Store) verifyOtherBindings(
 		}
 	}
 	return nil
+}
+
+// verifyUnlinkedResources proves that no agent, prompt, or tool that reads
+// an edited code file changes with the edit unless a replacement targets it.
+// A pull into a module constant that two agents share would change the agent
+// that nobody linked, and no descriptor would catch that, so the write stops
+// and names the agent. The check reads each edited file, and each file of a
+// replacement or a descriptor that imports an edited file, with its imports,
+// so that a constant in an edited module reaches the agents that import it.
+func verifyUnlinkedResources(
+	before, after *sourceSnapshot,
+	updated map[string]syncadapter.Document,
+	replacements []SourceReplacement,
+	bindings []sourceBinding,
+) error {
+	checks := make(map[string]Reference, len(updated))
+	for key, document := range updated {
+		if reference, ok := codeReference(document.Path, ""); ok {
+			checks[key] = reference
+		}
+	}
+	importers := make([]Reference, 0, len(replacements)+len(bindings))
+	for _, replacement := range replacements {
+		importers = append(importers, replacement.Reference)
+	}
+	for _, binding := range bindings {
+		importers = append(importers, binding.reference)
+	}
+	for _, importer := range importers {
+		reference, ok := codeReference(importer.File, importer.Format)
+		if !ok {
+			continue
+		}
+		key, err := before.key(reference.File)
+		if err != nil {
+			continue
+		}
+		if _, checked := checks[key]; checked {
+			continue
+		}
+		bundle, err := before.bundle(reference)
+		if err != nil {
+			continue
+		}
+		if _, touches := before.touchedFile(bundle, updated); touches {
+			checks[key] = reference
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(checks)) {
+		reference := checks[key]
+		previous, err := viewSourceFile(before, reference)
+		if err != nil {
+			continue
+		}
+		next, err := viewSourceFile(after, reference)
+		if err != nil {
+			continue
+		}
+		// A resource that a replacement writes changes by design. A
+		// resource that a descriptor links has verifyOtherBindings to
+		// guard its mapped fields, and its owner can change the rest.
+		linked := selectedResources(before, previous.root, key, linkedReferences(replacements, bindings))
+		for _, collection := range slices.Sorted(maps.Keys(previous.root.Fields)) {
+			if collection == "constants" || next.root.Fields[collection] == nil {
+				continue
+			}
+			for index, item := range previous.root.Fields[collection].Items {
+				id, ok := resourceIDOf(item)
+				if !ok || linked[item] {
+					continue
+				}
+				after := resourceAfter(next.root.Fields[collection], previous.root.Fields[collection], index, id)
+				if after == nil || previous.snapshot(item) == next.snapshot(after) {
+					continue
+				}
+				selector := fmt.Sprintf("%s[id=%q]", collection, id)
+				return syncdomain.NewProblem(
+					syncdomain.ErrorSourceShared,
+					fmt.Sprintf("%s in %s also reads the edited value, so this change would change it too", selector, reference.File),
+					fmt.Sprintf("Give the linked resource its own constant, or link %s too, so that both sync.", selector),
+				).WithFile(reference.File, 0, 0)
+			}
+		}
+	}
+	return nil
+}
+
+// codeReference returns a reference to a file of a code format. An empty
+// format comes from the extension of the file.
+func codeReference(file, format string) (Reference, bool) {
+	if format == "" {
+		inferred, err := syncadapter.InferFormat(syncdomain.ResourceID{}, file)
+		if err != nil {
+			return Reference{}, false
+		}
+		format = inferred
+	}
+	if !codeResourceFormat(format) {
+		return Reference{}, false
+	}
+	return Reference{File: file, Format: format}, true
+}
+
+// resourceView is one parse of a file with its imports, and what the
+// snapshot of a resource in it needs: the bytes of each file that a node
+// spans, and the value of each constant that a dynamic expression can read.
+type resourceView struct {
+	root   *syncadapter.Node
+	source *sourceSnapshot
+	// constants holds the snapshot of each constant of the file and of its
+	// imports, by the file and the span of the literal of the constant,
+	// which is how an expression refers to a constant.
+	constants map[syncadapter.ConstantReference]string
+}
+
+// viewSourceFile parses a file of a snapshot with the imports that its
+// format reports, so that an imported constant has its value. The constants
+// of the file and of each import are recorded by file and span.
+func viewSourceFile(snapshot *sourceSnapshot, reference Reference) (resourceView, error) {
+	bundle, err := snapshot.bundle(reference)
+	if err != nil {
+		return resourceView{}, err
+	}
+	root, err := syncadapter.Parse(bundle, reference.Format)
+	if err != nil {
+		return resourceView{}, err
+	}
+	view := resourceView{root: root, source: snapshot, constants: map[syncadapter.ConstantReference]string{}}
+	view.recordConstants(root, reference.File)
+	for _, path := range slices.Sorted(maps.Keys(bundle.Dependencies)) {
+		dependency, ok := codeReference(path, "")
+		if !ok {
+			continue
+		}
+		parsed, err := syncadapter.ParseDocument(bundle.Dependencies[path], dependency.Format)
+		if err != nil {
+			continue
+		}
+		view.recordConstants(parsed, path)
+	}
+	return view, nil
+}
+
+// recordConstants records the snapshot of each constant of a parsed file by
+// the file and the span of its literal. A constant whose node names no file
+// is in file.
+func (view resourceView) recordConstants(root *syncadapter.Node, file string) {
+	constants := root.Fields["constants"]
+	if constants == nil {
+		return
+	}
+	plain := resourceView{source: view.source}
+	for _, item := range constants.Items {
+		reference, ok := syncadapter.ReferenceTo(item)
+		if !ok {
+			continue
+		}
+		if reference.File == "" {
+			reference.File = file
+		}
+		if _, seen := view.constants[reference]; !seen {
+			view.constants[reference] = plain.snapshot(item)
+		}
+	}
+}
+
+// linkedReferences returns the reference of each replacement and of each
+// descriptor in the repository.
+func linkedReferences(replacements []SourceReplacement, bindings []sourceBinding) []Reference {
+	references := make([]Reference, 0, len(replacements)+len(bindings))
+	for _, replacement := range replacements {
+		references = append(references, replacement.Reference)
+	}
+	for _, binding := range bindings {
+		references = append(references, binding.reference)
+	}
+	return references
+}
+
+// selectedResources returns the resources of a parsed file that the
+// references select or map. A selector such as agents[0], agents[name="A"],
+// or agents[id="a"].instructions resolves to a node of a resource, so the
+// check resolves each selector against the tree instead of comparing its
+// text. A selector above the resources, such as $, reaches a resource
+// through a mapped path, so each mapped path resolves too.
+func selectedResources(before *sourceSnapshot, root *syncadapter.Node, key string, references []Reference) map[*syncadapter.Node]bool {
+	selected := make(map[*syncadapter.Node]bool)
+	for _, reference := range references {
+		fileKey, err := before.key(reference.File)
+		if err != nil || fileKey != key {
+			continue
+		}
+		node, err := root.Resolve(reference.Select)
+		if err != nil {
+			continue
+		}
+		nodes := []*syncadapter.Node{node}
+		for _, path := range reference.Map {
+			if mapped, err := node.Resolve(path); err == nil {
+				nodes = append(nodes, mapped)
+			}
+		}
+		for _, collection := range root.Fields {
+			for _, item := range collection.Items {
+				for _, node := range nodes {
+					if containsNode(item, node) {
+						selected[item] = true
+					}
+				}
+			}
+		}
+	}
+	return selected
+}
+
+// resourceAfter returns the resource of the edited file that was the
+// resource at index of the collection before the edit. An edit to a
+// constant moves no resource, so a collection of the same length pairs its
+// resources by position, and a resource whose id came from the constant
+// still has a partner. A collection of another length pairs by id.
+func resourceAfter(next, previous *syncadapter.Node, index int, id string) *syncadapter.Node {
+	if len(next.Items) == len(previous.Items) {
+		return next.Items[index]
+	}
+	return itemWithID(next, id)
+}
+
+// containsNode reports whether node is root or a node below it.
+func containsNode(root, node *syncadapter.Node) bool {
+	return containsNodeFrom(root, node, map[*syncadapter.Node]bool{})
+}
+
+func containsNodeFrom(root, node *syncadapter.Node, visited map[*syncadapter.Node]bool) bool {
+	if root == nil || visited[root] {
+		return false
+	}
+	if root == node {
+		return true
+	}
+	visited[root] = true
+	for _, child := range root.Fields {
+		if containsNodeFrom(child, node, visited) {
+			return true
+		}
+	}
+	for _, child := range root.Items {
+		if containsNodeFrom(child, node, visited) {
+			return true
+		}
+	}
+	return false
+}
+
+// codeResourceFormat reports whether a format has agents, prompts, and tools
+// that a shared constant can change.
+func codeResourceFormat(format string) bool {
+	return format == "python" || format == "typescript" || format == "javascript"
+}
+
+// resourceIDOf returns the id of a resource node.
+func resourceIDOf(item *syncadapter.Node) (string, bool) {
+	if item == nil || item.Fields == nil || item.Fields["id"] == nil {
+		return "", false
+	}
+	id, ok := item.Fields["id"].Value.(string)
+	return id, ok
+}
+
+// itemWithID finds the resource with id in a collection.
+func itemWithID(collection *syncadapter.Node, id string) *syncadapter.Node {
+	for _, item := range collection.Items {
+		if itemID, ok := resourceIDOf(item); ok && itemID == id {
+			return item
+		}
+	}
+	return nil
+}
+
+// snapshot renders the values of a resource, so that two parses of a file
+// compare on content and not on byte positions. It records every readable
+// value at any depth, so that a value below a field with no value of its
+// own, such as a model_settings call or a list with a dynamic entry, still
+// compares. A value that sync cannot read compares by its source text and
+// by the values of the constants that it reads.
+func (view resourceView) snapshot(item *syncadapter.Node) string {
+	values := make(map[string]any)
+	view.collect(item, "", values, map[*syncadapter.Node]bool{})
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return fmt.Sprint(values)
+	}
+	return string(encoded)
+}
+
+// collect records the value of node at path, or the values below it when
+// it has none.
+func (view resourceView) collect(node *syncadapter.Node, path string, values map[string]any, visited map[*syncadapter.Node]bool) {
+	if node == nil || visited[node] {
+		return
+	}
+	visited[node] = true
+	if node.Value != nil {
+		values[path] = node.Value
+		return
+	}
+	if len(node.Fields) == 0 && len(node.Items) == 0 {
+		values[path] = view.expression(node)
+		return
+	}
+	for _, name := range slices.Sorted(maps.Keys(node.Fields)) {
+		view.collect(node.Fields[name], path+"."+name, values, visited)
+	}
+	for index, child := range node.Items {
+		view.collect(child, fmt.Sprintf("%s[%d]", path, index), values, visited)
+	}
+}
+
+// expression renders a value that sync cannot read, such as an f-string, a
+// sum, or a call: the text of its span, its reason, and the value of each
+// constant that the adapter resolved in it. The text of such an expression
+// stays the same when a constant that it reads changes, so the values of
+// the constants make the change visible. A reference that matches no
+// constant is dropped.
+func (view resourceView) expression(node *syncadapter.Node) map[string]any {
+	rendered := map[string]any{"text": view.text(node), "reason": node.Reason}
+	var uses []string
+	for _, reference := range node.References {
+		if reference.File == "" {
+			reference.File = node.File
+		}
+		if value, ok := view.constants[reference]; ok {
+			uses = append(uses, value)
+		}
+	}
+	if len(uses) != 0 {
+		rendered["uses"] = uses
+	}
+	return rendered
+}
+
+// text returns the source text that a node spans, or an empty string when
+// the node has no span or the file is not in the snapshot.
+func (view resourceView) text(node *syncadapter.Node) string {
+	if view.source == nil || node.File == "" || node.End <= node.Start {
+		return ""
+	}
+	document, err := view.source.document(node.File)
+	if err != nil || node.End > len(document.Data) {
+		return ""
+	}
+	return string(document.Data[node.Start:node.End])
 }
 
 // sharedSourceProblem explains that another variation reads the edited file
