@@ -4,3 +4,6 @@ dist/
 node_modules/
 devserver.db
 ldcli
+
+# The npm launcher downloads the binary here.
+npm/bin/

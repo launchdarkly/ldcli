@@ -3,9 +3,15 @@
   "description": "The official command line interface for managing LaunchDarkly feature flags.",
   "version": "3.16.0",
   "main": "index.js",
+  "bin": {
+    "ldcli": "npm/ldcli.js"
+  },
+  "files": [
+    "npm/ldcli.js",
+    "npm/postinstall.js"
+  ],
   "scripts": {
-    "postinstall": "go-npm install",
-    "preuninstall": "go-npm uninstall"
+    "postinstall": "node npm/postinstall.js"
   },
   "repository": {
     "type": "git",
@@ -24,12 +30,7 @@
     "url": "https://github.com/launchdarkly/ldcli/issues"
   },
   "homepage": "https://github.com/launchdarkly/ldcli#readme",
-  "goBinary": {
-    "name": "ldcli",
-    "path": "./bin",
-    "url": "https://github.com/launchdarkly/ldcli/releases/download/v{{version}}/ldcli_{{version}}_{{platform}}_{{arch}}.tar.gz"
-  },
-  "dependencies": {
-    "@go-task/go-npm": "^0.2.0"
+  "engines": {
+    "node": ">=18"
   }
 }

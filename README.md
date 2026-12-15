@@ -39,6 +39,18 @@ Install with npm:
 npm install -g @launchdarkly/ldcli
 ```
 
+To run the CLI one time with no install, use npx:
+```shell
+npx @launchdarkly/ldcli --version
+```
+
+The npm package does not hold the binary. It downloads the binary for your platform from the GitHub release of the same version and makes sure that the SHA-256 checksum is correct. If npm runs with install scripts turned off, the first run of `ldcli` downloads the binary. Node.js 18 or later is necessary.
+
+If you installed version 3.16.0 or earlier with `npm install -g`, the first upgrade fails with `EEXIST: file already exists`. The cause is the binary that the earlier version put in the npm bin folder. Run the upgrade one time with `--force` to replace it:
+```shell
+npm install -g --force @launchdarkly/ldcli
+```
+
 #### Docker
 Pull from Docker:
 ```shell
