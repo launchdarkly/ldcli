@@ -62,8 +62,8 @@ func TestListNamesTheAgentsAndConstantsOfAPythonFile(t *testing.T) {
 		{"agent", "triage", 11, `agents[id="triage"]`, prompt, ""},
 		{"agent", "policy", 12, `agents[id="policy"]`, prompt, ""},
 		{"agent", "helper", 20, `agents[id="helper"]`, nil,
-			"it has no instructions, prompt, system, or messages field. " +
-				"Pass --map prompt=<path> to name the field that holds the text."},
+			"it has no instructions, prompt, system, messages, instruction, system_prompt, system_message, " +
+				"goal, or backstory field. Pass --map prompt=<path> to name the field that holds the text."},
 		// A number and an f-string are not constants that sync can read, so
 		// MAX_RETRIES and GREETING are not in the list.
 		{"string constant", "REGION", 4, `constants[id="REGION"]`, whole, ""},
@@ -165,7 +165,8 @@ func TestListFindsTheTextFieldOfAStructuredFile(t *testing.T) {
 	items, err = adapter.List(adaptertest.Bundle("prompt.json", []byte(`{"name": "support"}`)), "json", syncdomain.KindVariation)
 	require.NoError(t, err)
 	require.Len(t, items, 1)
-	assert.Equal(t, "it has no instructions, prompt, system, or messages field. "+
+	assert.Equal(t, "it has no instructions, prompt, system, messages, template, description, expected_output, "+
+		"instruction, system_prompt, system_message, goal, or backstory field. "+
 		"Pass --map prompt=<path> to name the field that holds the text.", items[0].Reason)
 }
 
@@ -424,4 +425,58 @@ research = Task(description="Research the refund request.", expected_output="A s
 	assert.Equal(t, map[string]string{"prompt": "description"}, items[1].Map)
 	assert.True(t, items[1].CanSync())
 	assert.Equal(t, "Research the refund request.", accepted(t, crew, "python", items[1]))
+}
+
+// An agent whose only prompt text is a messages list is listed with the
+// messages map, which ParseSource accepts.
+func TestListMapsTheMessagesOfAnAgent(t *testing.T) {
+	source := `from agents import Agent
+
+support = Agent(name="Support", messages=[("system", "Be brief."), ("user", "Answer {question}.")])
+`
+	bundle := adaptertest.Bundle("app/agents.py", []byte(source))
+	items, err := adapter.List(bundle, "python", syncdomain.KindVariation)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, "agent", items[0].Kind)
+	assert.Equal(t, map[string]string{"messages": "messages"}, items[0].Map)
+	assert.True(t, items[0].CanSync(), "a message list is the prompt text of the agent")
+	reference := syncdomain.Reference{File: "app/agents.py", Format: "python", Select: items[0].Select, Map: items[0].Map}
+	projection, err := adapter.ParseSource(bundle, syncdomain.VariationID("p", "c", "v"), reference)
+	require.NoError(t, err, "ParseSource accepts the listed map")
+	messages := projection.(syncdomain.VariationProjection).Messages
+	require.NotNil(t, messages)
+	assert.Len(t, *messages, 2)
+}
+
+// The list maps the main prompt field before a variant name, and it passes a
+// field that is not text to reach a later field that holds a string. When no
+// field holds text, the first field gives the reason.
+func TestListPrefersTheMainPromptFieldAndPassesAFieldThatIsNotText(t *testing.T) {
+	list := func(t *testing.T, path, format, source string) adapter.ListItem {
+		t.Helper()
+		items, err := adapter.List(adaptertest.Bundle(path, []byte(source)), format, syncdomain.KindVariation)
+		require.NoError(t, err)
+		require.Len(t, items, 1)
+		return items[0]
+	}
+
+	item := list(t, "prompt.json", "json", `{"instruction": "Old.", "prompt": "Be brief."}`)
+	assert.Equal(t, map[string]string{"prompt": "prompt"}, item.Map, "prompt comes before the variant name instruction")
+	assert.True(t, item.CanSync())
+
+	item = list(t, "prompts.py", "python", "SUPPORT = {\"instruction\": \"Old.\", \"prompt\": \"Be brief.\"}\n")
+	assert.Equal(t, "SUPPORT", item.ID)
+	assert.Equal(t, map[string]string{"prompt": "prompt"}, item.Map, "a constant uses the same order")
+
+	item = list(t, "prompt.json", "json", `{"instructions": 3, "prompt": "Be brief."}`)
+	assert.Equal(t, map[string]string{"prompt": "prompt"}, item.Map, "a field that is not text does not end the search")
+	assert.True(t, item.CanSync())
+
+	item = list(t, "prompt.json", "json", `{"instructions": 3, "prompt": 4}`)
+	assert.Equal(t, map[string]string{"prompt": "instructions"}, item.Map, "the first field gives the reason")
+	assert.Equal(t, "its instructions is not a string", item.Reason)
+
+	item = list(t, "agents.py", "python", "from agents import Agent\n\nsupport = Agent(goal=\"Help.\", instructions=\"Be brief.\")\n")
+	assert.Equal(t, map[string]string{"prompt": "instructions"}, item.Map, "instructions comes before goal")
 }

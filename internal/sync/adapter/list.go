@@ -61,11 +61,11 @@ var textCandidates = map[syncdomain.Kind][]string{
 	syncdomain.KindSkill:     {"description", "markdown", "body", "instructions"},
 }
 
-// textCandidateNames names the text fields of a kind in a reason.
+// textCandidateNames names the text fields of a tool or a skill in a reason.
+// A variation names the fields that the list checks for the item.
 var textCandidateNames = map[syncdomain.Kind]string{
-	syncdomain.KindVariation: "instructions, prompt, system, or messages",
-	syncdomain.KindTool:      "description",
-	syncdomain.KindSkill:     "description, markdown, or body",
+	syncdomain.KindTool:  "description",
+	syncdomain.KindSkill: "description, markdown, or body",
 }
 
 // listCollections are the collections of a code source that hold values of
@@ -221,19 +221,33 @@ func (lister lister) candidates(item ListItem) []string {
 	}
 }
 
-// object fills the map of an item from the first text field of an object. A
-// skill maps its description and its body.
+// object fills the map of an item from the first text field of an object
+// that sync can write. A field that is present but that sync cannot write
+// does not end the search, so a later field that holds a string wins. When
+// no field can be synced, the first field gives the reason, because it is
+// the field that the person most likely meant. A skill maps its description
+// and its body.
 func (lister lister) object(item ListItem, object *Node) ListItem {
 	if lister.kind == syncdomain.KindSkill {
 		return lister.skill(item, object)
 	}
+	var first *ListItem
 	for _, name := range lister.candidates(item) {
 		field := object.Fields[name]
 		if field == nil {
 			continue
 		}
-		item.Map, item.Reason = lister.fieldMap(name, field)
-		return item
+		candidate := item
+		candidate.Map, candidate.Reason = lister.fieldMap(name, field)
+		if candidate.CanSync() {
+			return candidate
+		}
+		if first == nil {
+			first = &candidate
+		}
+	}
+	if first != nil {
+		return *first
 	}
 	return lister.noTextField(item)
 }
@@ -269,12 +283,26 @@ func (lister lister) skill(item ListItem, object *Node) ListItem {
 }
 
 // noTextField gives an item the reason that its object has no text field.
+// The reason names the fields that the list checked for the item.
 func (lister lister) noTextField(item ListItem) ListItem {
+	names, ok := textCandidateNames[lister.kind]
+	if !ok {
+		names = nameFields(lister.candidates(item))
+	}
 	item.Reason = fmt.Sprintf(
 		"it has no %s field. Pass --map %s=<path> to name the field that holds the text.",
-		textCandidateNames[lister.kind], textField(lister.kind),
+		names, textField(lister.kind),
 	)
 	return item
+}
+
+// nameFields joins field names for a reason, such as "prompt, system, or
+// messages".
+func nameFields(names []string) string {
+	if len(names) <= 1 {
+		return strings.Join(names, "")
+	}
+	return strings.Join(names[:len(names)-1], ", ") + ", or " + names[len(names)-1]
 }
 
 // fieldMap returns the map of one text field, and the reason when sync
