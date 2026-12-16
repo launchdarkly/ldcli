@@ -1,0 +1,80 @@
+name: Cross-platform build
+
+# The Go workflow builds only for the host platform (linux/amd64), and the
+# release build is the first time most PRs are compiled for Windows and macOS.
+# This workflow runs the same goreleaser build as the release, for every
+# release target, with no publishing.
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read # Needed to pull the goreleaser-cross image
+
+jobs:
+  goreleaser-snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Build all release targets
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        # Same image the release uses. The release image is a private org
+        # package, so a pull from a fork PR can fail. In that case, fall back
+        # to the public upstream image and add the musl.cc toolchains that
+        # the release image provides under /musl.
+        RELEASE_IMAGE="ghcr.io/launchdarkly/goreleaser-cross@sha256:3406461901b9c5c6f1f7ef7715dd02b150909f2704ea3df6e05a1c9e102d98e0"
+        PUBLIC_IMAGE="goreleaser/goreleaser-cross@sha256:c4bfde12925cd9e23faae3e355ec7656119348ace0b9075ba7ba94e51229ab8f"
+        MUSL_TOOLCHAINS=(
+          "x86_64 c5d410d9f82a4f24c549fe5d24f988f85b2679b452413a9f7e5f7b956f2fe7ea"
+          "aarch64 c909817856d6ceda86aa510894fa3527eac7989f0ef6e87b5721c58737a06c38"
+          "i686 93bd5504d5d0349258c43d7a668b506acbd627d31c0843a96e4b4c47b27a0180"
+        )
+
+        echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin || true
+
+        image="$RELEASE_IMAGE"
+        if ! docker pull -q "$image"; then
+          echo "Could not pull the release image. Using the public image with musl.cc toolchains."
+          image="$PUBLIC_IMAGE"
+          docker pull -q "$image"
+          musl_dir="$RUNNER_TEMP/musl"
+          rm -rf "$musl_dir"
+          mkdir -p "$musl_dir"
+          for entry in "${MUSL_TOOLCHAINS[@]}"; do
+            read -r arch sum <<<"$entry"
+            tgz="$RUNNER_TEMP/$arch-linux-musl-cross.tgz"
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 "https://musl.cc/$arch-linux-musl-cross.tgz" -o "$tgz"
+            echo "$sum  $tgz" | sha256sum -c --status
+            tar -xzf "$tgz" -C "$musl_dir" --strip-components=1
+          done
+        fi
+
+        extra=()
+        if [ "$image" = "$PUBLIC_IMAGE" ]; then
+          extra=(-v "$RUNNER_TEMP/musl:/musl:ro")
+        fi
+
+        docker run --rm \
+          -v "$PWD:$PWD" \
+          "${extra[@]}" \
+          --workdir "$PWD" \
+          --env GOTOOLCHAIN=auto \
+          --entrypoint bash "$image" -c \
+          "git config --global --add safe.directory '*' && goreleaser build --snapshot --clean --config .goreleaser.yaml"
+
+        shopt -s nullglob
+        for f in dist/*/ldcli*; do
+          printf '%s: ' "$f"
+          file -b "$f" | cut -d, -f1-2
+        done
