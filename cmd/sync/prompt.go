@@ -17,6 +17,7 @@ import (
 	"github.com/launchdarkly/ldcli/internal/output"
 	"github.com/launchdarkly/ldcli/internal/resources"
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
+	syncapi "github.com/launchdarkly/ldcli/internal/sync/api"
 	syncprompt "github.com/launchdarkly/ldcli/internal/sync/prompt"
 )
 
@@ -29,9 +30,11 @@ const (
 	diffFlag           = "diff"
 	dryRunFlag         = "dry-run"
 	fileFlag           = "file"
-	formatFlag         = "format"
+	forceFlag          = "force"
 	jsonSchemaFlag     = "json-schema"
 	keyFlag            = "key"
+	listFlag           = "list"
+	modeFlag           = "mode"
 	modelConfigKeyFlag = "model-config-key"
 	nameFlag           = "name"
 	noInputFlag        = "no-input"
@@ -39,6 +42,7 @@ const (
 	selectFlag         = "select"
 	mapFlag            = "map"
 	toFlag             = "to"
+	upsertFlag         = "upsert"
 	yesFlag            = "yes"
 )
 
@@ -49,6 +53,7 @@ func NewPromptCmd(client resources.Client) *cobra.Command {
 		Short: "Synchronize local prompt variations with LaunchDarkly",
 		Long: "Bootstrap local prompt variations from LaunchDarkly, add more variations, or synchronize changes using the LaunchDarkly manifest. " +
 			"Sync rechecks state before every write, rerun sync after a change. " +
+			staleCheckoutHelp + " " +
 			"Tool and skill files that no prompt variation uses are not in this plan. Use ldcli sync all, ldcli sync tools, or ldcli sync skills to sync them.",
 		Example: `  # Preview synchronization changes
   ldcli sync prompts --dry-run
@@ -60,7 +65,10 @@ func NewPromptCmd(client resources.Client) *cobra.Command {
   ldcli sync prompts --yes --no-input
 
   # Sync one config, and prefer local changes when conflicts occur
-  ldcli sync prompts --project production --config-key support --yes --conflict=local`,
+  ldcli sync prompts --project production --config-key support --yes --conflict=local
+
+  # Replace a newer LaunchDarkly version of a variation that the repository owns
+  ldcli sync prompts --project production --config-key support --key default --force`,
 		Args: validatedArgs(cobra.NoArgs),
 		RunE: runCommand(client, syncdomain.ScopePrompts, buildSyncAction),
 	}
@@ -106,6 +114,7 @@ func runCommand(client resources.Client, scope syncdomain.Scope, buildAction act
 		yes, _ := cmd.Flags().GetBool(yesFlag)
 		noInput, _ := cmd.Flags().GetBool(noInputFlag)
 		diff, _ := cmd.Flags().GetBool(diffFlag)
+		force, _ := cmd.Flags().GetBool(forceFlag)
 		outputKind := cliflags.GetOutputKind(cmd)
 
 		err = syncprompt.NewRunner(client).Run(syncprompt.Options{
@@ -116,6 +125,7 @@ func runCommand(client resources.Client, scope syncdomain.Scope, buildAction act
 			Scope:            scope,
 			Action:           action,
 			ConflictPolicy:   policy,
+			Force:            force,
 			Yes:              yes,
 			NoInput:          noInput,
 			Diff:             diff,
@@ -138,6 +148,7 @@ func syncCommandOutputError(err error, outputKind string) error {
 	var report any
 	switch {
 	case len(problems) == 0:
+		report = apiErrorReport(err)
 	case len(problems) == 1 && len(leafErrors(err)) == 1:
 		report = problems[0]
 		if outputKind != "json" {
@@ -162,6 +173,38 @@ func syncCommandOutputError(err error, outputKind string) error {
 		}
 	}
 	return output.NewCmdOutputError(err, outputKind)
+}
+
+// apiErrorReport builds the report of a sync error that holds a LaunchDarkly
+// API response and no problem, so that the output shows the code, the
+// message, and the suggestion of the response instead of "unknown error
+// occurred". A failure names its resource before the response, and that
+// name stays in front of the message. Every other leaf of the error keeps
+// its text, in order, so that the report names every failure. It returns nil
+// when no leaf holds an API response.
+func apiErrorReport(err error) any {
+	var messages []string
+	code, suggestion := "", ""
+	hasResponse := false
+	for _, leaf := range leafErrors(err) {
+		leafCode, message, leafSuggestion, ok := syncapi.ResponseDetails(leaf)
+		if !ok {
+			messages = append(messages, leaf.Error())
+			continue
+		}
+		hasResponse = true
+		if prefix, _, found := strings.Cut(leaf.Error(), "{"); found && strings.TrimSpace(prefix) != "" {
+			message = strings.TrimSuffix(strings.TrimSpace(prefix), ":") + ": " + message
+		}
+		messages = append(messages, message)
+		if code == "" {
+			code, suggestion = leafCode, leafSuggestion
+		}
+	}
+	if !hasResponse {
+		return nil
+	}
+	return syncdomain.NewProblem(syncdomain.ErrorCode(code), strings.Join(messages, "; "), suggestion)
 }
 
 // plaintextProblem puts the resource and the source location of a problem
@@ -226,11 +269,13 @@ func newWatchCmd(client resources.Client, scope syncdomain.Scope, help targetFla
 		Use:   "watch",
 		Short: "Synchronize when managed files change",
 		Long: "Synchronize each time a managed file changes. " +
+			"Watch applies each save without a question. " +
+			"A change that deletes a local file asks first, and a conflict asks for a side. " +
 			"Watch creates a resource from a file with upsert when the file is saved.",
-		Example: fmt.Sprintf(`  # Watch files and confirm each set of changes
+		Example: fmt.Sprintf(`  # Watch files and apply each save
   ldcli sync %s watch
 
-  # Apply watched changes without prompting and report unresolved conflicts
+  # Watch without a terminal: apply every change and report unresolved conflicts
   ldcli sync %s watch --yes --no-input`, scope, scope),
 		Args: validatedArgs(cobra.NoArgs),
 		RunE: runCommand(client, scope, func(cmd *cobra.Command, _ []string) (syncprompt.CommandAction, error) {
@@ -324,7 +369,7 @@ func newAttachKindCmd(client resources.Client, kind syncdomain.AttachmentKind) *
 			return syncprompt.AttachAction{Kind: kind, Key: key, ProjectKey: targetFilter(cmd).Project, Target: target}, nil
 		}),
 	}
-	addTargetFlags(cmd, targetFlagHelp{project: questionFlagHelp.project})
+	addTargetFlags(cmd, targetFlagHelp{project: questionFlagHelp.project, projectDefault: true})
 	cmd.Flags().String(toFlag, "", "Target variation (project-key/config-key/variation-key)")
 	addApplyFlags(cmd, syncdomain.ScopePrompts, false)
 	return cmd
@@ -373,9 +418,20 @@ func addApplyFlags(cmd *cobra.Command, scope syncdomain.Scope, dryRun bool) {
 	if scope == syncdomain.ScopePrompts {
 		cmd.Flags().StringArray(resolveFlag, nil, "Resolve one variation conflict (project-key/config-key/variation-key=choice)")
 	}
+	cmd.Flags().Bool(forceFlag, false, forceFlagHelp)
 	cmd.Flags().Bool(yesFlag, false, "Apply changes without confirmation")
 	cmd.Flags().Bool(noInputFlag, false, "Fail instead of prompting for missing input")
 }
+
+// staleCheckoutHelp explains the stale checkout check of a sync.
+const staleCheckoutHelp = "A resource that the repository owns pushes only if LaunchDarkly has not changed it since the last sync of this working copy. " +
+	"If LaunchDarkly has a newer version, for example from a sync on another branch, sync reports a conflict and writes nothing. " +
+	"Pull the latest changes from Git and run sync again, or pass --force to replace the LaunchDarkly version."
+
+// forceFlagHelp describes --force. --conflict and --resolve do not apply to
+// a resource that the repository owns, because its side is always local.
+const forceFlagHelp = "Push a resource that the repository owns, even if LaunchDarkly changed it after the last sync of this working copy. " +
+	"The push replaces the LaunchDarkly version."
 
 // targetFlagHelp is the help text of the target flags of one command. An
 // empty text leaves out its flag.
@@ -383,7 +439,22 @@ type targetFlagHelp struct {
 	project   string
 	configKey string
 	key       string
+	// projectDefault is true when --project names a target, so that the
+	// project configuration fills it. On a sync, --project is a filter, and
+	// an empty value means the whole workspace, so the configuration must
+	// not fill it.
+	projectDefault bool
 }
+
+// projectDefaultHelp names the default of --project on a command that needs
+// a target. Other ldcli commands take the project from the same setting.
+const projectDefaultHelp = "The default is the project configuration: LD_PROJECT or ldcli config --set project. " +
+	"An argument or --to that names a project wins over the default."
+
+// projectDefaultAnnotation marks a --project flag that the project
+// configuration fills. Only a command that uses the project as a target
+// sets it.
+const projectDefaultAnnotation = "ldcli_sync_project_default"
 
 var (
 	// filterFlagHelp describes target flags that limit a sync.
@@ -394,9 +465,10 @@ var (
 	}
 	// questionFlagHelp describes target flags that answer the questions of a command.
 	questionFlagHelp = targetFlagHelp{
-		project:   "Project key. Skips the project question.",
-		configKey: "Config key. Skips the config question. Needs --project.",
-		key:       "Variation key. Repeat for more variations. Needs --config-key.",
+		project:        "Project key. Skips the project question. " + projectDefaultHelp,
+		configKey:      "Config key. Skips the config question. Needs --project.",
+		key:            "Variation key. Repeat for more variations. Needs --config-key.",
+		projectDefault: true,
 	}
 )
 
@@ -410,14 +482,20 @@ func attachmentFlagHelp(kind syncdomain.AttachmentKind, filter bool) targetFlagH
 		}
 	}
 	return targetFlagHelp{
-		project: questionFlagHelp.project,
-		key:     fmt.Sprintf("%s key. Repeat for more %ss. Needs --project.", strings.ToUpper(string(kind[:1]))+string(kind[1:]), kind),
+		project:        questionFlagHelp.project,
+		key:            fmt.Sprintf("%s key. Repeat for more %ss. Needs --project.", strings.ToUpper(string(kind[:1]))+string(kind[1:]), kind),
+		projectDefault: true,
 	}
 }
 
-// addTargetFlags registers --project, --config-key, and --key.
+// addTargetFlags registers --project, --config-key, and --key. On a command
+// that needs a target, the project configuration fills --project, and the
+// flag carries projectDefaultAnnotation so that validatedArgs keeps it.
 func addTargetFlags(cmd *cobra.Command, help targetFlagHelp) {
 	cmd.Flags().String(cliflags.ProjectFlag, "", help.project)
+	if help.projectDefault {
+		_ = cmd.Flags().SetAnnotation(cliflags.ProjectFlag, projectDefaultAnnotation, []string{"true"})
+	}
 	if help.configKey != "" {
 		cmd.Flags().String(configKeyFlag, "", help.configKey)
 	}
@@ -439,8 +517,13 @@ func targetFilter(cmd *cobra.Command) syncdomain.Filter {
 // validation. That validation also copies each LD_* environment variable and
 // ldcli configuration value into the flag with the same name. Sync flags come
 // only from the command line, so validatedArgs then resets each sync flag that
-// the command line did not set. Global flags, such as --access-token, keep
-// their environment and configuration values.
+// the command line did not set. Two kinds of flag keep their environment and
+// configuration values: global flags, such as --access-token, and --project
+// on a command that uses it as a target, because the other ldcli commands
+// take the project from the configuration too, and there the project only
+// names the target. On a sync, --project is a filter: an empty value means
+// the whole workspace, so a configured project would narrow the sync by
+// accident, and validatedArgs resets it like the other sync flags.
 func validatedArgs(validate cobra.PositionalArgs) cobra.PositionalArgs {
 	return func(cmd *cobra.Command, args []string) error {
 		if err := validate(cmd, args); err != nil {
@@ -452,13 +535,35 @@ func validatedArgs(validate cobra.PositionalArgs) cobra.PositionalArgs {
 		if err := validators.Validate()(cmd, args); err != nil {
 			return err
 		}
+		yields := configuredProjectYields(cmd, args, fromCommandLine)
 		syncFlags.VisitAll(func(flag *pflag.Flag) {
-			if flag.Changed && !fromCommandLine[flag.Name] {
-				resetFlag(flag)
+			if !flag.Changed || fromCommandLine[flag.Name] {
+				return
 			}
+			if flag.Annotations[projectDefaultAnnotation] != nil && !yields {
+				return
+			}
+			resetFlag(flag)
 		})
 		return nil
 	}
+}
+
+// configuredProjectYields reports whether the project configuration gives way
+// to an argument that names a project itself: --to on a command that has it,
+// or a positional project-key/config-key/variation-key selector. An explicit
+// --project still clashes with them, as before.
+func configuredProjectYields(cmd *cobra.Command, args []string, fromCommandLine map[string]bool) bool {
+	if cmd.Flags().Lookup(toFlag) != nil {
+		return fromCommandLine[toFlag]
+	}
+	// A link with --list names no target, so the configuration does not
+	// fill --project. The flag must be true on the command line: a link with
+	// --list=false links as usual.
+	if list, _ := cmd.Flags().GetBool(listFlag); list && fromCommandLine[listFlag] {
+		return true
+	}
+	return len(args) != 0
 }
 
 // resetFlag gives a flag its default value and marks it as not set.

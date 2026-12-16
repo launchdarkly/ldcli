@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -30,7 +31,7 @@ func definitionConflict(id syncdomain.ResourceID, message string) error {
 
 // NewSourceReference validates an external source and its mapping.
 func NewSourceReference(
-	repositoryRoot, workingDirectory, file, format, selectPath string,
+	repositoryRoot, workingDirectory, file, selectPath string,
 	fieldMap map[string]string,
 ) (Reference, error) {
 	if file == "" {
@@ -62,7 +63,7 @@ func NewSourceReference(
 
 	relative, _ := filepath.Rel(root, target)
 	reference := Reference{
-		File: filepath.ToSlash(relative), Format: format, Select: selectPath, Map: fieldMap,
+		File: filepath.ToSlash(relative), Select: selectPath, Map: fieldMap,
 	}
 	if _, err := resolveSourcePath(root, reference.File); err != nil {
 		return Reference{}, err
@@ -102,13 +103,48 @@ func ParseDescriptor(data []byte, id syncdomain.ResourceID) (Reference, error) {
 	return decodeDescriptor(data, id)
 }
 
+// unknownFieldPattern matches the yaml.v3 report of a key that a descriptor
+// does not have. The report names the Go type that the key was not found in.
+var unknownFieldPattern = regexp.MustCompile(`^line (\d+): field (\S+) not found in type (\S+)$`)
+
+// describeDecodeError rewrites the report of an unknown key, so that it
+// names the key and the keys that are valid at that level: the keys of a
+// descriptor of this kind for a top-level key, or the one key of a tools or
+// skills entry. A key at a level that the report does not identify keeps
+// only the line and the key. Any other decode error is returned as it is.
+func describeDecodeError(err error, id syncdomain.ResourceID) error {
+	var typeErr *yaml.TypeError
+	if !errors.As(err, &typeErr) {
+		return err
+	}
+	descriptorKeys := "formatVersion, file, format, select, and map"
+	if id.Kind == syncdomain.KindVariation {
+		descriptorKeys = "formatVersion, file, format, select, map, tools, and skills"
+	}
+	messages := make([]string, 0, len(typeErr.Errors))
+	for _, message := range typeErr.Errors {
+		match := unknownFieldPattern.FindStringSubmatch(message)
+		switch {
+		case match == nil:
+		case strings.HasSuffix(match[3], ".referenceDescriptor"):
+			message = fmt.Sprintf("line %s: unknown key %q. The keys of a descriptor are %s.", match[1], match[2], descriptorKeys)
+		case strings.HasSuffix(match[3], ".AttachmentRef"):
+			message = fmt.Sprintf("line %s: unknown key %q. The only key of a tools or skills entry is key.", match[1], match[2])
+		default:
+			message = fmt.Sprintf("line %s: unknown key %q.", match[1], match[2])
+		}
+		messages = append(messages, message)
+	}
+	return errors.New(strings.Join(messages, "; "))
+}
+
 // decodeDescriptor decodes and validates the content of one .ref.yaml file.
 func decodeDescriptor(data []byte, id syncdomain.ResourceID) (Reference, error) {
 	var descriptor referenceDescriptor
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&descriptor); err != nil {
-		return Reference{}, fmt.Errorf("decode descriptor: %w", err)
+		return Reference{}, fmt.Errorf("decode descriptor: %w", describeDecodeError(err, id))
 	}
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {

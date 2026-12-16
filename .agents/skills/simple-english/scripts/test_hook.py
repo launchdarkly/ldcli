@@ -158,9 +158,14 @@ class StopTest(unittest.TestCase):
     def test_reports_formatting_in_a_reply(self):
         result = run("stop", "claude", {"hook_event_name": "Stop", "last_assistant_message": "**Yes** — it works.\n\n- one\n- two\n"})
         self.assertEqual(result.returncode, 0)
-        message = json.loads(result.stdout)["systemMessage"]
-        self.assertIn("bold span", message)
-        self.assertIn("em dash", message)
+        output = json.loads(result.stdout)
+        self.assertEqual(output["decision"], "block")
+        self.assertIn("bold span", output["reason"])
+        self.assertIn("em dash", output["reason"])
+
+    def test_rewrite_is_not_checked_again(self):
+        result = run("stop", "claude", {"stop_hook_active": True, "last_assistant_message": "**Yes** — it works.\n"})
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
 
     def test_prose_reply_gives_no_output(self):
         result = run("stop", "claude", {"last_assistant_message": "The build passed. You can merge the change."})

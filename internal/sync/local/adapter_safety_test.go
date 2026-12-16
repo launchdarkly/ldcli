@@ -77,17 +77,17 @@ func TestNewSourceReferenceValidatesRepositoryBoundaries(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "work"), 0o755))
 	writeTestFile(t, root, "work/prompt.md", "Help")
 
-	_, err := NewSourceReference(root, filepath.Join(root, "work"), "", "markdown", "", nil)
+	_, err := NewSourceReference(root, filepath.Join(root, "work"), "", "", nil)
 	require.Error(t, err)
-	_, err = NewSourceReference(root, filepath.Join(root, "work"), "missing.md", "markdown", "", nil)
+	_, err = NewSourceReference(root, filepath.Join(root, "work"), "missing.md", "", nil)
 	require.Error(t, err)
 
 	outside := filepath.Join(t.TempDir(), "outside.md")
 	require.NoError(t, os.WriteFile(outside, []byte("outside"), 0o644))
-	_, err = NewSourceReference(root, root, outside, "markdown", "", nil)
+	_, err = NewSourceReference(root, root, outside, "", nil)
 	require.Error(t, err)
 
-	reference, err := NewSourceReference(root, filepath.Join(root, "work"), "prompt.md", "markdown", "", nil)
+	reference, err := NewSourceReference(root, filepath.Join(root, "work"), "prompt.md", "", nil)
 	require.NoError(t, err)
 	assert.Equal(t, "work/prompt.md", reference.File)
 }
@@ -307,9 +307,17 @@ func TestSourceEditHelpersEnforceAtomicSafety(t *testing.T) {
 		Primary:      syncadapter.Document{Path: "main.py"},
 		Dependencies: map[string]syncadapter.Document{"dependency.py": {Path: "dependency.py"}},
 	}
-	assert.True(t, snapshot.bundleTouches(bundle, map[string]syncadapter.Document{key("dependency.py"): {}}))
-	assert.True(t, snapshot.bundleTouches(bundle, map[string]syncadapter.Document{key("main.py"): {}}))
-	assert.False(t, snapshot.bundleTouches(bundle, map[string]syncadapter.Document{key("other.py"): {}}))
+	touched := func(name string) (string, bool) {
+		return snapshot.touchedFile(bundle, map[string]syncadapter.Document{key(name): {}})
+	}
+	file, ok := touched("dependency.py")
+	assert.True(t, ok)
+	assert.Equal(t, "dependency.py", file)
+	file, ok = touched("main.py")
+	assert.True(t, ok)
+	assert.Equal(t, "main.py", file)
+	_, ok = touched("other.py")
+	assert.False(t, ok)
 }
 
 func TestCheckSourcesDoesNotWrite(t *testing.T) {
@@ -408,7 +416,7 @@ func TestDescriptorStoreRejectsConflictsAndInvalidTargets(t *testing.T) {
 	_, err = store.WriteDescriptor(id, Reference{File: "prompt.md", Format: "missing"})
 	require.Error(t, err)
 
-	_, err = NewSourceReference(filepath.Join(root, "missing-root"), root, filepath.Join(root, "prompt.md"), "markdown", "", nil)
+	_, err = NewSourceReference(filepath.Join(root, "missing-root"), root, filepath.Join(root, "prompt.md"), "", nil)
 	require.Error(t, err)
 	_, err = resolveSourcePath(filepath.Join(root, "missing-root"), "prompt.md")
 	require.Error(t, err)

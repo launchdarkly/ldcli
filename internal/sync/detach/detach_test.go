@@ -330,10 +330,13 @@ func TestRunListsOnlyTheResourcesThatTheFilterKeeps(t *testing.T) {
 	assert.Equal(t, "No resources are currently synced.\n", otherProject.String())
 
 	options.Output, options.Filter = bytes.NewBuffer(nil), syncdomain.Filter{Project: "project"}
+	require.EqualError(t, Run(options), "--config-key and --key are required with --no-input")
+
+	options.Filter = syncdomain.Filter{Project: "project", ConfigKey: "config"}
 	require.EqualError(t, Run(options), "--key values are required with --no-input")
 
 	options.Filter = syncdomain.Filter{}
-	require.EqualError(t, Run(options), "--project and --key are required with --no-input")
+	require.EqualError(t, Run(options), "--project, --config-key, and --key are required with --no-input")
 }
 
 func TestRunReportsWhenNoResourcesAreSynced(t *testing.T) {

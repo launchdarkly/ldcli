@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -77,7 +78,7 @@ func (root *Node) resolve(text, scope string) (*Node, []indexedResolution, error
 			return nil, nil, syncdomain.NewProblem(
 				syncdomain.ErrorPathNotFound,
 				fmt.Sprintf("field %q was not found", step.key),
-				"Update the select or map path.",
+				"Update the select or map path."+pathsAt(current),
 			)
 		}
 		current = next
@@ -117,7 +118,7 @@ func (root *Node) resolve(text, scope string) (*Node, []indexedResolution, error
 			return nil, nil, syncdomain.NewProblem(
 				syncdomain.ErrorPathNotFound,
 				fmt.Sprintf("selector %s matched no values", selector),
-				"Update the selector or restore the source value.",
+				noMatchSuggestion(step.key, collection),
 			)
 		case 1:
 			current = matches[0]
@@ -141,6 +142,68 @@ func (root *Node) resolve(text, scope string) (*Node, []indexedResolution, error
 		}
 	}
 	return current, indexes, nil
+}
+
+// maxListedPaths is the most paths that a path problem lists.
+const maxListedPaths = 10
+
+// noMatchSuggestion tells the user what to select when a selector matches
+// nothing. An empty framework collection of a code adapter means that the
+// file has no resource of that kind that sync recognizes, for example an
+// agent from a framework that the adapter does not read. Every other target,
+// such as an empty JSON array, a Markdown document without headings, or a
+// value that is not a collection, gets the paths at that level.
+func noMatchSuggestion(collection string, node *Node) string {
+	if node.IsCollection() && node.Framework && len(node.Items) == 0 {
+		return fmt.Sprintf("The file has no %s that sync recognizes. "+
+			"Sync reads %s from the calls of the supported frameworks and skips other calls, so one from another framework is not in the list. "+
+			"To sync its text anyway, put the text in a string constant and select constants[id=\"NAME\"].",
+			collection, collection)
+	}
+	return "Update the selector or restore the source value." + pathsAt(&Node{Fields: map[string]*Node{collection: node}})
+}
+
+// pathsAt names the paths that start at node, for a path problem. A
+// collection gives a selector for each item that has an id, and an empty
+// collection gives no path.
+func pathsAt(node *Node) string {
+	paths := pathList(node)
+	if paths == "" {
+		return ""
+	}
+	return " Paths at this level: " + paths + "."
+}
+
+// pathList joins the paths that start at node, at most maxListedPaths of them.
+func pathList(node *Node) string {
+	var paths []string
+	for _, key := range slices.Sorted(maps.Keys(node.Fields)) {
+		name := key
+		if !isBareKey(key) {
+			name = fmt.Sprintf("[%q]", key)
+		}
+		field := node.Fields[key]
+		if !field.IsCollection() {
+			paths = append(paths, name)
+			continue
+		}
+		for _, item := range field.Items {
+			if id, ok := item.Fields["id"]; ok {
+				if text, ok := id.Value.(string); ok {
+					paths = append(paths, fmt.Sprintf("%s[id=%q]", name, text))
+				}
+			}
+		}
+	}
+	if len(paths) == 0 {
+		return ""
+	}
+	more := ""
+	if len(paths) > maxListedPaths {
+		more = fmt.Sprintf(", and %d more", len(paths)-maxListedPaths)
+		paths = paths[:maxListedPaths]
+	}
+	return strings.Join(paths, ", ") + more
 }
 
 // indexedSelections records the identity of each indexed item, so that a
@@ -274,4 +337,48 @@ func formatFilters(filters []pathFilter) string {
 		parts[index] = fmt.Sprintf("%s=%q", filter.key, filter.value)
 	}
 	return strings.Join(parts, ",")
+}
+
+// CallOf returns the framework call that defines the resource a selector
+// picks, such as openai-agent. A selector can pick a field inside the
+// resource, so CallOf also looks for the resource that holds the node. It
+// returns an empty string when no framework call defines the resource.
+func (root *Node) CallOf(selector string) string {
+	selected, err := root.Resolve(selector)
+	if err != nil || selected == nil {
+		return ""
+	}
+	if selected.Call != "" {
+		return selected.Call
+	}
+	for _, collection := range root.Fields {
+		for _, item := range collection.Items {
+			if item.Call != "" && item.holds(selected, map[*Node]bool{}) {
+				return item.Call
+			}
+		}
+	}
+	return ""
+}
+
+// holds reports whether node is the target or one of its descendants.
+func (node *Node) holds(target *Node, visited map[*Node]bool) bool {
+	if node == nil || visited[node] {
+		return false
+	}
+	if node == target {
+		return true
+	}
+	visited[node] = true
+	for _, child := range node.Fields {
+		if child.holds(target, visited) {
+			return true
+		}
+	}
+	for _, child := range node.Items {
+		if child.holds(target, visited) {
+			return true
+		}
+	}
+	return false
 }

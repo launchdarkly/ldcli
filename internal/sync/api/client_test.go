@@ -1,14 +1,17 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	lderrors "github.com/launchdarkly/ldcli/internal/errors"
 	"github.com/launchdarkly/ldcli/internal/resources"
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 )
@@ -21,6 +24,9 @@ type recordedRequest struct {
 	Query       url.Values
 	Body        []byte
 	IsBeta      bool
+	// Headers holds the extra headers of a request sent with headers. It is
+	// nil for a request sent without them.
+	Headers http.Header
 }
 
 type recordingClient struct {
@@ -32,7 +38,24 @@ type recordingClient struct {
 	Errors []error
 }
 
-var _ resources.Client = &recordingClient{}
+var _ resources.HeaderClient = &recordingClient{}
+
+// MakeRequestWithHeaders records the extra headers and answers as
+// MakeRequest does.
+func (client *recordingClient) MakeRequestWithHeaders(
+	accessToken string,
+	method string,
+	path string,
+	contentType string,
+	query url.Values,
+	body []byte,
+	isBeta bool,
+	headers http.Header,
+) ([]byte, error) {
+	response, err := client.MakeRequest(accessToken, method, path, contentType, query, body, isBeta)
+	client.Requests[len(client.Requests)-1].Headers = headers
+	return response, err
+}
 
 func (client *recordingClient) MakeRequest(
 	accessToken string,
@@ -352,6 +375,9 @@ func TestClientUpdateVariation(t *testing.T) {
 	assert.NotContains(t, string(request.Body), `"mode"`)
 }
 
+// The API rejects an empty model config key with a 400, so a variation
+// without a model config leaves the field out and LaunchDarkly keeps its
+// value. The other owned fields are sent empty to clear them.
 func TestClientUpdateVariationSendsEmptyOwnedFieldsToClearThem(t *testing.T) {
 	transport := &recordingClient{}
 	client := NewClient(transport, "token", "https://example.com")
@@ -367,10 +393,10 @@ func TestClientUpdateVariationSendsEmptyOwnedFieldsToClearThem(t *testing.T) {
 	assert.JSONEq(t, `{
 		"name": "Helpful",
 		"instructions": "",
-		"modelConfigKey": "",
 		"model": {},
 		"outputFormat": {}
 	}`, string(transport.Requests[0].Body))
+	assert.NotContains(t, string(transport.Requests[0].Body), `"modelConfigKey"`)
 }
 
 func TestClientUpdateCompletionVariationOmitsAgentFields(t *testing.T) {
@@ -598,4 +624,194 @@ func testVariation(mode syncdomain.VariationMode) syncdomain.Variation {
 		ModelConfigKey: "claude",
 		Model:          map[string]any{"modelName": "claude-3-5-sonnet"},
 	}
+}
+
+// A client with a source sends it in LD-Sync-Source with every read and
+// write, so LaunchDarkly knows which repository syncs.
+func TestClientWithSourceSendsTheSyncSourceHeader(t *testing.T) {
+	transport := &recordingClient{Responses: [][]byte{[]byte(`[]`), nil}}
+	client := NewClient(transport, "token", "https://example.com").WithSource("git:example/repo")
+
+	_, err := client.ModelConfigs("project")
+	require.NoError(t, err)
+	err = client.ArchiveVariation("project", "support", "default")
+	require.NoError(t, err)
+
+	require.Len(t, transport.Requests, 2)
+	for _, request := range transport.Requests {
+		assert.Equal(t, "git:example/repo", request.Headers.Get(SyncSourceHeader), request.Method+" "+request.Path)
+	}
+}
+
+// A client without a source sends no sync source header.
+func TestClientWithoutSourceSendsNoSyncSourceHeader(t *testing.T) {
+	transport := &recordingClient{Responses: [][]byte{[]byte(`[]`)}}
+	client := NewClient(transport, "token", "https://example.com")
+
+	_, err := client.ModelConfigs("project")
+
+	require.NoError(t, err)
+	require.Len(t, transport.Requests, 1)
+	assert.Nil(t, transport.Requests[0].Headers)
+}
+
+// plainClient cannot send extra headers. It holds the recording client in a
+// field, so that the header method is not promoted.
+type plainClient struct {
+	inner *recordingClient
+}
+
+var _ resources.Client = plainClient{}
+
+func (client plainClient) MakeRequest(
+	accessToken string,
+	method string,
+	path string,
+	contentType string,
+	query url.Values,
+	body []byte,
+	isBeta bool,
+) ([]byte, error) {
+	return client.inner.MakeRequest(accessToken, method, path, contentType, query, body, isBeta)
+}
+
+func (client plainClient) MakeUnauthenticatedRequest(method, path string, body []byte) ([]byte, error) {
+	return client.inner.MakeUnauthenticatedRequest(method, path, body)
+}
+
+// A transport that cannot send headers still gets the request.
+func TestClientWithSourceFallsBackToAPlainTransport(t *testing.T) {
+	inner := &recordingClient{Responses: [][]byte{[]byte(`[]`)}}
+	client := NewClient(plainClient{inner: inner}, "token", "https://example.com").WithSource("git:example/repo")
+
+	_, err := client.ModelConfigs("project")
+
+	require.NoError(t, err)
+	require.Len(t, inner.Requests, 1)
+	assert.Nil(t, inner.Requests[0].Headers)
+}
+
+// A rate limited request is sent again after the wait that LaunchDarkly asked
+// for, and the response of the retry is the result.
+func TestClientRetriesARateLimitedRequest(t *testing.T) {
+	limited := errors.New(`{"code":"rate_limited","message":"You've exceeded the API rate limit.","statusCode":429,"retryAfter":"2"}`)
+	transport := &recordingClient{
+		Errors:    []error{limited, limited, nil},
+		Responses: [][]byte{nil, nil, []byte(`{"key":"support"}`)},
+	}
+	client := NewClient(transport, "token", "https://example.test")
+	var waits []time.Duration
+	client.sleep = func(wait time.Duration) { waits = append(waits, wait) }
+
+	response, err := client.read("get config", "production", nil, "api/v2/projects/production/ai-configs/support")
+
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"key":"support"}`, string(response))
+	assert.Len(t, transport.Requests, 3)
+	assert.Equal(t, []time.Duration{2 * time.Second, 2 * time.Second}, waits)
+}
+
+// Without a Retry-After, the retries back off. When every retry is rate
+// limited, the error says so and names the next step.
+func TestClientReportsARateLimitThatStays(t *testing.T) {
+	limited := errors.New(`{"code":"rate_limited","message":"You've exceeded the API rate limit.","statusCode":429}`)
+	transport := &recordingClient{Err: limited}
+	client := NewClient(transport, "token", "https://example.test")
+	var waits []time.Duration
+	client.sleep = func(wait time.Duration) { waits = append(waits, wait) }
+
+	_, err := client.mutate(mutation{
+		method: http.MethodPost, action: "create", resource: "tool", key: "cancel", body: map[string]string{"key": "cancel"},
+	}, "api/v2/projects/production/ai-tools")
+
+	require.Error(t, err)
+	assert.Len(t, transport.Requests, 1+rateLimitRetries)
+	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}, waits)
+	assert.True(t, IsRateLimited(err))
+	code, message, suggestion, ok := ResponseDetails(err)
+	require.True(t, ok)
+	assert.Equal(t, "rate_limited", code)
+	assert.Equal(t, `create tool "cancel": LaunchDarkly rate limited the request, and the retries did not get through`, message)
+	assert.Equal(t, "Wait a moment and run the command again. Sync continues from where it stopped.", suggestion)
+	assert.False(t, MutationMayHaveSucceeded(err), "a 429 is a definite result")
+}
+
+func TestRetryAfterReadsSecondsAndDates(t *testing.T) {
+	wait, ok := RetryAfter(errors.New(`{"statusCode":429,"retryAfter":"5"}`))
+	assert.True(t, ok)
+	assert.Equal(t, 5*time.Second, wait)
+
+	_, ok = RetryAfter(errors.New(`{"statusCode":429}`))
+	assert.False(t, ok)
+
+	wait, ok = RetryAfter(errors.New(`{"statusCode":429,"retryAfter":"` + time.Now().Add(time.Minute).UTC().Format(http.TimeFormat) + `"}`))
+	assert.True(t, ok)
+	assert.Greater(t, wait, 50*time.Second)
+}
+
+// A Retry-After above the cap waits for the cap, so that one response cannot
+// stall the command.
+func TestClientCapsTheRateLimitWait(t *testing.T) {
+	limited := errors.New(`{"code":"rate_limited","message":"You've exceeded the API rate limit.","statusCode":429,"retryAfter":"600"}`)
+	transport := &recordingClient{
+		Errors:    []error{limited, nil},
+		Responses: [][]byte{nil, []byte(`{"key":"support"}`)},
+	}
+	client := NewClient(transport, "token", "https://example.test")
+	var waits []time.Duration
+	client.sleep = func(wait time.Duration) { waits = append(waits, wait) }
+
+	_, err := client.read("get config", "production", nil, "api/v2/projects/production/ai-configs/support")
+
+	require.NoError(t, err)
+	assert.Len(t, transport.Requests, 2)
+	assert.Equal(t, []time.Duration{maxRateLimitWait}, waits)
+}
+
+// When the context ends during the wait, the client sends no retry. The
+// error keeps the 429 response, so that the write counts as not applied, and
+// it matches the error of the context.
+func TestClientStopsTheRateLimitRetryWhenTheContextEnds(t *testing.T) {
+	limited := lderrors.NewError(`{"code":"rate_limited","message":"You've exceeded the API rate limit.","statusCode":429,"retryAfter":"2"}`)
+	transport := &recordingClient{Err: limited}
+	ctx, cancel := context.WithCancel(context.Background())
+	client := NewClient(transport, "token", "https://example.test").WithContext(ctx)
+	client.sleep = func(time.Duration) { cancel() }
+
+	_, err := client.mutate(mutation{
+		method: http.MethodPost, action: "create", resource: "tool", key: "cancel", body: map[string]string{"key": "cancel"},
+	}, "api/v2/projects/production/ai-tools")
+
+	require.Error(t, err)
+	assert.Len(t, transport.Requests, 1, "no retry after the context ended")
+	assert.ErrorIs(t, err, context.Canceled)
+	var apiErr lderrors.Error
+	assert.ErrorAs(t, err, &apiErr)
+	var stopped stoppedRetryError
+	assert.ErrorAs(t, err, &stopped)
+	assert.True(t, IsRateLimited(err), "the 429 response stays in the error")
+	assert.False(t, MutationMayHaveSucceeded(err), "a 429 means that the write was not applied")
+	code, message, suggestion, ok := ResponseDetails(err)
+	require.True(t, ok)
+	assert.Equal(t, "rate_limited", code)
+	assert.Equal(t, `create tool "cancel": LaunchDarkly rate limited the request, and the command stopped before the retry`, message)
+	assert.Equal(t, "Wait a moment and run the command again. Sync continues from where it stopped.", suggestion)
+}
+
+// The real wait ends with the context, before the Retry-After passes.
+func TestClientWaitEndsWithTheContext(t *testing.T) {
+	limited := errors.New(`{"code":"rate_limited","message":"You've exceeded the API rate limit.","statusCode":429,"retryAfter":"30"}`)
+	transport := &recordingClient{Err: limited}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	client := NewClient(transport, "token", "https://example.test").WithContext(ctx)
+
+	started := time.Now()
+	_, err := client.read("get config", "production", nil, "api/v2/projects/production/ai-configs/support")
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.True(t, IsRateLimited(err))
+	assert.Less(t, time.Since(started), 5*time.Second)
+	assert.Len(t, transport.Requests, 1)
 }

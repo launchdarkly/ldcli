@@ -282,7 +282,6 @@ func TestYAMLUnsafeFormsAreReadOnly(t *testing.T) {
 		source string
 		path   string
 	}{
-		{name: "block scalar", source: "prompt: |\n  Help the user.\n", path: "prompt"},
 		{name: "anchor", source: "prompt: &shared \"Help\"\n", path: "prompt"},
 		{name: "alias", source: "base: &shared \"Help\"\nprompt: *shared\n", path: "prompt"},
 		{name: "merge", source: "base: &base\n  prompt: Help\nagent:\n  <<: *base\n", path: "agent.prompt"},
@@ -541,4 +540,25 @@ func TestMapTypeMismatchUsesStableCode(t *testing.T) {
 	problem, ok := syncdomain.ProblemFrom(err)
 	require.True(t, ok)
 	assert.Equal(t, syncdomain.ErrorMapTypeMismatch, problem.Code)
+}
+
+// A block scalar, which CrewAI's agents.yaml uses for every prompt, syncs
+// in both directions and keeps the indent of the file.
+func TestYAMLBlockScalarsSync(t *testing.T) {
+	source := []byte("researcher:\n  role: >\n    Senior Researcher\n  backstory: |\n    Ten years in support.\n    Knows every rule.\n")
+	root, err := adapter.ParseDocument(adapter.Document{Path: "agents.yaml", Data: source}, "yaml")
+	require.NoError(t, err)
+
+	backstory, err := root.Resolve("researcher.backstory")
+	require.NoError(t, err)
+	assert.Equal(t, adapter.CapabilityDirect, backstory.Capability)
+	assert.Equal(t, "Ten years in support.\nKnows every rule.\n", backstory.Value)
+	role, err := root.Resolve("researcher.role")
+	require.NoError(t, err)
+	assert.Equal(t, "Senior Researcher\n", role.Value)
+
+	encoded, err := backstory.Encode("Twenty years in support.\n")
+	require.NoError(t, err)
+	updated := string(source[:backstory.Start]) + string(encoded) + string(source[backstory.End:])
+	assert.Equal(t, "researcher:\n  role: >\n    Senior Researcher\n  backstory: |\n    Twenty years in support.\n", updated)
 }

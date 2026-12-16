@@ -22,6 +22,15 @@ type Node struct {
 	Fields     map[string]*Node
 	Items      []*Node
 	Collection bool
+	// Framework marks a top-level collection of a code adapter that sync
+	// fills from the calls of the supported frameworks, such as agents,
+	// prompts, and tools. A selector that misses in an empty one gets
+	// advice about frameworks instead of a list of paths.
+	Framework bool
+	// Call is the framework call that defines a resource, such as
+	// openai-agent or langchain-prompt. It is empty for a resource that no
+	// framework call defines, such as a constant.
+	Call       string
 	Start      int
 	End        int
 	File       string
@@ -29,6 +38,34 @@ type Node struct {
 	Reason     string
 	Code       syncdomain.ErrorCode
 	Encode     func(any) ([]byte, error)
+	// References lists the constants that a read-only expression reads,
+	// such as the names in an f-string, a sum, or a call, so that a change
+	// of one of them counts as a change of the expression.
+	References []ConstantReference
+}
+
+// ConstantReference names a constant that an expression reads: the file and
+// the byte span of the literal that holds the value of the constant. An
+// empty File is the file of the expression.
+type ConstantReference struct {
+	File  string
+	Start int
+	End   int
+}
+
+// ReferenceTo returns the reference of a resolved constant, or false when
+// the node is nil or has no span.
+func ReferenceTo(constant *Node) (ConstantReference, bool) {
+	if constant == nil || constant.End <= constant.Start {
+		return ConstantReference{}, false
+	}
+	return ConstantReference{File: constant.File, Start: constant.Start, End: constant.End}, true
+}
+
+// Expression reports whether a node is a value that sync cannot read and
+// that has no readable parts: no value, no fields, and no items.
+func (node *Node) Expression() bool {
+	return node != nil && node.Value == nil && len(node.Fields) == 0 && len(node.Items) == 0 && node.Reason != ""
 }
 
 // PositionalIDReason marks the id of a resource that has no name of its own,
@@ -121,7 +158,9 @@ func ReadOnly(start, end int, reason string) *Node {
 func Collections(collections map[string][]*Node) *Node {
 	fields := make(map[string]*Node, len(collections))
 	for name, items := range collections {
-		fields[name] = &Node{Items: items, Collection: true}
+		// Constants come from assignments, not from framework calls, so an
+		// empty constants collection gets no advice about frameworks.
+		fields[name] = &Node{Items: items, Collection: true, Framework: name != "constants"}
 	}
 	return &Node{Fields: fields}
 }
@@ -135,6 +174,14 @@ func Resource(id string, fields map[string]*Node) *Node {
 	}
 	fields["id"] = &Node{Value: id}
 	return &Node{Fields: fields}
+}
+
+// ResourceAt returns a resource that records the byte span of its
+// definition, so that a list of the file can name the line of the resource.
+func ResourceAt(id string, fields map[string]*Node, start, end int) *Node {
+	resource := Resource(id, fields)
+	resource.Start, resource.End = start, end
+	return resource
 }
 
 // Clone returns a deep copy of the node tree, so that a change to one use of

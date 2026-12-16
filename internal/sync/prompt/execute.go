@@ -217,6 +217,20 @@ func executePlan(
 	return outcomes, next, errors.Join(failures...)
 }
 
+// createConfig creates the config of a variation that a create needs, with
+// the name of its key and the mode of the variation. A config that another
+// working copy created after the plan is kept, and the variation create that
+// follows decides the rest.
+func createConfig(client syncapi.Client, projectKey, configKey string, mode syncdomain.VariationMode) error {
+	err := client.CreateConfig(projectKey, syncapi.Config{
+		Key: configKey, Name: syncdomain.DisplayName(configKey), Mode: mode,
+	})
+	if err != nil && !syncapi.IsConflict(err) {
+		return err
+	}
+	return nil
+}
+
 // verifySourceGroup checks the local result of every member of a document
 // group, and returns the first mismatch with the resource that it belongs to.
 func verifySourceGroup(repositoryRoot string, resources []PlannedResource) error {
@@ -702,6 +716,11 @@ func applyServerChange(
 		if variation, err = attachments.resolveVariation(projectKey, *resource.Local); err != nil {
 			return nil, err
 		}
+		if resource.createsConfig {
+			if err := createConfig(client, projectKey, configKey, variation.Mode); err != nil {
+				return nil, err
+			}
+		}
 		writeErr = client.CreateVariation(projectKey, configKey, variation)
 	case ActionUpdateServer:
 		local := *resource.Local
@@ -735,6 +754,26 @@ func applyServerChange(
 	}
 	if writeErr == nil {
 		return pinsOf(variation), nil
+	}
+	if syncapi.IsForbidden(writeErr) {
+		// The sync lock rejects a caller who holds the permission, so the
+		// message from LaunchDarkly is the cause, not the role.
+		if syncapi.ResponseCode(writeErr) == "managed_in_code" {
+			problem := syncdomain.NewProblem(
+				syncdomain.ErrorVariationManagedInCode,
+				fmt.Sprintf("LaunchDarkly rejected the write of variation %q of AI Config %q because it is managed in code", variationKey, configKey),
+				"Run sync from the repository that LaunchDarkly records as the source of this variation.",
+			).WithResource(resource.ID)
+			problem.Cause = writeErr
+			return nil, problem
+		}
+		problem := syncdomain.NewProblem(
+			syncdomain.ErrorSyncVariationForbidden,
+			fmt.Sprintf("your role cannot write variation %q of AI Config %q in project %q", variationKey, configKey, projectKey),
+			fmt.Sprintf("Ask a LaunchDarkly admin to grant your role the updateAIConfigVariation action on the AI Config proj/%s:env/*:aiconfig/%s.", projectKey, configKey),
+		).WithResource(resource.ID)
+		problem.Cause = writeErr
+		return nil, problem
 	}
 	createConflict := resource.Action == ActionCreateServer && syncapi.IsConflict(writeErr)
 	if !syncapi.MutationMayHaveSucceeded(writeErr) && !createConflict {

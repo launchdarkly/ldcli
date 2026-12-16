@@ -3,6 +3,7 @@ package prompt
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 
@@ -24,7 +25,7 @@ import (
 // In watch mode, watcher is not nil. A file change during the review returns
 // errRefreshWatchPlan, so that the watch loop builds a new plan.
 func (runner Runner) runWorkspaceSync(options Options, workspace syncWorkspace, watcher *sourceWatcher) error {
-	return runner.runWorkspaceSyncWithSource(options, workspace, watcher, nil)
+	return runner.runWorkspaceSyncWithSource(options, workspace, watcher, nil, linkIntent{})
 }
 
 func (runner Runner) runWorkspaceSyncWithSource(
@@ -32,6 +33,7 @@ func (runner Runner) runWorkspaceSyncWithSource(
 	workspace syncWorkspace,
 	watcher *sourceWatcher,
 	prepared *synclink.Prepared,
+	intent linkIntent,
 ) error {
 	options = options.withDefaults()
 	client := runner.api(options)
@@ -48,18 +50,19 @@ func (runner Runner) runWorkspaceSyncWithSource(
 	target := options.syncAction()
 	var link *sourceLink
 	if prepared != nil {
-		link = &sourceLink{id: prepared.ID, proposal: &prepared.Definition}
+		link = &sourceLink{id: prepared.ID, proposal: &prepared.Definition, intent: intent}
 	}
 	reviewed, err := workspace.loadStateWithSource(client, options.Scope, target.Filter, link)
 	if err != nil {
 		return err
 	}
+	reviewed.plan.flagNotes = ignoredConflictChoices(options.ConflictPolicy, reviewed.plan)
 	if prepared != nil {
 		reviewed.plan.ForceConfirmation = true
 		writeDescriptorPreview(options.ErrorOutput, *prepared)
 	}
 	if options.dryRun() {
-		writePlanNotes(options.ErrorOutput, reviewed.plan)
+		writePlanNotes(options.ErrorOutput, reviewed.plan, terminalWidth(options.ErrorOutput))
 		if err := writePlanOutput(options.Output, options.OutputKind, reviewed.plan, options.Diff); err != nil {
 			return err
 		}
@@ -67,6 +70,12 @@ func (runner Runner) runWorkspaceSyncWithSource(
 	}
 
 	interactive := runner.interactive(options)
+	// A resource that LaunchDarkly has a newer version for blocks the sync.
+	// Stop before the conflict questions, because the answers cannot apply.
+	if reviewed.plan.hasServerNewer() {
+		_, err := reviewAndConfirmPlan(options, reviewed.plan, interactive)
+		return err
+	}
 	conflicts, err := resolveConflicts(options, reviewed.plan, options.Input, interactive, watched)
 	switch {
 	case err != nil:
@@ -81,7 +90,7 @@ func (runner Runner) runWorkspaceSyncWithSource(
 	// A conflict that LaunchDarkly wins becomes a pull now, so the source
 	// publication checks run on it before the review, as they did on the
 	// pulls of the unresolved plan.
-	checkSourcePublications(workspace.root, resolved.Resources)
+	checkSourcePublications(workspace.root, resolved.Resources, reviewed.localFiles)
 	proceed, err := reviewAndConfirmPlan(options, resolved, interactive)
 	if err != nil {
 		return err
@@ -99,7 +108,7 @@ func (runner Runner) runWorkspaceSyncWithSource(
 	// Read both sides again, so that no action uses state from before the
 	// review. The descriptor exists now, so the link has no proposal.
 	if link != nil {
-		link = &sourceLink{id: link.id}
+		link = &sourceLink{id: link.id, intent: intent}
 	}
 	current, err := workspace.loadStateWithSource(client, options.Scope, target.Filter, link)
 	if err == nil {
@@ -113,6 +122,9 @@ func (runner Runner) runWorkspaceSyncWithSource(
 		}
 		return err
 	}
+	// The applied output reports the fresh plan, so the fresh plan needs the
+	// notes too. The state did not change, so the notes are the reviewed ones.
+	current.plan.flagNotes = ignoredConflictChoices(options.ConflictPolicy, current.plan)
 	outcomes, err := runner.applyPlan(options, workspace, client, current, conflicts.resolutions)
 	if err != nil && prepared != nil && !lockRecordsLink(workspace, *prepared) && !outcomeSucceeded(outcomes, prepared.ID) {
 		// The apply did not sync the linked resource and did not record the
@@ -122,7 +134,45 @@ func (runner Runner) runWorkspaceSyncWithSource(
 		// content, even when a later step such as the lock write failed.
 		err = errors.Join(err, prepared.Rollback(workspace.local))
 	}
+	if err == nil && prepared != nil {
+		writeRuntimeHint(options.ErrorOutput, options.OutputKind, workspace.root, prepared.ID, prepared.Reference)
+	}
 	return err
+}
+
+// checkManifestWriteAccess makes sure that the role can write the sync
+// manifest of each project that the plan changes, before the first write.
+// Every row that changes the lock patches the manifest, because the manifest
+// records the fingerprint of each synced resource. A pull changes the lock
+// too, so the check covers it, although the local write itself needs no
+// role. The manifest write comes last, so a role without updateSyncManifest
+// would otherwise push its variations or pull its files and then fail, and
+// the manifest would record none of the changes. The check sends one empty
+// manifest patch per project. It assumes that LaunchDarkly checks access before it
+// validates the body, so a denied role gets a 403 and an allowed role gets
+// a 400 or a 2xx, and neither case changes the manifest. If that order ever
+// changes, a denied role gets a 400 too, the check passes, and the run
+// fails at the manifest write as before. Every other error passes too, so
+// the check never blocks a role that has the permission.
+func checkManifestWriteAccess(client syncapi.Client, source string, plan Plan) error {
+	var checked []string
+	for _, resource := range plan.Resources {
+		// A row that another working copy synced writes the manifest too,
+		// even when it is in sync, because the save adopts the remote entry
+		// and sends this copy's entry over it.
+		changesManifest := resource.Action.changesServer() || resource.Action.changesLocal() ||
+			resource.Action == ActionUpdateManifest || resource.Action == ActionRemoveManifest ||
+			resource.SyncedElsewhere
+		if !changesManifest || slices.Contains(checked, resource.ID.ProjectKey) {
+			continue
+		}
+		checked = append(checked, resource.ID.ProjectKey)
+		_, err := client.PatchSyncManifest(resource.ID.ProjectKey, source, nil, nil)
+		if syncapi.IsForbidden(err) {
+			return syncmanifest.WriteForbidden(resource.ID.ProjectKey, err, "Nothing was applied").WithResource(resource.ID)
+		}
+	}
+	return nil
 }
 
 // outcomeSucceeded reports whether the apply succeeded for a resource.
@@ -191,11 +241,16 @@ func (runner Runner) applyPlan(
 	resolutions map[syncdomain.ResourceID]ConflictResolution,
 ) ([]ResourceOutcome, error) {
 	plan := applyConflictResolutions(current.plan, resolutions)
+	if err := checkManifestWriteAccess(client, runner.source, plan); err != nil {
+		return nil, err
+	}
 	outcomes, next, err := executePlan(workspace.root, workspace.local, client, current.baseline.Lock, plan, current.localFiles)
 
 	failures := []error{err}
-	if _, err := workspace.baselines.Save(current.baseline, next); err != nil {
+	baseline := current.baseline.AdoptRemote(settledStaleResources(plan, outcomes))
+	if _, err := workspace.baselines.Save(baseline, next); err != nil {
 		failures = append(failures, err)
+		failUnrecordedRows(plan, outcomes, err)
 	}
 	if err := workspace.local.RemoveEmptyDirectories(); err != nil {
 		failures = append(failures, err)
@@ -203,6 +258,53 @@ func (runner Runner) applyPlan(
 	if err := writeOutcomeOutput(options.Output, options.OutputKind, plan, outcomes); err != nil {
 		failures = append(failures, err)
 	}
-	writeRepinNotes(options.ErrorOutput, plan, outcomes)
+	writeRepinNotes(options.ErrorOutput, plan, outcomes, terminalWidth(options.ErrorOutput))
 	return outcomes, errors.Join(failures...)
+}
+
+// failUnrecordedRows fails each stale row that is in sync whose project the
+// save did not write. The manifest write is the only work of such a row, so
+// the result must not count the row as recorded. The save writes the projects
+// in order and stops at the first failure. A row whose project it wrote is
+// recorded, with or without the sync.lock write, because its lock entry did
+// not change. A row that pushed or pulled keeps its success, because its file
+// or LaunchDarkly change happened.
+func failUnrecordedRows(plan Plan, outcomes []ResourceOutcome, saveErr error) {
+	var written []string
+	var partial *syncmanifest.SaveError
+	if errors.As(saveErr, &partial) {
+		written = partial.Written
+	}
+	stale := make(map[syncdomain.ResourceID]bool, len(plan.Resources))
+	for _, resource := range plan.Resources {
+		if resource.SyncedElsewhere && resource.Action == ActionInSync {
+			stale[resource.ID] = true
+		}
+	}
+	for index := range outcomes {
+		outcome := &outcomes[index]
+		if outcome.Status == OutcomeSucceeded && stale[outcome.ID] && !slices.Contains(written, outcome.ID.ProjectKey) {
+			outcome.Status = OutcomeFailed
+			outcome.Error = fmt.Sprintf("manifest entry not recorded: %s", saveErr)
+		}
+	}
+}
+
+// settledStaleResources returns the resources that another working copy
+// synced after this copy wrote its lock and that this sync settled, so that
+// the save writes their lock entries to the remote manifest.
+func settledStaleResources(plan Plan, outcomes []ResourceOutcome) []syncdomain.ResourceID {
+	succeeded := make(map[syncdomain.ResourceID]bool, len(outcomes))
+	for _, outcome := range outcomes {
+		if outcome.Status == OutcomeSucceeded {
+			succeeded[outcome.ID] = true
+		}
+	}
+	var ids []syncdomain.ResourceID
+	for _, resource := range plan.Resources {
+		if resource.SyncedElsewhere && succeeded[resource.ID] {
+			ids = append(ids, resource.ID)
+		}
+	}
+	return ids
 }

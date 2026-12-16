@@ -81,6 +81,22 @@ func TestDeletedLinkedResourceRequiresDetach(t *testing.T) {
 	)
 }
 
+// A create of a linked resource has nothing in LaunchDarkly for a setting
+// to govern yet, so a missing setting does not block it.
+func TestCreateOfALinkedResourceNeedsNoSetting(t *testing.T) {
+	local := testVariation("local")
+	resources := []PlannedResource{{
+		ID: testResourceID(), Action: ActionCreateServer, Upsert: true, Local: &local,
+		Source: &syncdomain.Reference{File: "agents.py", Format: "python"},
+	}}
+	client := syncapi.NewClient(emptySettingsTransport{}, "token", "https://example.com")
+
+	err := applySourceDirections(client, resources, false)
+
+	require.NoError(t, err)
+	assert.Equal(t, ActionCreateServer, resources[0].Action)
+}
+
 func TestMissingToolSettingIsActionable(t *testing.T) {
 	id := ResourceID{Kind: syncdomain.KindTool, ProjectKey: "project", LookupKey: "lookup"}
 	resources := []PlannedResource{{
@@ -88,7 +104,7 @@ func TestMissingToolSettingIsActionable(t *testing.T) {
 	}}
 	client := syncapi.NewClient(emptySettingsTransport{}, "token", "https://example.com")
 
-	err := applySourceDirections(client, resources)
+	err := applySourceDirections(client, resources, false)
 
 	problem, ok := syncdomain.ProblemFrom(err)
 	require.True(t, ok)
@@ -158,4 +174,96 @@ server.registerTool("lookup", {
 	full, err := syncdomain.FingerprintAttachment("project", attachment)
 	require.NoError(t, err)
 	assert.NotEqual(t, full, manifest.Resources[0].Fingerprint)
+}
+
+// A code-canonical resource pushes only if LaunchDarkly still has the last
+// sync of this working copy. Without a baseline, it pushes as before.
+func TestCodeCanonicalPushChecksTheBaseline(t *testing.T) {
+	local, server := testVariation("local"), testVariation("server")
+	for name, test := range map[string]struct {
+		action      Action
+		baseline    string
+		localFP     string
+		serverFP    string
+		want        Action
+		serverNewer bool
+	}{
+		"local changed":        {ActionUpdateServer, "base", "local", "base", ActionUpdateServer, false},
+		"LaunchDarkly changed": {ActionUpdateLocal, "base", "base", "server", ActionConflict, true},
+		"both changed":         {ActionConflict, "base", "local", "server", ActionConflict, true},
+		"no baseline":          {ActionConflict, "", "local", "server", ActionUpdateServer, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resource := PlannedResource{
+				ID: testResourceID(), Action: test.action, Local: &local, Server: &server,
+				BaselineFingerprint: test.baseline, LocalFingerprint: test.localFP, ServerFingerprint: test.serverFP,
+			}
+
+			enforceDirection(&resource, syncdomain.SyncDirectionCodeCanonical)
+			forced := []PlannedResource{resource}
+			holdNewerPushes(forced, true)
+			resources := []PlannedResource{resource}
+			holdNewerPushes(resources, false)
+			resource = resources[0]
+
+			assert.Equal(t, test.want, resource.Action)
+			assert.Equal(t, test.serverNewer, resource.serverNewer)
+			if !test.serverNewer {
+				assert.Nil(t, resource.Problem)
+				return
+			}
+			require.NotNil(t, resource.Problem)
+			assert.Equal(t, syncdomain.ErrorLaunchDarklyNewer, resource.Problem.Code)
+			assert.Equal(t,
+				"LaunchDarkly has a newer version of variation production/support/default than this working copy's last sync. "+
+					"Pull the latest changes from Git and run sync again, or pass --force to overwrite it.",
+				resource.Problem.Error(),
+			)
+
+			assert.Equal(t, ActionUpdateServer, forced[0].Action, "--force pushes as before")
+			assert.True(t, forced[0].directionOverride)
+			assert.False(t, forced[0].serverNewer)
+			assert.Nil(t, forced[0].Problem)
+			assert.Empty(t, forced[0].Error)
+		})
+	}
+}
+
+// The baseline check does not change the other cases: a server-canonical
+// resource still pulls, and a conflict over a shared attachment still asks.
+func TestBaselineCheckKeepsOtherDirectionsAndAttachmentConflicts(t *testing.T) {
+	local, server := testVariation("local"), testVariation("server")
+	pull := PlannedResource{
+		ID: testResourceID(), Action: ActionConflict, Local: &local, Server: &server,
+		BaselineFingerprint: "base", LocalFingerprint: "local", ServerFingerprint: "server",
+	}
+	enforceDirection(&pull, syncdomain.SyncDirectionServerCanonical)
+	assert.Equal(t, ActionUpdateLocal, pull.Action)
+	assert.False(t, pull.serverNewer)
+
+	attachment := PlannedResource{
+		ID: testResourceID(), Action: ActionConflict, Local: &local, Server: &server, attachmentConflict: true,
+		BaselineFingerprint: "base", LocalFingerprint: "local", ServerFingerprint: "server",
+	}
+	enforceDirection(&attachment, syncdomain.SyncDirectionCodeCanonical)
+	assert.Equal(t, ActionConflict, attachment.Action)
+	assert.False(t, attachment.serverNewer, "the user still chooses a side for the attachment")
+	assert.Nil(t, attachment.Problem)
+
+	// A shared tool that changed in LaunchDarkly also changes the
+	// fingerprint of the variation, so the direction pushes over a newer
+	// version first. The attachment check then makes the row a conflict over
+	// the tool, and the hold keeps that conflict a choice of sides.
+	shared := PlannedResource{
+		ID: testResourceID(), Action: ActionUpdateLocal, Local: &local, Server: &server,
+		BaselineFingerprint: "base", LocalFingerprint: "base", ServerFingerprint: "server",
+	}
+	enforceDirection(&shared, syncdomain.SyncDirectionCodeCanonical)
+	require.Equal(t, ActionUpdateServer, shared.Action)
+	shared.Action, shared.attachmentConflict = ActionConflict, true
+	rows := []PlannedResource{shared}
+	holdNewerPushes(rows, false)
+	assert.Equal(t, ActionConflict, rows[0].Action)
+	assert.False(t, rows[0].serverNewer, "the attachment conflict is not a newer LaunchDarkly version")
+	assert.Nil(t, rows[0].Problem)
 }

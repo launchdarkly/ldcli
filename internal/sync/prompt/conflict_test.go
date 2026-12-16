@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	lderrors "github.com/launchdarkly/ldcli/internal/errors"
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 	synclocal "github.com/launchdarkly/ldcli/internal/sync/local"
 	syncmanifest "github.com/launchdarkly/ldcli/internal/sync/manifest"
@@ -125,7 +126,7 @@ func TestWriteConflictChoice(t *testing.T) {
 func TestResolveConflictsShowsDiffBeforePrompt(t *testing.T) {
 	plan := divergentPlan(t)
 	var output bytes.Buffer
-	input := strings.NewReader("\x1b[B\r")
+	input := strings.NewReader("\x1b[B\x1b[B\r")
 	options := Options{Input: input, ErrorOutput: &output}
 
 	result, err := resolveConflicts(options, plan, input, true, nil)
@@ -297,7 +298,7 @@ func TestRunWorkspaceSyncAppliesConflictChoiceAfterRevalidation(t *testing.T) {
 	localStore, manifestStore := writeConflictWorkspace(t, root, baseline, local)
 	api := &conflictAPI{variation: &server}
 	runner := NewRunner(api)
-	input := strings.NewReader("\x1b[B\r")
+	input := strings.NewReader("\x1b[B\x1b[B\r")
 	runner.isTerminal = func(actual io.Reader, _ io.Writer) bool { return actual == input }
 	var output bytes.Buffer
 
@@ -322,7 +323,7 @@ func TestRunWorkspaceSyncAbortsConflictWithoutWriting(t *testing.T) {
 	localStore, manifestStore := writeConflictWorkspace(t, root, baseline, local)
 	api := &conflictAPI{variation: &server}
 	runner := NewRunner(api)
-	input := strings.NewReader("\x1b[B\x1b[B\r")
+	input := strings.NewReader("\x1b[B\x1b[B\x1b[B\r")
 	runner.isTerminal = func(actual io.Reader, _ io.Writer) bool { return actual == input }
 	var output bytes.Buffer
 
@@ -348,7 +349,7 @@ func TestRunWorkspaceSyncAbortsAttachmentConflictWithoutWriting(t *testing.T) {
 	localStore, manifestStore := writeConflictWorkspace(t, root, baseline, local)
 	api := &conflictAPI{variation: &server, tool: server.Attachments[0]}
 	runner := NewRunner(api)
-	input := strings.NewReader("\x1b[B\x1b[B\r")
+	input := strings.NewReader("\x1b[B\x1b[B\x1b[B\r")
 	runner.isTerminal = func(actual io.Reader, _ io.Writer) bool { return actual == input }
 	var output bytes.Buffer
 
@@ -379,7 +380,7 @@ func TestRunWorkspaceSyncUsesLaunchDarklyForAttachmentConflict(t *testing.T) {
 	localStore, manifestStore := writeConflictWorkspace(t, root, baseline, local)
 	api := &conflictAPI{variation: &server, tool: server.Attachments[0]}
 	runner := NewRunner(api)
-	input := strings.NewReader("\r")
+	input := strings.NewReader("\x1b[B\r")
 	runner.isTerminal = func(actual io.Reader, _ io.Writer) bool { return actual == input }
 	var output bytes.Buffer
 
@@ -393,7 +394,8 @@ func TestRunWorkspaceSyncUsesLaunchDarklyForAttachmentConflict(t *testing.T) {
 	)
 
 	require.NoError(t, err)
-	assert.NotContains(t, api.requests, "PATCH")
+	assert.NotContains(t, api.requests, "PATCH", "a pull writes nothing in LaunchDarkly")
+	assert.Equal(t, 1, api.manifestChecks, "a pull changes the manifest, so the access check runs")
 	assert.Equal(t, "Changed in LaunchDarkly", *api.tool.Tool.Description)
 
 	resources, err := synclocal.CompileWorkspace(root)
@@ -402,6 +404,32 @@ func TestRunWorkspaceSyncUsesLaunchDarklyForAttachmentConflict(t *testing.T) {
 	require.Len(t, resources[0].Variation.Attachments, 1)
 	assert.Equal(t, "Changed in LaunchDarkly", *resources[0].Variation.Attachments[0].Tool.Description)
 	assert.Contains(t, output.String(), "Using LaunchDarkly.")
+}
+
+// A shared tool that changed on both sides is a conflict over the tool, also
+// when the repository owns the variation. The tool changes the version of the
+// variation in LaunchDarkly, but that is not a newer version that only
+// --force replaces, so the row stays a conflict that --conflict can resolve.
+func TestCodeOwnedAttachmentConflictIsAChoiceOfSides(t *testing.T) {
+	root := t.TempDir()
+	baseline, local, server := attachmentConflictVariations()
+	localStore, manifestStore := writeConflictWorkspace(t, root, baseline, local)
+	api := &conflictAPI{variation: &server, tool: server.Attachments[0], direction: "code_canonical"}
+	var output bytes.Buffer
+
+	err := NewRunner(api).runWorkspaceSync(
+		Options{
+			AccessToken: "token", BaseURI: "https://example.test", Yes: true, NoInput: true,
+			Output: &output, ErrorOutput: &output,
+		},
+		syncWorkspace{root: root, local: localStore, baselines: manifestStore},
+		nil,
+	)
+
+	require.Error(t, err)
+	assert.EqualError(t, err, "conflict resolution requires --conflict or --resolve without interactive input")
+	assert.NotContains(t, err.Error()+output.String(), string(syncdomain.ErrorLaunchDarklyNewer))
+	assert.NotContains(t, api.requests, "PATCH")
 }
 
 func attachmentConflictVariations() (syncdomain.Variation, syncdomain.Variation, syncdomain.Variation) {
@@ -496,7 +524,12 @@ func (store *memoryManifestStore) Save(_ syncmanifest.Baseline, next syncmanifes
 type conflictAPI struct {
 	variation *syncdomain.Variation
 	tool      syncdomain.Attachment
-	requests  []string
+	// requests is the method of each request, except the manifest access
+	// checks, which manifestChecks counts.
+	requests       []string
+	manifestChecks int
+	// direction is the sync setting of every resource. Empty is both.
+	direction string
 }
 
 func (api *conflictAPI) MakeRequest(
@@ -504,11 +537,30 @@ func (api *conflictAPI) MakeRequest(
 	method string,
 	path string,
 	_ string,
-	_ url.Values,
+	query url.Values,
 	body []byte,
 	_ bool,
 ) ([]byte, error) {
+	if strings.HasSuffix(path, "/configs/sync/manifests") && method == "PATCH" {
+		// The access check sends an empty patch. A role that has the
+		// permission gets a 400 for the empty body, and the sync goes on.
+		api.manifestChecks++
+		return nil, lderrors.NewError(`{"code":"invalid_request","message":"upserts or deletions required","statusCode":400}`)
+	}
 	api.requests = append(api.requests, method)
+	if strings.HasSuffix(path, "/configs/sync/settings") && method == "GET" {
+		// Every resource resolves to the default setting, with no rule.
+		direction := api.direction
+		if direction == "" {
+			direction = "both"
+		}
+		items := make([]map[string]any, 0, len(query["resources"]))
+		for _, resource := range query["resources"] {
+			kind, lookupKey, _ := strings.Cut(resource, ":")
+			items = append(items, map[string]any{"resourceKind": kind, "resourceLookupKey": lookupKey, "direction": direction})
+		}
+		return json.Marshal(map[string]any{"items": items})
+	}
 	if strings.Contains(path, "/ai-tools/") {
 		if method == "PATCH" {
 			var tool syncdomain.Tool
@@ -542,4 +594,33 @@ func (api *conflictAPI) MakeRequest(
 
 func (*conflictAPI) MakeUnauthenticatedRequest(string, string, []byte) ([]byte, error) {
 	return nil, nil
+}
+
+func TestIgnoredConflictChoicesNameTheFlagAndTheReason(t *testing.T) {
+	id := testResourceID()
+	pulled := PlannedResource{ID: id, Action: ActionUpdateLocal, Direction: syncdomain.SyncDirectionServerCanonical, directionOverride: true}
+	pushed := PlannedResource{ID: id, Action: ActionUpdateServer, Direction: syncdomain.SyncDirectionCodeCanonical, directionOverride: true}
+	free := PlannedResource{ID: id, Action: ActionConflict, Direction: syncdomain.SyncDirectionBoth}
+
+	assert.Empty(t, ignoredConflictChoices(ConflictPolicy{}, Plan{Resources: []PlannedResource{pulled}}), "no flag, no note")
+	assert.Empty(t, ignoredConflictChoices(ConflictPolicy{Default: ConflictUseLocal}, Plan{Resources: []PlannedResource{free}}), "a conflict that the user resolves gets no note")
+	assert.Equal(t, []string{
+		"--conflict=local has no effect on variation production/support/default: a LaunchDarkly rule owns it, so sync pulls.",
+	}, ignoredConflictChoices(ConflictPolicy{Default: ConflictUseLocal}, Plan{Resources: []PlannedResource{pulled}}))
+	assert.Equal(t, []string{
+		"--resolve support/default=launchdarkly has no effect on variation production/support/default: the repository owns it, so sync pushes.",
+	}, ignoredConflictChoices(ConflictPolicy{Overrides: map[ResourceID]ConflictResolution{id: ConflictUseLaunchDarkly}}, Plan{Resources: []PlannedResource{pushed}}))
+}
+
+func TestWriteConflictNamesTheSourceFileOfALinkedVariation(t *testing.T) {
+	conflict := linkedReviewRow(ActionConflict, "Server text", "Local text")
+
+	var output bytes.Buffer
+	require.NoError(t, writeConflict(&output, conflictGroup{resources: []PlannedResource{conflict}}))
+
+	rendered := output.String()
+	assert.Contains(t, rendered, "\n      instructions (changed)\n")
+	assert.Contains(t, rendered, "        --- LaunchDarkly now\n        +++ agents.py (now)\n")
+	assert.Contains(t, rendered, "        -Server text\n        +Local text\n")
+	assert.NotContains(t, rendered, `"instructions"`)
 }

@@ -257,7 +257,7 @@ func missingLocalAttachmentDefinition(id syncdomain.ResourceID) error {
 		syncdomain.ErrorAttachmentDefinitionMissing,
 		fmt.Sprintf("%s %q has no local definition", id.Kind, id.LookupKey),
 		fmt.Sprintf(
-			"Run ldcli sync %ss add --project %s --key %s, or ldcli sync %ss link --project %s --key %s --file <path> --format <format>.",
+			"Run ldcli sync %ss add --project %s --key %s, or ldcli sync %ss link --project %s --key %s --file <path>.",
 			id.Kind, id.ProjectKey, id.LookupKey, id.Kind, id.ProjectKey, id.LookupKey,
 		),
 	).WithResource(id)

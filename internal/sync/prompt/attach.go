@@ -39,6 +39,12 @@ func attachToVariation(store synclocal.Store, client syncapi.Client, options att
 	if err != nil {
 		return err
 	}
+	// A named key reads one resource, and a missing one gets its own error.
+	if options.Key == "" {
+		if err := requireAttachments(client, projectKey, options.Kind); err != nil {
+			return err
+		}
+	}
 	target, err := selectManagedVariation(variations, projectKey, options)
 	if err != nil {
 		return err
@@ -64,15 +70,75 @@ func attachToVariation(store synclocal.Store, client syncapi.Client, options att
 	if err := variation.Validate(); err != nil {
 		return err
 	}
-
-	configKey, _, err := target.ID().VariationKeys()
+	configKey, variationKey, err := target.ID().VariationKeys()
 	if err != nil {
+		return err
+	}
+	if target.Source != nil {
+		// A linked variation has a descriptor and no managed file. The
+		// attachment goes into the tools or skills list of the descriptor.
+		// A descriptor without the list does not know the attachments that
+		// the variation has in LaunchDarkly, so the list starts from them.
+		// The store reads them only when it needs them.
+		existing := func() ([]syncdomain.Attachment, error) {
+			return serverAttachments(client, options.RepositoryRoot, projectKey, configKey, variationKey, options.Kind)
+		}
+		_, err = store.AttachToDescriptor(target.ID(), attachment, existing)
 		return err
 	}
 	_, err = store.ReplaceVariations([]synclocal.VariationReplacement{{
 		ProjectKey: projectKey, ConfigKey: configKey, Variation: variation,
 	}})
 	return err
+}
+
+// serverAttachments reads the tools or the skills that a variation has in
+// LaunchDarkly, with their content. An attachment with a local file keeps
+// its local content, as the attached one does. A variation that
+// LaunchDarkly does not have gives no list.
+func serverAttachments(
+	client syncapi.Client,
+	repositoryRoot, projectKey, configKey, variationKey string,
+	kind syncdomain.AttachmentKind,
+) ([]syncdomain.Attachment, error) {
+	state, err := client.ReadVariation(projectKey, configKey, variationKey)
+	if err != nil {
+		return nil, err
+	}
+	if !state.Exists {
+		return nil, nil
+	}
+	attachments := make([]syncdomain.Attachment, 0, len(state.Variation.Refs(kind)))
+	for _, ref := range state.Variation.Refs(kind) {
+		id := syncdomain.ResourceID{Kind: syncdomain.Kind(kind), ProjectKey: projectKey, LookupKey: ref.Key}
+		attachment, err := localAttachment(repositoryRoot, id)
+		if err != nil {
+			return nil, err
+		}
+		if attachment == nil {
+			remote, err := client.ReadAttachment(projectKey, kind, ref.Key)
+			if err != nil {
+				return nil, err
+			}
+			attachment = &remote
+		}
+		attachments = append(attachments, *attachment)
+	}
+	return attachments, nil
+}
+
+// requireAttachments stops an attach that has no key when the project has no
+// tool or skill of the kind. It runs before the variation step, so that the
+// user does not answer every prompt only to find an empty list at the end.
+func requireAttachments(client syncapi.Client, projectKey string, kind syncdomain.AttachmentKind) error {
+	page, err := client.SearchAttachments(projectKey, kind, "", 1, 0)
+	if err != nil {
+		return err
+	}
+	if len(page.Items) == 0 && page.TotalCount == 0 {
+		return fmt.Errorf("project %q has no %ss to attach. Create one in LaunchDarkly first.", projectKey, kind)
+	}
+	return nil
 }
 
 // localAttachment reads the local file of an attachment. It returns nil when

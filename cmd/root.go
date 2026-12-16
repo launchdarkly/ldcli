@@ -258,7 +258,7 @@ func NewRootCommand(
 		cliflags.OutputFlag,
 		"o",
 		defaultOutput,
-		cliflags.OutputFlagDescription,
+		cliflags.OutputFlagHelp,
 	)
 	err = viper.BindPFlag(cliflags.OutputFlag, cmd.PersistentFlags().Lookup(cliflags.OutputFlag))
 	if err != nil {

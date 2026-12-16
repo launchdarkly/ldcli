@@ -242,3 +242,51 @@ const team = [new Agent({ name: "triage", instructions: "NEW" }), new Agent({ na
 	assert.Equal(t, "A", *projection.(syncdomain.VariationProjection).Instructions, "a named agent keeps its id wherever it moves")
 	assert.Empty(t, selections, "a name is a stable identity")
 }
+
+func TestTypeScriptAndJavaScriptStringConstantNeedsNoMap(t *testing.T) {
+	source := fixtureFile(t, "typescript/langchain.ts")
+	id := syncdomain.VariationID("project", "config", "default")
+	for format, file := range map[string]string{"typescript": "langchain.ts", "javascript": "langchain.js"} {
+		t.Run(format, func(t *testing.T) {
+			bundle := adaptertest.Bundle(file, source)
+			resolved, err := adapter.ResolveReference(bundle, id, syncdomain.Reference{
+				File: file, Format: format, Select: `constants[id="build.prompt"]`,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, map[string]string{"prompt": "$"}, resolved.Map)
+
+			projection, err := adapter.ParseSource(bundle, id, resolved)
+			require.NoError(t, err)
+			variation := projection.(syncdomain.VariationProjection)
+			require.NotNil(t, variation.Instructions)
+			assert.Equal(t, "Function-local prompt.", *variation.Instructions)
+		})
+	}
+}
+
+// A select that picks an object, such as an agent, still needs --map in
+// TypeScript and JavaScript files. The problem lists the fields of the object.
+func TestTypeScriptAndJavaScriptObjectSelectStillNeedsMap(t *testing.T) {
+	source := []byte(`import { Agent } from "@openai/agents";
+const support = new Agent({
+  instructions: "Help with orders.",
+  model: "gpt-5",
+});
+`)
+	id := syncdomain.VariationID("project", "support", "default")
+	for format, file := range map[string]string{"typescript": "agents.ts", "javascript": "agents.js"} {
+		t.Run(format, func(t *testing.T) {
+			_, err := adapter.ResolveReference(adaptertest.Bundle(file, source), id, syncdomain.Reference{
+				File: file, Format: format, Select: `agents[id="support"]`,
+			})
+
+			problem, ok := syncdomain.ProblemFrom(err)
+			require.True(t, ok, "error: %v", err)
+			assert.Equal(t, syncdomain.ErrorInvalidReference, problem.Code)
+			assert.Equal(t, "map is required because the selected value is not a string", problem.Message)
+			assert.Equal(t, "Pass --map, for example --map prompt=<path>. Fields of the selected value: instructions, model.",
+				problem.Suggestion)
+			assert.Equal(t, file, problem.File)
+		})
+	}
+}

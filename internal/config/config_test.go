@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -299,4 +301,76 @@ func TestDevServerConfigurationRejectsInvalidBooleans(t *testing.T) {
 			assert.EqualError(t, err, key+" must be true or false")
 		})
 	}
+}
+
+func TestCheckNoTokenExists(t *testing.T) {
+	writeConfig := func(t *testing.T, contents string) string {
+		t.Helper()
+
+		path := filepath.Join(t.TempDir(), "config.yml")
+		require.NoError(t, os.WriteFile(path, []byte(contents), 0o600))
+
+		return path
+	}
+
+	t.Run("returns no error when the file has no access token", func(t *testing.T) {
+		path := writeConfig(t, "project: test-project\n")
+
+		err := config.CheckNoTokenExists(path)
+
+		assert.NoError(t, err)
+	})
+
+	t.Run("returns no error when the access token is empty", func(t *testing.T) {
+		path := writeConfig(t, "access-token: \"\"\n")
+
+		err := config.CheckNoTokenExists(path)
+
+		assert.NoError(t, err)
+	})
+
+	t.Run("returns no error when the file is empty", func(t *testing.T) {
+		path := writeConfig(t, "")
+
+		err := config.CheckNoTokenExists(path)
+
+		assert.NoError(t, err)
+	})
+
+	t.Run("returns an error when the file has an access token", func(t *testing.T) {
+		path := writeConfig(t, "access-token: test-access-token\n")
+
+		err := config.CheckNoTokenExists(path)
+
+		assert.EqualError(
+			t,
+			err,
+			"Your access token is already set. Remove it from the config if you wish to reset it.",
+		)
+	})
+
+	t.Run("does not echo the access token in the error", func(t *testing.T) {
+		path := writeConfig(t, "access-token: secret-token-value\n")
+
+		err := config.CheckNoTokenExists(path)
+
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "secret-token-value")
+	})
+
+	t.Run("returns an error when the file does not exist", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "missing.yml")
+
+		err := config.CheckNoTokenExists(path)
+
+		assert.ErrorContains(t, err, "unable to open config file")
+	})
+
+	t.Run("returns an error when the file is not valid yaml", func(t *testing.T) {
+		path := writeConfig(t, "access-token: [unclosed\n")
+
+		err := config.CheckNoTokenExists(path)
+
+		assert.EqualError(t, err, "config file is invalid yaml")
+	})
 }

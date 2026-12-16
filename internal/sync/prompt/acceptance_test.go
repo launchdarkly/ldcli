@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -34,13 +35,28 @@ type directAPI struct {
 	variation      *syncdomain.Variation
 	variationState string
 	// configMode is the mode of the config "support". The empty mode is agent.
-	configMode   syncdomain.VariationMode
-	modelConfigs []syncapi.ModelConfig
-	tools        map[string]versionedTool
-	skills       map[string]versionedSkill
-	manifest     *syncapi.SyncManifest
-	directions   map[string]syncdomain.SyncDirection
-	requests     []string
+	configMode syncdomain.VariationMode
+	// configMissing makes every read of the config "support" a 404 until a
+	// create of the config, as a project without the config does.
+	configMissing bool
+	modelConfigs  []syncapi.ModelConfig
+	// modelConfigsErr fails the list of model configs.
+	modelConfigsErr error
+	// modelConfigVersions holds every version of a model config by key,
+	// newest first, as LaunchDarkly lists them.
+	modelConfigVersions map[string][]syncapi.ModelConfig
+	tools               map[string]versionedTool
+	skills              map[string]versionedSkill
+	manifest            *syncapi.SyncManifest
+	directions          map[string]syncdomain.SyncDirection
+	// patterns is the matchedResourcePattern of each resource, such as
+	// "variation:support/default". A resource without one matched no rule.
+	patterns map[string]string
+	// settingsReadErr fails each read of the sync settings.
+	settingsReadErr error
+	requests        []string
+	// syncSources is the LD-Sync-Source header of each request, in order.
+	syncSources []string
 	// expandTools makes each read of the variation add the content of its
 	// tools to model.parameters.tools, as LaunchDarkly does.
 	expandTools bool
@@ -52,10 +68,15 @@ type directAPI struct {
 	// onRequest runs before each request, so that it can change LaunchDarkly
 	// between two reads, as another working copy does.
 	onRequest func(method, path string)
-	// manifestWriteErr fails each write of the remote manifest.
+	// manifestWriteErr fails each write of the remote manifest that has
+	// changes. The empty patch of the access check passes.
 	manifestWriteErr error
+	// manifestPreflightErr fails the empty patch of the access check.
+	manifestPreflightErr error
 	// toolWriteErr fails each update of a tool.
 	toolWriteErr error
+	// variationWriteErr fails each update of a variation.
+	variationWriteErr error
 }
 
 type notFoundAPI struct{}
@@ -88,6 +109,22 @@ type directAPIVariation struct {
 
 var _ resources.Client = &directAPI{}
 
+// MakeRequestWithHeaders records the sync source header of each request and
+// answers as MakeRequest does.
+func (api *directAPI) MakeRequestWithHeaders(
+	accessToken string,
+	method string,
+	path string,
+	contentType string,
+	query url.Values,
+	body []byte,
+	isBeta bool,
+	headers http.Header,
+) ([]byte, error) {
+	api.syncSources = append(api.syncSources, headers.Get(syncapi.SyncSourceHeader))
+	return api.MakeRequest(accessToken, method, path, contentType, query, body, isBeta)
+}
+
 func (api *directAPI) MakeRequest(
 	_ string,
 	method string,
@@ -101,13 +138,25 @@ func (api *directAPI) MakeRequest(
 	if api.onRequest != nil {
 		api.onRequest(method, path)
 	}
+	if api.variationWriteErr != nil && method == http.MethodPatch && strings.Contains(path, "/ai-configs/support/variations/") {
+		return nil, api.variationWriteErr
+	}
 	if strings.HasSuffix(path, "/configs/sync/manifests") {
-		if api.manifestWriteErr != nil && method != http.MethodGet {
+		// An empty patch is the access check that runs before the first
+		// write. A patch with changes is the write of the baseline.
+		if method == http.MethodPatch && isEmptyManifestPatch(body) {
+			if api.manifestPreflightErr != nil {
+				return nil, api.manifestPreflightErr
+			}
+		} else if api.manifestWriteErr != nil && method != http.MethodGet {
 			return nil, api.manifestWriteErr
 		}
 		return handleManifestRequest(api.manifest, method, query, body)
 	}
 	if strings.HasSuffix(path, "/configs/sync/settings") && method == http.MethodGet {
+		if api.settingsReadErr != nil {
+			return nil, api.settingsReadErr
+		}
 		items := make([]map[string]any, 0, len(query["resources"]))
 		for _, resource := range query["resources"] {
 			kind, lookupKey, _ := strings.Cut(resource, ":")
@@ -115,9 +164,13 @@ func (api *directAPI) MakeRequest(
 			if configured := api.directions[resource]; configured != "" {
 				direction = configured
 			}
-			items = append(items, map[string]any{
+			item := map[string]any{
 				"resourceKind": kind, "resourceLookupKey": lookupKey, "direction": direction,
-			})
+			}
+			if pattern := api.patterns[resource]; pattern != "" {
+				item["matchedResourcePattern"] = pattern
+			}
+			items = append(items, item)
 		}
 		return json.Marshal(map[string]any{"items": items})
 	}
@@ -128,6 +181,20 @@ func (api *directAPI) MakeRequest(
 			api.onCreate()
 		}
 		return nil, api.createErr
+	}
+	if strings.HasSuffix(path, "/ai-tools") && method == http.MethodGet {
+		items := make([]versionedTool, 0, len(api.tools))
+		for _, key := range slices.Sorted(maps.Keys(api.tools)) {
+			items = append(items, api.tools[key])
+		}
+		return json.Marshal(map[string]any{"items": items, "totalCount": len(items)})
+	}
+	if strings.HasSuffix(path, "/ai-configs/skills") && method == http.MethodGet {
+		items := make([]versionedSkill, 0, len(api.skills))
+		for _, key := range slices.Sorted(maps.Keys(api.skills)) {
+			items = append(items, api.skills[key])
+		}
+		return json.Marshal(map[string]any{"items": items, "totalCount": len(items)})
 	}
 	if strings.HasSuffix(path, "/ai-tools") && method == http.MethodPost {
 		var tool versionedTool
@@ -189,15 +256,53 @@ func (api *directAPI) MakeRequest(
 		return json.Marshal(skill)
 	}
 	if method == "GET" && strings.HasSuffix(path, "/model-configs") {
+		if api.modelConfigsErr != nil {
+			return nil, api.modelConfigsErr
+		}
 		return json.Marshal(api.modelConfigs)
 	}
+	if method == "GET" && strings.Contains(path, "/model-configs/") && strings.HasSuffix(path, "/versions") {
+		key := path[strings.LastIndex(path, "/model-configs/")+len("/model-configs/") : len(path)-len("/versions")]
+		versions, ok := api.modelConfigVersions[key]
+		if !ok {
+			return nil, fmt.Errorf(`{"code":"not_found","message":"model config not found","statusCode":404}`)
+		}
+		limit, _ := strconv.Atoi(query.Get("limit"))
+		offset, _ := strconv.Atoi(query.Get("offset"))
+		page := versions[min(offset, len(versions)):]
+		page = page[:min(limit, len(page))]
+		return json.Marshal(syncapi.Page[syncapi.ModelConfig]{Items: page, TotalCount: len(versions)})
+	}
 	if method == "GET" && strings.Contains(path, "/model-configs/") {
+		// LaunchDarkly refuses a key with a space, such as a model name
+		// copied from the UI, with a 400 and not a 404.
+		if strings.Contains(path, " ") || strings.Contains(path, "%20") {
+			return nil, fmt.Errorf(`{"code":"invalid_request","message":"Invalid key","statusCode":400}`)
+		}
 		for _, modelConfig := range api.modelConfigs {
 			if strings.HasSuffix(path, "/"+modelConfig.Key) {
 				return json.Marshal(modelConfig)
 			}
 		}
-		return nil, fmt.Errorf("model config not found")
+		return nil, fmt.Errorf(`{"code":"not_found","message":"model config not found","statusCode":404}`)
+	}
+	if method == http.MethodPost && strings.HasSuffix(path, "/ai-configs") {
+		var request struct {
+			Key  string                   `json:"key"`
+			Name string                   `json:"name"`
+			Mode syncdomain.VariationMode `json:"mode"`
+		}
+		if err := json.Unmarshal(body, &request); err != nil {
+			return nil, err
+		}
+		if !api.configMissing {
+			return nil, fmt.Errorf(`{"code":"conflict","message":"AI config already exists","statusCode":409}`)
+		}
+		api.configMissing, api.configMode = false, request.Mode
+		return json.Marshal(map[string]any{"key": request.Key, "name": request.Name, "mode": request.Mode, "variations": []any{}})
+	}
+	if api.configMissing {
+		return nil, fmt.Errorf(`{"code":"not_found","message":"AI config not found","statusCode":404}`)
 	}
 
 	switch method {
@@ -400,7 +505,8 @@ func TestPromptDiffExcludesExpandedToolsFromModelParameters(t *testing.T) {
 		},
 	}
 	api := &directAPI{
-		variation: &server,
+		modelConfigs: []syncapi.ModelConfig{{Key: "claude", ID: "claude-sonnet-4", Version: 2}},
+		variation:    &server,
 		tools: map[string]versionedTool{
 			"search": {Tool: tool, Version: 3},
 		},
@@ -448,7 +554,7 @@ func TestPromptPushExcludesExpandedToolsFromModelParameters(t *testing.T) {
 
 	server := base
 	server.Attachments = nil
-	api := &directAPI{variation: &server, tools: map[string]versionedTool{"search": {Tool: tool, Version: 3}}, expandTools: true}
+	api := &directAPI{variation: &server, tools: map[string]versionedTool{"search": {Tool: tool, Version: 3}}, expandTools: true, modelConfigs: []syncapi.ModelConfig{{Key: "claude", ID: "claude-sonnet-4", Version: 2}}}
 
 	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--diff", "--output", "plaintext")
 
@@ -467,27 +573,392 @@ func TestPromptPushExcludesExpandedToolsFromModelParameters(t *testing.T) {
 	assert.Contains(t, stdout, "No changes.")
 }
 
-// LaunchDarkly keeps model parameters and custom values only as objects, so
-// sync rejects any other value before a write.
-func TestPromptRejectsModelValuesThatAreNotObjects(t *testing.T) {
+// LaunchDarkly keeps model parameters and custom values only as objects, and
+// modelName only as text, so sync rejects any other value when the file is
+// read, before a write. LaunchDarkly stores an empty modelName in YAML (null)
+// as "". Without this check, sync pushes it again on every run.
+func TestPromptRejectsModelValuesOfTheWrongType(t *testing.T) {
+	const notText = "model.modelName must be text. Set it to the model config's name, or remove modelName."
 	for name, test := range map[string]struct {
 		model string
 		want  string
 	}{
-		"parameters":       {"  parameters: temperature=0.2\n", "model.parameters must be an object"},
-		"empty parameters": {"  parameters:\n", "model.parameters must be an object"},
-		"custom":           {"  custom: [retries]\n", "model.custom must be an object"},
+		"parameters":       {"  modelName: gpt-5\n  parameters: temperature=0.2\n", "model.parameters must be an object"},
+		"empty parameters": {"  modelName: gpt-5\n  parameters:\n", "model.parameters must be an object"},
+		"custom":           {"  modelName: gpt-5\n  custom: [retries]\n", "model.custom must be an object"},
+		"modelName null":   {"  modelName:\n", notText},
+		"modelName number": {"  modelName: 42\n", notText},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := initRepository(t)
 			writeLocalFile(t, root, "configs/support/default.prompt.md", "---\nformatVersion: 1\nupsert: true\n"+
-				"mode: agent\nkey: default\nname: Default\nmodel:\n  modelName: gpt-5\n"+test.model+"---\n\nHelp.\n")
+				"mode: agent\nkey: default\nname: Default\nmodel:\n"+test.model+"---\n\nHelp.\n")
 			api := &directAPI{}
 
 			_, _, err := runPrompt(t, root, api, "--yes")
 
 			require.ErrorContains(t, err, test.want)
+			assert.Contains(t, err.Error(), "default.prompt.md")
 			requireOnlyReads(t, api.requests)
+			assert.Nil(t, api.variation, "nothing is created")
+			assert.NoFileExists(t, filepath.Join(root, ".launchdarkly", "sync.lock"))
+		})
+	}
+}
+
+// An empty modelName names no model, so a new variation with one is refused
+// before anything is written, with or without a model config.
+func TestPromptRejectsEmptyModelName(t *testing.T) {
+	for name, configLine := range map[string]string{
+		"no model config": "",
+		"model config":    "modelConfigKey: Anthropic.claude-haiku-4-5\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := initRepository(t)
+			writeLocalFile(t, root, "configs/support/default.prompt.md", "---\nformatVersion: 1\nupsert: true\n"+
+				"mode: agent\nkey: default\nname: Default\n"+configLine+"model:\n  modelName: \"\"\n---\n\nHelp.\n")
+			api := &directAPI{modelConfigs: []syncapi.ModelConfig{haikuModelConfig()}}
+
+			_, _, err := runPrompt(t, root, api, "--yes")
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "model.modelName is empty")
+			assert.Contains(t, err.Error(), "Set it to the model config's name, or remove modelName.")
+			requireOnlyReads(t, api.requests)
+			assert.Nil(t, api.variation, "nothing is created")
+		})
+	}
+}
+
+// haikuModelConfig is a model config whose model (its id) is
+// claude-haiku-4-5, as LaunchDarkly serves it.
+func haikuModelConfig() syncapi.ModelConfig {
+	return syncapi.ModelConfig{Key: "Anthropic.claude-haiku-4-5", ID: "claude-haiku-4-5", Version: 1}
+}
+
+// A modelName that differs from the model of the model config is refused at
+// plan time, in a dry run and with --yes, and nothing is written.
+//
+// A new variation that pins the latest version is checked the same way.
+func TestPromptRejectsModelNameThatDoesNotMatchTheModelConfig(t *testing.T) {
+	for name, test := range map[string]struct {
+		mode   string
+		pinned int
+	}{
+		"dry run":                {mode: "--dry-run"},
+		"--yes":                  {mode: "--yes"},
+		"pinned latest, dry run": {mode: "--dry-run", pinned: haikuModelConfig().Version},
+		"pinned latest, --yes":   {mode: "--yes", pinned: haikuModelConfig().Version},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mode := test.mode
+			root := initRepository(t)
+			local := variation("Default")
+			local.ModelConfigKey = "Anthropic.claude-haiku-4-5"
+			local.ModelConfigVersion = test.pinned
+			local.Model = map[string]any{"modelName": "gpt-4o"}
+			writeVariation(t, root, local, true)
+			api := &directAPI{modelConfigs: []syncapi.ModelConfig{haikuModelConfig()}}
+
+			stdout, _, err := runPrompt(t, root, api, mode)
+
+			require.Error(t, err)
+			assert.Contains(t, stdout+err.Error(), `model "gpt-4o" does not match model config "Anthropic.claude-haiku-4-5", whose model is "claude-haiku-4-5"`)
+			assert.Contains(t, stdout+err.Error(), "Use that name, or remove modelName.")
+			requireOnlyReads(t, api.requests)
+			assert.Nil(t, api.variation, "nothing is created")
+		})
+	}
+}
+
+// A new variation can name the model of the model config (its id) or the
+// model config key as its model. Both are accepted and pushed.
+func TestPromptAcceptsNewModelNameThatNamesTheModelConfig(t *testing.T) {
+	for name, modelName := range map[string]string{
+		"model config id":  "claude-haiku-4-5",
+		"model config key": "Anthropic.claude-haiku-4-5",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := initRepository(t)
+			local := variation("Default")
+			local.ModelConfigKey = "Anthropic.claude-haiku-4-5"
+			local.Model = map[string]any{"modelName": modelName}
+			writeVariation(t, root, local, true)
+			api := &directAPI{modelConfigs: []syncapi.ModelConfig{haikuModelConfig()}}
+
+			_, _, err := runPrompt(t, root, api, "--yes")
+
+			require.NoError(t, err)
+			require.NotNil(t, api.variation)
+			assert.Equal(t, modelName, api.variation.Model["modelName"])
+		})
+	}
+}
+
+// A model config key that LaunchDarkly does not have is refused at plan time
+// even when the file pins modelConfigVersion. Before, the dry run was clean,
+// and --yes created the config before the variation failed with a 404.
+func TestPromptRejectsMissingModelConfigWithAPinnedVersion(t *testing.T) {
+	newWorkspace := func(t *testing.T) (string, *directAPI) {
+		root := initRepository(t)
+		local := variation("Default")
+		local.ModelConfigKey = "Anthropic.no-such-model"
+		local.ModelConfigVersion = 1
+		local.Model = map[string]any{"modelName": "no-such-model"}
+		writeVariation(t, root, local, true)
+		return root, &directAPI{configMissing: true}
+	}
+
+	t.Run("dry run", func(t *testing.T) {
+		root, api := newWorkspace(t)
+
+		stdout, _, err := runPrompt(t, root, api, "--dry-run")
+
+		require.Error(t, err, "the plan is not clean")
+		message := stdout + err.Error()
+		assert.Contains(t, message, `model config "Anthropic.no-such-model" was not found in project "production"`)
+		assert.Contains(t, message, "modelConfigKey in the prompt file takes a model config key, not a model name.")
+		assert.Contains(t, message, "To list all model keys on a project, run ldcli agent-control list-model-configs --project production.")
+		assert.Contains(t, message, "model_config_not_found")
+		assert.Contains(t, message, "production/support/default", "the message names the variation")
+	})
+
+	t.Run("--yes", func(t *testing.T) {
+		root, api := newWorkspace(t)
+
+		_, _, err := runPrompt(t, root, api, "--yes")
+
+		assert.Error(t, err)
+		assert.Zero(t, countRequests(api.requests, "POST", "/ai-configs"), "the config is not created")
+		assert.Zero(t, countRequests(api.requests, "POST", "/variations"), "the variation is not created")
+		assert.True(t, api.configMissing)
+	})
+}
+
+// A pinned variation that LaunchDarkly already holds with the same model
+// config key and version is in sync. If the model config is gone from
+// LaunchDarkly, the plan is still clean. A changed pin is still refused.
+func TestPromptPinnedVariationWhoseModelConfigIsGone(t *testing.T) {
+	t.Run("in sync", func(t *testing.T) {
+		root, api := haikuSynced(t, "claude-haiku-4-5", "claude-haiku-4-5", "Anthropic.claude-haiku-4-5", 2, 2)
+		api.modelConfigs, api.modelConfigVersions = nil, nil
+
+		stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "plaintext")
+
+		require.NoError(t, err)
+		assert.Contains(t, stdout, "No changes.")
+	})
+
+	t.Run("changed version", func(t *testing.T) {
+		root, api := haikuSynced(t, "claude-haiku-4-5", "claude-haiku-4-5", "Anthropic.claude-haiku-4-5", 1, 2)
+		api.modelConfigs, api.modelConfigVersions = nil, nil
+
+		stdout, _, err := runPrompt(t, root, api, "--yes")
+
+		require.Error(t, err)
+		assert.Contains(t, stdout+err.Error(), `model config "Anthropic.claude-haiku-4-5" was not found in project "production"`)
+		requireOnlyReads(t, api.requests)
+	})
+}
+
+// If LaunchDarkly finds the model config but not its versions, the version
+// check refuses the variation as an invalid reference and names it. The
+// message does not tell the user to fix modelConfigKey, because that key is
+// correct.
+func TestPromptRejectsPinnedVariationWhenModelConfigVersionsAreNotFound(t *testing.T) {
+	root, api := haikuSynced(t, "claude-haiku-4-0", "legacy-haiku", "Anthropic.claude-haiku-4-5", 1, 1)
+	api.modelConfigVersions = nil
+
+	stdout, _, err := runPrompt(t, root, api, "--yes")
+
+	require.Error(t, err)
+	message := stdout + err.Error()
+	assert.Contains(t, message, `LaunchDarkly did not return the versions of model config "Anthropic.claude-haiku-4-5" in project "production"`)
+	assert.Contains(t, message, "Run the command again. If the error continues, examine the model config in LaunchDarkly.")
+	assert.NotContains(t, message, "Fix modelConfigKey", "the model config key is correct")
+	assert.Contains(t, message, "invalid_reference")
+	assert.Contains(t, message, "production/support/default", "the message names the variation")
+	requireOnlyReads(t, api.requests)
+}
+
+// haikuSynced writes a lock and a LaunchDarkly copy that hold serverName
+// under the model config serverKey, as a pull writes them, and a file that
+// holds localName under the haiku model config. With pinned 0, both model
+// configs are unversioned, as LaunchDarkly can serve them, and nothing is
+// pinned. Otherwise the file pins pinned, LaunchDarkly pins serverPinned, and
+// each model config is at version 2. Version 1 of the haiku model config has
+// the id claude-haiku-4-0.
+func haikuSynced(t *testing.T, localName, serverName, serverKey string, pinned, serverPinned int) (string, *directAPI) {
+	t.Helper()
+	root := initRepository(t)
+	withModel := func(key, name string, version int) syncdomain.Variation {
+		v := variation("Baseline")
+		v.ModelConfigKey = key
+		v.ModelConfigVersion = version
+		v.Model = map[string]any{"modelName": name, "parameters": map[string]any{}, "custom": map[string]any{}}
+		return v
+	}
+	writeVariation(t, root, withModel("Anthropic.claude-haiku-4-5", localName, pinned), true)
+	writeManifest(t, root, withModel(serverKey, serverName, serverPinned))
+	latest := 0
+	if pinned != 0 || serverPinned != 0 {
+		latest = 2
+	}
+	haiku := syncapi.ModelConfig{Key: "Anthropic.claude-haiku-4-5", ID: "claude-haiku-4-5", Version: latest}
+	gpt := syncapi.ModelConfig{Key: "OpenAI.gpt-4o", ID: "gpt-4o", Version: latest}
+	return root, &directAPI{
+		variation:    pointer(withModel(serverKey, serverName, serverPinned)),
+		modelConfigs: []syncapi.ModelConfig{haiku, gpt},
+		modelConfigVersions: map[string][]syncapi.ModelConfig{
+			haiku.Key: {haiku, {Key: haiku.Key, ID: "claude-haiku-4-0", Version: 1}},
+			gpt.Key:   {gpt},
+		},
+	}
+}
+
+// A synced variation's modelName is checked against its model config unless
+// LaunchDarkly already holds that name under the same model config. A pinned
+// variation is checked against the model of its pinned version. The versions
+// are read only when a pinned name needs the check and the pinned version is
+// not the latest.
+func TestPromptChecksModelNameOfASyncedVariation(t *testing.T) {
+	const gptRefused = `model "gpt-4o" does not match model config "Anthropic.claude-haiku-4-5", whose model is "claude-haiku-4-5"`
+	for name, test := range map[string]struct {
+		local, server, serverKey string
+		// serverPinned is the version that LaunchDarkly pins. Zero means
+		// the same version as pinned.
+		pinned, serverPinned int
+		// wantErr is the refusal. Empty means the plan is accepted.
+		wantErr          string
+		wantVersionsRead int
+	}{
+		// Several LaunchDarkly UI paths store the model config key as
+		// modelName. A file that holds what LaunchDarkly holds is in sync.
+		"in-sync model config key is accepted": {
+			local: "Anthropic.claude-haiku-4-5", server: "Anthropic.claude-haiku-4-5", serverKey: "Anthropic.claude-haiku-4-5",
+		},
+		// A name that LaunchDarkly already holds is never refused, even when
+		// it is neither the model config's id nor its key.
+		"in-sync name LaunchDarkly holds is accepted": {
+			local: "legacy-haiku", server: "legacy-haiku", serverKey: "Anthropic.claude-haiku-4-5",
+		},
+		// LaunchDarkly stores an empty modelName for some variations. A file
+		// that holds the same empty name is in sync and is not refused.
+		"in-sync empty name LaunchDarkly holds is accepted": {
+			local: "", server: "", serverKey: "Anthropic.claude-haiku-4-5",
+		},
+		// Changing a real name to an empty one is refused.
+		"name edited to empty is refused": {
+			local: "", server: "Anthropic.claude-haiku-4-5", serverKey: "Anthropic.claude-haiku-4-5",
+			wantErr: "model.modelName is empty",
+		},
+		// An in-sync file edited to a name that is neither the model config's
+		// id nor its key is still refused.
+		"edited name is refused": {
+			local: "gpt-4o", server: "Anthropic.claude-haiku-4-5", serverKey: "Anthropic.claude-haiku-4-5", wantErr: gptRefused,
+		},
+		// Switching only modelConfigKey keeps the old model name in the file.
+		// The name LaunchDarkly holds belongs to the old model config, so it
+		// is checked against the new one.
+		"name kept from the old model config is refused": {
+			local: "gpt-4o", server: "gpt-4o", serverKey: "OpenAI.gpt-4o", wantErr: gptRefused,
+		},
+		// A pinned file in sync costs no extra request.
+		"pinned in-sync name LaunchDarkly holds is accepted": {
+			local: "legacy-haiku", server: "legacy-haiku", serverKey: "Anthropic.claude-haiku-4-5", pinned: 2,
+		},
+		// A pull pins the latest version. Editing the name is refused (MV-9).
+		"pinned edited name is refused": {
+			local: "gpt-4o", server: "Anthropic.claude-haiku-4-5", serverKey: "Anthropic.claude-haiku-4-5", pinned: 2, wantErr: gptRefused,
+		},
+		"pinned name kept from the old model config is refused": {
+			local: "gpt-4o", server: "gpt-4o", serverKey: "OpenAI.gpt-4o", pinned: 2, wantErr: gptRefused,
+		},
+		// An older pinned version is checked against that version's model.
+		// --yes plans again before it writes, and each plan reads once.
+		"pinned older version's model is accepted": {
+			local: "claude-haiku-4-0", server: "legacy-haiku", serverKey: "Anthropic.claude-haiku-4-5", pinned: 1, wantVersionsRead: 2,
+		},
+		"pinned older version with the latest model is refused": {
+			local: "claude-haiku-4-5", server: "legacy-haiku", serverKey: "Anthropic.claude-haiku-4-5", pinned: 1, wantVersionsRead: 1,
+			wantErr: `model "claude-haiku-4-5" does not match model config "Anthropic.claude-haiku-4-5", whose model is "claude-haiku-4-0"`,
+		},
+		// LaunchDarkly holds the name only for the version it pins. A file
+		// that keeps the name and moves its pin to an older version is
+		// checked against the model of that version.
+		// An unpinned file uses the latest version. LaunchDarkly holds the
+		// name under the latest version, so the file is in sync.
+		"unpinned name LaunchDarkly holds under the latest pin is accepted": {
+			local: "legacy-haiku", server: "legacy-haiku", serverKey: "Anthropic.claude-haiku-4-5", serverPinned: 2,
+		},
+		// LaunchDarkly holds the name under an older pin. An unpinned file
+		// pushes the latest version, so the name is checked against it.
+		"unpinned name LaunchDarkly holds under an older pin is refused": {
+			local: "claude-haiku-4-0", server: "claude-haiku-4-0", serverKey: "Anthropic.claude-haiku-4-5", serverPinned: 1,
+			wantErr: `model "claude-haiku-4-0" does not match model config "Anthropic.claude-haiku-4-5", whose model is "claude-haiku-4-5"`,
+		},
+		"pin moved to a version with another model is refused": {
+			local: "claude-haiku-4-5", server: "claude-haiku-4-5", serverKey: "Anthropic.claude-haiku-4-5", pinned: 1, serverPinned: 2,
+			wantVersionsRead: 1,
+			wantErr:          `model "claude-haiku-4-5" does not match model config "Anthropic.claude-haiku-4-5", whose model is "claude-haiku-4-0"`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, api := haikuSynced(t, test.local, test.server, test.serverKey, test.pinned, cmp.Or(test.serverPinned, test.pinned))
+
+			stdout, _, err := runPrompt(t, root, api, "--yes")
+
+			assert.Equal(t, test.wantVersionsRead, countRequests(api.requests, "GET", "/versions"), "versions requests")
+			if test.wantErr == "" {
+				require.NoError(t, err)
+				assert.Equal(t, test.local, api.variation.Model["modelName"])
+				assert.Equal(t, cmp.Or(test.pinned, test.serverPinned), api.variation.ModelConfigVersion, "the version does not change")
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, stdout+err.Error(), test.wantErr)
+			assert.Contains(t, stdout+err.Error(), "or remove modelName.")
+			requireOnlyReads(t, api.requests)
+			assert.Equal(t, test.serverKey, api.variation.ModelConfigKey, "nothing is pushed")
+			assert.Equal(t, test.server, api.variation.Model["modelName"], "nothing is pushed")
+		})
+	}
+}
+
+// A pinned modelConfigVersion above the latest version, or below 1, does not
+// exist. LaunchDarkly numbers versions from 1 with no gaps. The pin is refused
+// at plan time, naming the variation, the key and the version, and nothing is
+// written.
+func TestPromptRejectsPinnedModelConfigVersionThatDoesNotExist(t *testing.T) {
+	for name, test := range map[string]struct {
+		mode   string
+		pinned int
+	}{
+		"above the latest, dry run": {mode: "--dry-run", pinned: 5},
+		"above the latest, --yes":   {mode: "--yes", pinned: 5},
+		"below 1, dry run":          {mode: "--dry-run", pinned: -1},
+		"below 1, --yes":            {mode: "--yes", pinned: -1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := initRepository(t)
+			local := variation("Default")
+			local.ModelConfigKey = "Anthropic.claude-haiku-4-5"
+			local.ModelConfigVersion = test.pinned
+			writeVariation(t, root, local, true)
+			latest := haikuModelConfig()
+			latest.Version = 2
+			api := &directAPI{configMissing: true, modelConfigs: []syncapi.ModelConfig{latest}}
+
+			stdout, _, err := runPrompt(t, root, api, test.mode)
+
+			require.Error(t, err, "the plan is not clean")
+			message := stdout + err.Error()
+			assert.Contains(t, message, "production/support/default", "the message names the variation")
+			assert.Contains(t, message, fmt.Sprintf(`model config "Anthropic.claude-haiku-4-5" has no version %d`, test.pinned))
+			assert.Contains(t, message, "invalid_reference")
+			assert.Contains(t, message, "Its latest version is 2.")
+			requireOnlyReads(t, api.requests)
+			assert.True(t, api.configMissing, "the config is not created")
 		})
 	}
 }
@@ -594,6 +1065,39 @@ func TestPromptAttachesLatestSkillAsMarkdownFile(t *testing.T) {
 	))
 	require.NoError(t, err)
 	assert.Equal(t, "---\nkey: support\ndescription: Customer support guidance\n---\n\nFollow the support process.\n", string(content))
+}
+
+// An attach stops before the variation step when the project has no tool,
+// so the user does not answer every prompt only to find an empty list.
+func TestPromptAttachToolStopsWhenTheProjectHasNoTools(t *testing.T) {
+	root := initRepository(t)
+	baseline := variation("Baseline")
+	writeVariation(t, root, baseline, true)
+	writeManifest(t, root, baseline)
+	api := &directAPI{variation: pointer(baseline), tools: map[string]versionedTool{}}
+
+	_, _, err := runPrompt(t, root, api, "attach", "tool", "--yes", "--no-input")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `project "production" has no tools to attach. Create one in LaunchDarkly first.`)
+	assert.Equal(t, 1, countRequests(api.requests, http.MethodGet, "/ai-tools"), "one read of the tool list")
+	assert.Empty(t, api.variation.Tools, "nothing was attached")
+}
+
+// The same stop applies to skills.
+func TestPromptAttachSkillStopsWhenTheProjectHasNoSkills(t *testing.T) {
+	root := initRepository(t)
+	baseline := variation("Baseline")
+	writeVariation(t, root, baseline, true)
+	writeManifest(t, root, baseline)
+	api := &directAPI{variation: pointer(baseline), skills: map[string]versionedSkill{}}
+
+	_, _, err := runPrompt(t, root, api, "attach", "skill", "--yes", "--no-input")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `project "production" has no skills to attach. Create one in LaunchDarkly first.`)
+	assert.Equal(t, 1, countRequests(api.requests, http.MethodGet, "/ai-configs/skills"), "one read of the skill list")
+	assert.Empty(t, api.variation.Skills, "nothing was attached")
 }
 
 func TestPromptRejectsSkillAttachmentForCompletionVariation(t *testing.T) {
@@ -1242,12 +1746,18 @@ func TestPromptPullPreservesLocalModelOverridesAcrossVersions(t *testing.T) {
 
 // A working copy that is behind another working copy must pull the newer
 // LaunchDarkly state. It must not write its older file back to LaunchDarkly.
+// A synced variation is code-owned, so LaunchDarkly reports code_canonical.
+// When another working copy synced after this copy's lock, that ownership
+// must not turn the pull into a push of the older file.
 func TestPromptStaleWorkingCopyPullsInsteadOfReverting(t *testing.T) {
 	root := initRepository(t)
 	baseline := variation("Baseline")
 	writeVariation(t, root, baseline, false)
 	writeManifest(t, root, baseline)
-	api := &directAPI{variation: pointer(baseline)}
+	api := &directAPI{
+		variation:  pointer(baseline),
+		directions: map[string]syncdomain.SyncDirection{"variation:support/default": syncdomain.SyncDirectionCodeCanonical},
+	}
 	_, _, err := runPrompt(t, root, api, "--yes")
 	require.NoError(t, err)
 
@@ -1264,11 +1774,138 @@ func TestPromptStaleWorkingCopyPullsInsteadOfReverting(t *testing.T) {
 	assert.False(t, slices.ContainsFunc(api.requests, func(request string) bool {
 		return strings.HasPrefix(request, "PATCH ") && strings.Contains(request, "/variations/")
 	}), "sync wrote the older local file back to LaunchDarkly")
-	assert.Contains(t, review, "Note: Another working copy synced variation production/support/default after your sync.lock.")
+	assert.Contains(t, review, "Note: Another working copy synced variation production/support/default after your sync.lock. "+
+		"LaunchDarkly holds that change, so this sync pulls it.")
 	resources, err := synclocal.CompileWorkspace(root)
 	require.NoError(t, err)
 	require.Len(t, resources, 1)
 	assert.Equal(t, other.Name, resources[0].Variation.Name)
+
+	// The lock and the remote manifest agree again, so the note is gone.
+	_, review, err = runPrompt(t, root, api, "--dry-run")
+	require.NoError(t, err)
+	assert.NotContains(t, review, "Another working copy synced")
+}
+
+// A stale row whose file and LaunchDarkly still match sync.lock has nothing
+// to pull or push, but the remote manifest holds the other copy's entry. The
+// sync must write this copy's entry anyway, so that the note goes.
+func TestPromptStaleInSyncRowClearsTheNoteOnTheNextRun(t *testing.T) {
+	root := initRepository(t)
+	baseline := variation("Baseline")
+	writeVariation(t, root, baseline, false)
+	writeManifest(t, root, baseline)
+	api := &directAPI{variation: pointer(baseline)}
+	_, _, err := runPrompt(t, root, api, "--yes")
+	require.NoError(t, err)
+
+	// Another working copy recorded a different fingerprint, and LaunchDarkly
+	// then went back to the text of this copy's file.
+	writeRemoteManifest(t, root, variation("Other working copy"))
+	manifestsByRoot[root].Items[0].Version = 2
+
+	// The plan names the manifest write, so that it does not look like a
+	// plan without changes.
+	stdout, _, err := runPrompt(t, root, api, "--dry-run")
+	require.NoError(t, err)
+	assert.Equal(t, "1 manifest entry to record.\n", stdout)
+	api.requests = nil
+
+	stdout, review, err := runPrompt(t, root, api, "--yes")
+	require.NoError(t, err)
+	assert.Contains(t, review, "Note: Another working copy synced variation production/support/default after your sync.lock. "+
+		"This sync records your entry in the remote manifest.")
+	assert.Equal(t, "0 applied, 1 manifest entry recorded.\n", stdout)
+	assert.Zero(t, countRequests(api.requests, "PATCH", "/ai-configs/support/variations/default"), "nothing was pushed")
+	assert.Equal(t, 2, countRequests(api.requests, "PATCH", "/configs/sync/manifests"), "the access check and one write")
+	assertManifestFingerprint(t, root, baseline)
+
+	// The lock and the remote manifest agree again, so the note is gone.
+	_, review, err = runPrompt(t, root, api, "--dry-run")
+	require.NoError(t, err)
+	assert.NotContains(t, review, "Another working copy synced")
+}
+
+// The manifest write is the only work of a stale row that is in sync. When
+// that write fails after the apply, the result must not say that the entry
+// was recorded, and the note stays for the next run.
+func TestPromptStaleInSyncRowFailsWhenTheManifestWriteFails(t *testing.T) {
+	root := initRepository(t)
+	baseline := variation("Baseline")
+	writeVariation(t, root, baseline, false)
+	writeManifest(t, root, baseline)
+	api := &directAPI{variation: pointer(baseline)}
+	_, _, err := runPrompt(t, root, api, "--yes")
+	require.NoError(t, err)
+	other := variation("Other working copy")
+	writeRemoteManifest(t, root, other)
+	manifestsByRoot[root].Items[0].Version = 2
+	// The access check passes, and the write with the entry fails.
+	api.manifestWriteErr = errors.New("manifest write failed")
+
+	stdout, _, err := runPrompt(t, root, api, "--yes")
+
+	require.ErrorContains(t, err, "manifest write failed")
+	assert.Contains(t, stdout, "Failed: variation production/support/default: manifest entry not recorded: ")
+	assert.Contains(t, stdout, "manifest write failed\n")
+	assert.Contains(t, stdout, "0 applied, 1 failed.\n")
+	assert.NotContains(t, stdout, "manifest entry recorded")
+	assertManifestFingerprint(t, root, other)
+
+	api.manifestWriteErr = nil
+	_, review, err := runPrompt(t, root, api, "--dry-run")
+	require.NoError(t, err)
+	assert.Contains(t, review, "Another working copy synced variation production/support/default", "the row is still stale")
+}
+
+// When this copy edited the file too, the stale row is a conflict, and the
+// user may choose either side, LaunchDarkly included, although code owns
+// the variation.
+func TestPromptStaleWorkingCopyWithALocalEditIsAConflict(t *testing.T) {
+	for _, choice := range []string{"launchdarkly", "local"} {
+		t.Run(choice, func(t *testing.T) {
+			root := initRepository(t)
+			baseline := variation("Baseline")
+			writeVariation(t, root, baseline, false)
+			writeManifest(t, root, baseline)
+			api := &directAPI{
+				variation:  pointer(baseline),
+				directions: map[string]syncdomain.SyncDirection{"variation:support/default": syncdomain.SyncDirectionCodeCanonical},
+			}
+			_, _, err := runPrompt(t, root, api, "--yes")
+			require.NoError(t, err)
+
+			other := variation("Other working copy")
+			api.variation = pointer(other)
+			writeRemoteManifest(t, root, other)
+			manifestsByRoot[root].Items[0].Version = 2
+			edited := variation("Local edit")
+			_, err = synclocal.NewStore(root).ReplaceVariations([]synclocal.VariationReplacement{{
+				ProjectKey: "production", ConfigKey: "support", Variation: edited,
+			}})
+			require.NoError(t, err)
+
+			_, review, err := runPrompt(t, root, api, "--dry-run")
+			require.Error(t, err, "a dry run reports the conflict")
+			assert.Contains(t, review, "Your file changed too. Choose a side with --conflict or --resolve")
+
+			_, _, err = runPrompt(t, root, api, "--yes", "--no-input")
+			require.ErrorContains(t, err, "conflict resolution requires --conflict or --resolve")
+			assert.Equal(t, other.Name, api.variation.Name, "nothing was pushed")
+
+			_, _, err = runPrompt(t, root, api, "--yes", "--no-input", "--conflict", choice)
+			require.NoError(t, err)
+			resources, err := synclocal.CompileWorkspace(root)
+			require.NoError(t, err)
+			require.Len(t, resources, 1)
+			if choice == "launchdarkly" {
+				assert.Equal(t, other.Name, resources[0].Variation.Name, "the LaunchDarkly side can win")
+				assert.Equal(t, other.Name, api.variation.Name)
+			} else {
+				assert.Equal(t, edited.Name, api.variation.Name, "the local side can win")
+			}
+		})
+	}
 }
 
 func TestPromptDetachArchive(t *testing.T) {
@@ -1401,12 +2038,98 @@ func TestPromptAddsVariationsNamedByTargetFlags(t *testing.T) {
 	stdout, _, err := runPrompt(t, root, api, "add", "--project", "production", "--config-key", "support", "--key", "default", "--no-input")
 
 	require.NoError(t, err)
-	assert.Contains(t, stdout, "Bootstrapped 1 variation file")
+	assert.Contains(t, stdout, "Added 1 variation file")
 	assertManifestFingerprint(t, root, variation("Remote"))
 }
 
-// Sync flags come only from the command line. A user's environment must not
-// apply, filter, or resolve a sync.
+// The project is the one target flag with a default: the project
+// configuration, which LD_PROJECT or ldcli config --set project gives, as
+// the other ldcli commands use it.
+func TestPromptTakesTheProjectFromTheConfiguration(t *testing.T) {
+	root := initRepository(t)
+	api := &directAPI{variation: pointer(variation("Remote"))}
+	t.Setenv("LD_PROJECT", "production")
+
+	stdout, _, err := runPrompt(t, root, api, "add", "--config-key", "support", "--key", "default", "--no-input")
+
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "Added 1 variation file")
+	assertManifestFingerprint(t, root, variation("Remote"))
+}
+
+// A default project fills in --project on the commands that need a target,
+// such as add and link. On a plain sync, --project is a filter, so the default
+// must not narrow it: the plain sync still covers the whole workspace.
+func TestPromptDefaultProjectDoesNotFilterAPlainSync(t *testing.T) {
+	// The workspace syncs production/support/default and has a local edit to push.
+	root := initRepository(t)
+	writeVariation(t, root, variation("Edited"), true)
+	writeManifest(t, root, variation("Baseline"))
+	api := &directAPI{variation: pointer(variation("Baseline"))}
+
+	// The user sets a default project that this workspace has never synced.
+	t.Setenv("LD_PROJECT", "demo")
+
+	// A plain sync: no --project, no selector, no --to.
+	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
+	require.NoError(t, err, "the default project must not turn a plain sync into a sync of demo only")
+	assert.Equal(t, []string{"variation support/default update_server"}, planRows(t, stdout),
+		"the plan still covers the production variation")
+
+	_, _, err = runPrompt(t, root, api, "--yes")
+	require.NoError(t, err)
+	assert.Equal(t, "Edited", api.variation.Name, "the local edit reaches LaunchDarkly")
+}
+
+// A project-key/config-key/variation-key argument names its project, so the
+// project configuration gives way to it, whether the two projects match or
+// not. The same holds for --to of attach.
+func TestPromptSelectorsWinOverTheConfiguredProject(t *testing.T) {
+	for _, configured := range []string{"production", "other"} {
+		t.Run("add with LD_PROJECT="+configured, func(t *testing.T) {
+			root := initRepository(t)
+			api := &directAPI{variation: pointer(variation("Remote"))}
+			t.Setenv("LD_PROJECT", configured)
+
+			stdout, _, err := runPrompt(t, root, api, "add", "production/support/default", "--no-input")
+
+			require.NoError(t, err)
+			assert.Contains(t, stdout, "Added 1 variation file")
+		})
+		t.Run("detach with LD_PROJECT="+configured, func(t *testing.T) {
+			root := initRepository(t)
+			baseline := variation("Baseline")
+			writeVariation(t, root, baseline, true)
+			writeManifest(t, root, baseline)
+			api := &directAPI{variation: pointer(baseline)}
+			t.Setenv("LD_PROJECT", configured)
+
+			_, _, err := runPrompt(t, root, api, "detach", "production/support/default", "--yes", "--no-input")
+
+			require.NoError(t, err)
+			assert.NoFileExists(t, filepath.Join(root, syncdomain.RootDir, "production", "configs", "support", "default.prompt.md"))
+		})
+		t.Run("attach with LD_PROJECT="+configured, func(t *testing.T) {
+			root := initRepository(t)
+			baseline := variation("Baseline")
+			writeVariation(t, root, baseline, true)
+			writeManifest(t, root, baseline)
+			api := &directAPI{
+				variation: pointer(baseline),
+				tools:     map[string]versionedTool{"search": {Tool: searchTool("Search"), Version: 1}},
+			}
+			t.Setenv("LD_PROJECT", configured)
+
+			_, _, err := runPrompt(t, root, api, "attach", "tool", "search", "--to=production/support/default", "--yes", "--no-input")
+
+			require.NoError(t, err)
+			assert.Equal(t, []syncdomain.AttachmentRef{{Key: "search", Version: 1}}, api.variation.Tools)
+		})
+	}
+}
+
+// The other sync flags come only from the command line. A user's environment
+// must not apply, filter, or resolve a sync.
 func TestPromptIgnoresSyncFlagsFromTheEnvironment(t *testing.T) {
 	root := initRepository(t)
 	writeVariation(t, root, variation("Local"), true)
@@ -1414,7 +2137,6 @@ func TestPromptIgnoresSyncFlagsFromTheEnvironment(t *testing.T) {
 	api := &directAPI{variation: pointer(variation("Baseline"))}
 	t.Setenv("LD_YES", "true")
 	t.Setenv("LD_CONFLICT", "bogus")
-	t.Setenv("LD_PROJECT", "demo")
 	t.Setenv("LD_KEY", "default")
 	t.Setenv("LD_NO_INPUT", "true")
 
@@ -1606,7 +2328,7 @@ func TestPromptSyncsStandaloneToolsAndSkills(t *testing.T) {
       "version": 2`)
 	assert.Equal(t, 1, countRequests(api.requests, "PATCH", "/ai-tools/search"))
 	assert.Equal(t, 1, countRequests(api.requests, "POST", "/ai-tools"))
-	assert.Equal(t, 1, countRequests(api.requests, "PATCH", "/configs/sync/manifests"))
+	assert.Equal(t, 2, countRequests(api.requests, "PATCH", "/configs/sync/manifests"), "the access check and one write")
 	assert.Less(t, slices.Index(api.requests, "PATCH https://example.test/api/v2/projects/production/ai-tools/search"),
 		slices.Index(api.requests, "PATCH https://example.test/api/v2/projects/production/ai-configs/support/variations/default"))
 	assert.Equal(t, 1, api.tools["refund"].Version)
@@ -1815,7 +2537,7 @@ func TestScopesStartFromARepositoryWithoutSyncFiles(t *testing.T) {
 	filter := syncdomain.Filter{Project: "production", Keys: []string{"lookup"}}
 	stdout, err := runSyncAction(t, root, api, syncdomain.ScopeTools, syncprompt.SyncAction{Filter: filter}, true)
 	require.NoError(t, err)
-	assert.Equal(t, "Bootstrapped 1 tool file in .launchdarkly.\n", stdout)
+	assert.Equal(t, "Added 1 tool file in .launchdarkly.\n", stdout)
 	assert.Equal(t, []syncdomain.ResourceID{{Kind: syncdomain.KindTool, ProjectKey: "production", LookupKey: "lookup"}},
 		lockResourceIDs(readLock(t, root)))
 }
@@ -2006,17 +2728,17 @@ support = Agent(instructions="Local instructions.")
 		variation: &server,
 		directions: map[string]syncdomain.SyncDirection{
 			"variation:support/default": syncdomain.SyncDirectionCodeCanonical,
-		},
+		}, patterns: map[string]string{"variation:support/default": "support/default"},
 	}
 	id := syncdomain.VariationID("production", "support", "default")
 
 	output, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopePrompts,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "agents.py", Format: "python", Select: `agents[id="support"]`,
+			ID: id, File: "agents.py", Select: `agents[id="support"]`,
 			Map: map[string]string{"prompt": "instructions"},
 		},
-		Yes: true,
+		Yes: true, ConflictPolicy: syncprompt.ConflictPolicy{Default: syncprompt.ConflictUseLocal},
 	})
 
 	require.NoError(t, err)
@@ -2049,6 +2771,345 @@ support = Agent(instructions="Local instructions.")
 	assert.Equal(t, `from agents import Agent
 support = Agent(instructions="Server instructions after link.")
 `, string(actual))
+}
+
+// A link of a string constant needs no map. The descriptor records the map
+// that the link resolved, and a descriptor without a map syncs the same way.
+func TestSourceLinkOfAStringConstantNeedsNoMap(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "eval.py"), []byte(`BASE_PROMPT = "Local instructions."
+`), 0o644))
+	server := variation("Server instructions.")
+	api := &directAPI{
+		variation: &server,
+		directions: map[string]syncdomain.SyncDirection{
+			"variation:support/default": syncdomain.SyncDirectionCodeCanonical,
+		}, patterns: map[string]string{"variation:support/default": "support/default"},
+	}
+	id := syncdomain.VariationID("production", "support", "default")
+
+	_, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "eval.py", Select: `constants[id="BASE_PROMPT"]`,
+		},
+		Yes: true,
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "Local instructions.", api.variation.Instructions)
+	descriptor := filepath.Join(root, ".launchdarkly", "production", "configs", "support", "default.ref.yaml")
+	content, err := os.ReadFile(descriptor)
+	require.NoError(t, err)
+	assert.Contains(t, string(content), "map:\n  prompt: $\n")
+
+	require.NoError(t, os.WriteFile(descriptor, []byte(`formatVersion: 1
+file: eval.py
+format: python
+select: 'constants[id="BASE_PROMPT"]'
+`), 0o644))
+	api.directions["variation:support/default"] = syncdomain.SyncDirectionServerCanonical
+	api.variation.Instructions = "Server instructions after link."
+	output, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SyncAction{Filter: syncdomain.Filter{
+			Project: "production", ConfigKey: "support", Keys: []string{"default"},
+		}},
+		Yes: true,
+	})
+	require.NoError(t, err)
+	assert.Contains(t, output, `"action": "update_local"`)
+	actual, err := os.ReadFile(filepath.Join(root, "eval.py"))
+	require.NoError(t, err)
+	assert.Equal(t, "BASE_PROMPT = \"Server instructions after link.\"\n", string(actual))
+}
+
+// A link with --upsert creates the config and the variation that
+// LaunchDarkly does not have, in one run, from the source alone. The config
+// takes the mode that the source implies and the name of its key.
+func TestLinkUpsertCreatesTheConfigAndTheVariation(t *testing.T) {
+	root := initRepository(t)
+	source := []byte("from agents import Agent\nsupport = Agent(instructions=\"Local instructions.\")\n")
+	require.NoError(t, os.WriteFile(filepath.Join(root, "agents.py"), source, 0o644))
+	api := &directAPI{configMissing: true}
+	id := syncdomain.VariationID("production", "support", "default")
+
+	output, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "agents.py", Select: `agents[id="support"]`,
+			Map: map[string]string{"prompt": "instructions"}, Upsert: true,
+		},
+		Yes: true,
+	})
+
+	require.NoError(t, err)
+	assert.Contains(t, output, `"action": "create_server"`)
+	assert.Equal(t, 1, countRequests(api.requests, "POST", "/ai-configs"), "the config is created once")
+	assert.False(t, api.configMissing)
+	assert.Equal(t, syncdomain.VariationModeAgent, api.configMode, "a text prompt makes an agent config")
+	require.NotNil(t, api.variation)
+	assert.Equal(t, "Local instructions.", api.variation.Instructions)
+	assert.Equal(t, "Default", api.variation.Name, "the name comes from the key")
+	require.FileExists(t, filepath.Join(root, ".launchdarkly", "production", "configs", "support", "default.ref.yaml"))
+	lock, err := os.ReadFile(filepath.Join(root, ".launchdarkly", "sync.lock"))
+	require.NoError(t, err)
+	assert.Contains(t, string(lock), "key: support/default", "the lock records the created variation")
+	actual, err := os.ReadFile(filepath.Join(root, "agents.py"))
+	require.NoError(t, err)
+	assert.Equal(t, source, actual, "the source is not changed")
+}
+
+// --model-config-key gives the created variation a model config at its
+// latest version, as an add does. An existing config is not created again.
+func TestLinkUpsertCreatesTheVariationWithAModelConfig(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "prompt.md"), []byte("Local instructions.\n"), 0o644))
+	api := &directAPI{modelConfigs: []syncapi.ModelConfig{{Key: "gpt-5", Name: "GPT-5", Version: 3}}}
+	id := syncdomain.VariationID("production", "support", "default")
+
+	output, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "prompt.md", Upsert: true, ModelConfigKey: "gpt-5",
+		},
+		Yes: true,
+	})
+
+	require.NoError(t, err)
+	assert.Contains(t, output, `"action": "create_server"`)
+	assert.Zero(t, countRequests(api.requests, "POST", "/ai-configs"), "the config exists")
+	require.NotNil(t, api.variation)
+	assert.Equal(t, "gpt-5", api.variation.ModelConfigKey)
+	assert.Equal(t, 3, api.variation.ModelConfigVersion)
+	assert.Equal(t, "Local instructions.", api.variation.Instructions)
+}
+
+// A model name in --model-config-key is a common mistake. The problem says
+// that the flag takes a key, and it names the keys for that model.
+func TestLinkUpsertWithAModelNameNamesTheModelConfigKeys(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "prompt.md"), []byte("Local instructions.\n"), 0o644))
+	api := &directAPI{modelConfigs: []syncapi.ModelConfig{
+		{Key: "OpenAI.gpt-5.4", ID: "gpt-5.4", Name: "GPT-5.4", Version: 1},
+		{Key: "Anthropic.claude-haiku-4-5", ID: "claude-haiku-4-5", Name: "Claude Haiku 4.5", Version: 1},
+		{Key: "Bedrock.openai.gpt-5.4", ID: "openai.gpt-5.4", Name: "GPT-5.4 on Bedrock", Version: 1},
+	}}
+	id := syncdomain.VariationID("production", "support", "default")
+
+	_, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "prompt.md", Upsert: true, ModelConfigKey: "gpt-5.4",
+		},
+		Yes: true,
+	})
+
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok, "error: %v", err)
+	assert.Equal(t, syncdomain.ErrorModelConfigNotFound, problem.Code)
+	assert.Equal(t, `model config "gpt-5.4" was not found in project "production"`, problem.Message)
+	assert.Equal(t, "--model-config-key takes a model config key, not a model name. "+
+		`Keys for "gpt-5.4": OpenAI.gpt-5.4, Bedrock.openai.gpt-5.4. `+
+		"To list all model keys on a project, run ldcli agent-control list-model-configs --project production.", problem.Suggestion)
+	assert.Nil(t, api.variation, "the link creates nothing")
+}
+
+// A model name from the UI, such as "Claude Haiku 4.5", has spaces.
+// LaunchDarkly refuses it with a 400, and the problem still names the key.
+func TestLinkUpsertWithAModelNameWithSpacesNamesTheModelConfigKey(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "prompt.md"), []byte("Local instructions.\n"), 0o644))
+	api := &directAPI{modelConfigs: []syncapi.ModelConfig{
+		{Key: "Anthropic.claude-haiku-4-5", ID: "claude-haiku-4-5", Name: "Claude Haiku 4.5", Version: 1},
+	}}
+	id := syncdomain.VariationID("production", "support", "default")
+
+	_, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "prompt.md", Upsert: true, ModelConfigKey: "Claude Haiku 4.5",
+		},
+		Yes: true,
+	})
+
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok, "error: %v", err)
+	assert.Equal(t, syncdomain.ErrorModelConfigNotFound, problem.Code)
+	assert.Contains(t, problem.Suggestion, `Keys for "Claude Haiku 4.5": Anthropic.claude-haiku-4-5.`)
+	assert.Nil(t, api.variation, "the link creates nothing")
+}
+
+// If the list of model configs fails too, link still names the problem and
+// the command that lists the keys. The user never sees the raw API error.
+func TestLinkUpsertWithAMissingModelConfigWhenTheListFails(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "prompt.md"), []byte("Local instructions.\n"), 0o644))
+	api := &directAPI{modelConfigsErr: fmt.Errorf(`{"code":"internal","message":"unavailable","statusCode":503}`)}
+	id := syncdomain.VariationID("production", "support", "default")
+
+	_, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope:  syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{ID: id, File: "prompt.md", Upsert: true, ModelConfigKey: "gpt-5.4"},
+		Yes:    true,
+	})
+
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok, "error: %v", err)
+	assert.Equal(t, syncdomain.ErrorModelConfigNotFound, problem.Code)
+	assert.Equal(t, "--model-config-key takes a model config key, not a model name. "+
+		"To list all model keys on a project, run ldcli agent-control list-model-configs --project production.", problem.Suggestion)
+	assert.NotContains(t, err.Error(), "statusCode", "the raw API error is not shown")
+	assert.Nil(t, api.variation, "the link creates nothing")
+}
+
+// --mode decides the mode of a config that --upsert creates. A text prompt
+// becomes the one system message of a completion variation.
+func TestLinkUpsertModeOverridesTheSourceMode(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "prompt.md"), []byte("Local instructions.\n"), 0o644))
+	api := &directAPI{configMissing: true}
+	id := syncdomain.VariationID("production", "support", "default")
+
+	_, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "prompt.md", Upsert: true, Mode: syncdomain.VariationModeCompletion,
+		},
+		Yes: true,
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, syncdomain.VariationModeCompletion, api.configMode)
+	require.NotNil(t, api.variation)
+	assert.Equal(t, []syncdomain.Message{{Role: syncdomain.RoleSystem, Content: "Local instructions."}}, api.variation.Messages)
+}
+
+// Without --upsert, a missing config is a row of the plan that names the
+// config and the flag, and it blocks the apply without a write.
+func TestLinkWithoutUpsertNamesTheMissingConfig(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "prompt.md"), []byte("Local instructions.\n"), 0o644))
+	api := &directAPI{configMissing: true}
+	id := syncdomain.VariationID("production", "support", "default")
+
+	_, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope:  syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{ID: id, File: "prompt.md"},
+		Yes:    true,
+	})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `config "support" does not exist in LaunchDarkly`)
+	assert.Contains(t, err.Error(), "--upsert")
+	assert.Zero(t, countRequests(api.requests, "POST", "/ai-configs"))
+	assert.True(t, api.configMissing)
+	assert.NoFileExists(t, filepath.Join(root, ".launchdarkly", "production", "configs", "support", "default.ref.yaml"), "a blocked link writes no descriptor")
+}
+
+// A link of a tool with --upsert creates the tool that LaunchDarkly does not
+// have, through the same publish as a managed tool file with upsert.
+func TestLinkUpsertCreatesAMissingTool(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "tool.json"), []byte(`{"description":"Local","schema":{"type":"object"}}`), 0o644))
+	api := &directAPI{tools: map[string]versionedTool{}}
+	id := syncdomain.ResourceID{Kind: syncdomain.KindTool, ProjectKey: "production", LookupKey: "search"}
+
+	output, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopeTools,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "tool.json", Select: "$",
+			Map: map[string]string{"description": "description", "schema": "schema"}, Upsert: true,
+		},
+		Yes: true,
+	})
+
+	require.NoError(t, err)
+	assert.Contains(t, output, `"action": "create_server"`)
+	require.Contains(t, api.tools, "search")
+	assert.Equal(t, "Local", *api.tools["search"].Description)
+	require.FileExists(t, filepath.Join(root, ".launchdarkly", "production", "tools", "search.ref.yaml"))
+}
+
+// LaunchDarkly answers server_canonical for a resource that no rule matches
+// and no manifest syncs yet. That default does not block the create of a
+// missing tool, because the create puts the tool in the synced manifest.
+func TestLinkUpsertCreatesAMissingToolUnderTheDefaultSetting(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "tool.json"), []byte(`{"description":"Local","schema":{"type":"object"}}`), 0o644))
+	api := &directAPI{
+		tools:      map[string]versionedTool{},
+		directions: map[string]syncdomain.SyncDirection{"tool:search": syncdomain.SyncDirectionServerCanonical},
+	}
+	id := syncdomain.ResourceID{Kind: syncdomain.KindTool, ProjectKey: "production", LookupKey: "search"}
+
+	output, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopeTools,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "tool.json", Select: "$",
+			Map: map[string]string{"description": "description", "schema": "schema"}, Upsert: true,
+		},
+		Yes: true,
+	})
+
+	require.NoError(t, err)
+	assert.Contains(t, output, `"action": "create_server"`)
+	require.Contains(t, api.tools, "search")
+	assert.Equal(t, "Local", *api.tools["search"].Description)
+	require.FileExists(t, filepath.Join(root, ".launchdarkly", "production", "tools", "search.ref.yaml"))
+}
+
+// The same default does not block the create of a missing skill.
+func TestLinkUpsertCreatesAMissingSkillUnderTheDefaultSetting(t *testing.T) {
+	root := initRepository(t)
+	sourcePath := filepath.Join(root, ".agents", "skills", "refunds", "SKILL.md")
+	require.NoError(t, os.MkdirAll(filepath.Dir(sourcePath), 0o755))
+	require.NoError(t, os.WriteFile(sourcePath, []byte("---\ndescription: Local refund guidance.\n---\n# Refunds\n\nUse the local policy.\n"), 0o644))
+	api := &directAPI{
+		skills:     map[string]versionedSkill{},
+		directions: map[string]syncdomain.SyncDirection{"skill:refunds": syncdomain.SyncDirectionServerCanonical},
+	}
+	id := syncdomain.ResourceID{Kind: syncdomain.KindSkill, ProjectKey: "production", LookupKey: "refunds"}
+
+	output, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopeSkills,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: ".agents/skills/refunds/SKILL.md", Upsert: true,
+		},
+		Yes: true,
+	})
+
+	require.NoError(t, err)
+	assert.Contains(t, output, `"action": "create_server"`)
+	require.Contains(t, api.skills, "refunds")
+	assert.Equal(t, "Local refund guidance.", api.skills["refunds"].Description)
+	require.FileExists(t, filepath.Join(root, ".launchdarkly", "production", "skills", "refunds.ref.yaml"))
+}
+
+// An explicit LaunchDarkly rule still blocks the create of a missing tool.
+func TestLinkUpsertDoesNotCreateAToolThatALaunchDarklyRuleOwns(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "tool.json"), []byte(`{"description":"Local","schema":{"type":"object"}}`), 0o644))
+	api := &directAPI{
+		tools:      map[string]versionedTool{},
+		directions: map[string]syncdomain.SyncDirection{"tool:search": syncdomain.SyncDirectionServerCanonical},
+		patterns:   map[string]string{"tool:search": "search"},
+	}
+	id := syncdomain.ResourceID{Kind: syncdomain.KindTool, ProjectKey: "production", LookupKey: "search"}
+
+	_, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopeTools,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "tool.json", Select: "$",
+			Map: map[string]string{"description": "description", "schema": "schema"}, Upsert: true,
+		},
+		Yes: true,
+	})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "server-canonical resource does not exist in LaunchDarkly")
+	assert.Empty(t, api.tools, "the link does not create the tool")
+	assert.NoFileExists(t, filepath.Join(root, ".launchdarkly", "production", "tools", "search.ref.yaml"))
 }
 
 func TestPromptDescriptorTopLevelToolSyncsEndToEnd(t *testing.T) {
@@ -2102,7 +3163,7 @@ func TestLinkOverAManagedBaselinePlansAFirstSync(t *testing.T) {
 
 	stdout, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope:  syncdomain.ScopePrompts,
-		Action: syncprompt.SourceLinkAction{ID: id, File: "prompt.md", Format: "markdown"},
+		Action: syncprompt.SourceLinkAction{ID: id, File: "prompt.md"},
 		Yes:    true,
 	})
 
@@ -2125,7 +3186,7 @@ func TestSourceLinkKeepsJSONOutputValid(t *testing.T) {
 
 	stdout, notes, err := runScoped(t, root, api, syncprompt.Options{
 		Scope:  syncdomain.ScopePrompts,
-		Action: syncprompt.SourceLinkAction{ID: id, File: "prompt.md", Format: "markdown"},
+		Action: syncprompt.SourceLinkAction{ID: id, File: "prompt.md"},
 		Yes:    true,
 	})
 
@@ -2146,13 +3207,14 @@ func TestCompletionSourcePullsOneSystemMessage(t *testing.T) {
 		directions: map[string]syncdomain.SyncDirection{
 			"variation:support/default": syncdomain.SyncDirectionServerCanonical,
 		},
+		patterns: map[string]string{"variation:support/default": "support/default"},
 	}
 	id := syncdomain.VariationID("production", "support", "default")
 
 	_, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopePrompts,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "prompt.md", Format: "markdown",
+			ID: id, File: "prompt.md",
 		},
 		Yes: true,
 	})
@@ -2188,10 +3250,11 @@ completion = Agent(
 		directions: map[string]syncdomain.SyncDirection{
 			"variation:support/default": syncdomain.SyncDirectionServerCanonical,
 		},
+		patterns: map[string]string{"variation:support/default": "support/default"},
 	}
 	id := syncdomain.VariationID("production", "support", "default")
 	action := syncprompt.SourceLinkAction{
-		ID: id, File: "messages.py", Format: "python", Select: `agents[id="completion"]`,
+		ID: id, File: "messages.py", Select: `agents[id="completion"]`,
 		Map: map[string]string{"messages": "messages"},
 	}
 
@@ -2249,9 +3312,9 @@ Use the local policy.
 	output, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopeSkills,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: ".agents/skills/refunds/SKILL.md", Format: "agent-skill",
+			ID: id, File: ".agents/skills/refunds/SKILL.md",
 		},
-		Yes: true,
+		Yes: true, ConflictPolicy: syncprompt.ConflictPolicy{Default: syncprompt.ConflictUseLaunchDarkly},
 	})
 
 	require.NoError(t, err)
@@ -2288,10 +3351,10 @@ server.registerTool("lookup", {
 	output, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopeTools,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "tools.ts", Format: "typescript", Select: `tools[id="lookup"]`,
+			ID: id, File: "tools.ts", Select: `tools[id="lookup"]`,
 			Map: map[string]string{"description": "description", "schema": "inputSchema"},
 		},
-		Yes: true,
+		Yes: true, ConflictPolicy: syncprompt.ConflictPolicy{Default: syncprompt.ConflictUseLocal},
 	})
 
 	require.NoError(t, err)
@@ -2320,7 +3383,7 @@ func TestSourceLinkWithoutConfirmationWritesNothing(t *testing.T) {
 	_, notes, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopePrompts,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "prompt.md", Format: "markdown",
+			ID: id, File: "prompt.md",
 		},
 	})
 
@@ -2338,7 +3401,6 @@ func TestStructuredSourceLinksPushAndPull(t *testing.T) {
 		scope        syncdomain.Scope
 		id           syncdomain.ResourceID
 		file         string
-		format       string
 		selectPath   string
 		fieldMap     map[string]string
 		source       string
@@ -2350,7 +3412,7 @@ func TestStructuredSourceLinksPushAndPull(t *testing.T) {
 		{
 			name: "JSON tool", scope: syncdomain.ScopeTools,
 			id:   syncdomain.ResourceID{Kind: syncdomain.KindTool, ProjectKey: "production", LookupKey: "lookup"},
-			file: "tools.json", format: "json", selectPath: `tools[1]`,
+			file: "tools.json", selectPath: `tools[1]`,
 			fieldMap: map[string]string{"description": "description", "schema": "inputSchema"},
 			source:   `{"tools":[{"name":"keep","description":"Keep","inputSchema":{"type":"null"}},{"name":"lookup","description":"Local lookup","inputSchema":{"type":"object"}}]}` + "\n",
 			api: &directAPI{
@@ -2375,7 +3437,7 @@ func TestStructuredSourceLinksPushAndPull(t *testing.T) {
 		{
 			name: "YAML variation", scope: syncdomain.ScopePrompts,
 			id:   syncdomain.VariationID("production", "support", "default"),
-			file: "agents.yaml", format: "yaml", selectPath: `agents[1]`,
+			file: "agents.yaml", selectPath: `agents[1]`,
 			fieldMap: map[string]string{"prompt": "prompt", "model": "model"},
 			source:   "agents:\n  - {name: keep, prompt: Keep, model: old}\n  - name: support\n    prompt: Local YAML prompt\n    model: gpt-5\n",
 			api: &directAPI{
@@ -2387,6 +3449,7 @@ func TestStructuredSourceLinksPushAndPull(t *testing.T) {
 			changeServer: func(api *directAPI) {
 				api.variation.Instructions = "Pulled YAML prompt"
 				api.directions["variation:support/default"] = syncdomain.SyncDirectionServerCanonical
+				api.patterns = map[string]string{"variation:support/default": "support/default"}
 			},
 			wantPush: func(t *testing.T, api *directAPI) {
 				assert.Equal(t, "Local YAML prompt", api.variation.Instructions)
@@ -2397,7 +3460,7 @@ func TestStructuredSourceLinksPushAndPull(t *testing.T) {
 		{
 			name: "TOML variation", scope: syncdomain.ScopePrompts,
 			id:   syncdomain.VariationID("production", "support", "default"),
-			file: "agents.toml", format: "toml", selectPath: "agents[1]",
+			file: "agents.toml", selectPath: "agents[1]",
 			fieldMap: map[string]string{"prompt": "prompt", "model": "model"},
 			source:   "agents = [{ name = \"keep\", prompt = \"Keep\", model = \"old\" }, { name = \"support\", prompt = \"Local TOML prompt\", model = \"gpt-5\" }]\n",
 			api: &directAPI{
@@ -2409,6 +3472,7 @@ func TestStructuredSourceLinksPushAndPull(t *testing.T) {
 			changeServer: func(api *directAPI) {
 				api.variation.Instructions = "Pulled TOML prompt"
 				api.directions["variation:support/default"] = syncdomain.SyncDirectionServerCanonical
+				api.patterns = map[string]string{"variation:support/default": "support/default"}
 			},
 			wantPush: func(t *testing.T, api *directAPI) {
 				assert.Equal(t, "Local TOML prompt", api.variation.Instructions)
@@ -2424,7 +3488,7 @@ func TestStructuredSourceLinksPushAndPull(t *testing.T) {
 			_, _, err := runScoped(t, root, test.api, syncprompt.Options{
 				Scope: test.scope,
 				Action: syncprompt.SourceLinkAction{
-					ID: test.id, File: test.file, Format: test.format,
+					ID: test.id, File: test.file,
 					Select: test.selectPath, Map: test.fieldMap,
 				},
 				Yes: true,
@@ -2478,7 +3542,7 @@ func TestIndexedSourceReorderBlocksSyncWithoutWrites(t *testing.T) {
 	_, _, err := runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopeTools,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "tools.json", Format: "json", Select: "tools[1]",
+			ID: id, File: "tools.json", Select: "tools[1]",
 			Map: map[string]string{"description": "description", "schema": "inputSchema"},
 		},
 		Yes: true,
@@ -2529,7 +3593,7 @@ server.registerTool("lookup", {
 	}
 	id := syncdomain.ResourceID{Kind: syncdomain.KindTool, ProjectKey: "production", LookupKey: "lookup"}
 	action := syncprompt.SourceLinkAction{
-		ID: id, File: "tools.ts", Format: "typescript", Select: `tools[id="lookup"]`,
+		ID: id, File: "tools.ts", Select: `tools[id="lookup"]`,
 		Map: map[string]string{"description": "description", "schema": "inputSchema"},
 	}
 
@@ -2551,11 +3615,11 @@ server.registerTool("lookup", {
 
 func TestMarkdownProviderProfilesPullAndPreserveMetadata(t *testing.T) {
 	tests := []struct {
-		name, format, source, metadata string
+		name, source, metadata string
 	}{
-		{name: "Cursor", format: "markdown", source: "---\nglobs: \"src/**/*.ts\"\nalwaysApply: false\n---\n\nLocal\n", metadata: "alwaysApply: false"},
-		{name: "Copilot", format: "markdown", source: "---\napplyTo: \"src/**/*.ts\"\n---\n\nLocal\n", metadata: "applyTo: \"src/**/*.ts\""},
-		{name: "Claude", format: "markdown", source: "---\nname: support\nmodel: sonnet\n---\n\nLocal\n", metadata: "model: sonnet"},
+		{name: "Cursor", source: "---\nglobs: \"src/**/*.ts\"\nalwaysApply: false\n---\n\nLocal\n", metadata: "alwaysApply: false"},
+		{name: "Copilot", source: "---\napplyTo: \"src/**/*.ts\"\n---\n\nLocal\n", metadata: "applyTo: \"src/**/*.ts\""},
+		{name: "Claude", source: "---\nname: support\nmodel: sonnet\n---\n\nLocal\n", metadata: "model: sonnet"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -2568,13 +3632,14 @@ func TestMarkdownProviderProfilesPullAndPreserveMetadata(t *testing.T) {
 				directions: map[string]syncdomain.SyncDirection{
 					"variation:support/default": syncdomain.SyncDirectionServerCanonical,
 				},
+				patterns: map[string]string{"variation:support/default": "support/default"},
 			}
 			id := syncdomain.VariationID("production", "support", "default")
 
 			_, _, err := runScoped(t, root, api, syncprompt.Options{
 				Scope: syncdomain.ScopePrompts,
 				Action: syncprompt.SourceLinkAction{
-					ID: id, File: "instructions.md", Format: test.format,
+					ID: id, File: "instructions.md",
 				},
 				Yes: true,
 			})
@@ -2776,6 +3841,22 @@ type ambiguousWriteAPI struct {
 	directAPI
 }
 
+// MakeRequestWithHeaders answers as the MakeRequest of this fake does, not
+// as the embedded one does.
+func (api *ambiguousWriteAPI) MakeRequestWithHeaders(
+	accessToken string,
+	method string,
+	path string,
+	contentType string,
+	query url.Values,
+	body []byte,
+	isBeta bool,
+	headers http.Header,
+) ([]byte, error) {
+	api.syncSources = append(api.syncSources, headers.Get(syncapi.SyncSourceHeader))
+	return api.MakeRequest(accessToken, method, path, contentType, query, body, isBeta)
+}
+
 func (api *ambiguousWriteAPI) MakeRequest(
 	accessToken string,
 	method string,
@@ -2786,7 +3867,9 @@ func (api *ambiguousWriteAPI) MakeRequest(
 	beta bool,
 ) ([]byte, error) {
 	response, err := api.directAPI.MakeRequest(accessToken, method, path, contentType, query, body, beta)
-	if err == nil && (method == "POST" || method == "PATCH") {
+	// The ambiguity is about the write of the variation, not about the claim
+	// of its ownership.
+	if err == nil && (method == "POST" || method == "PATCH") && !strings.HasSuffix(path, "/configs/sync/settings") {
 		return nil, fmt.Errorf("connection closed after write")
 	}
 	return response, err
@@ -2795,6 +3878,22 @@ func (api *ambiguousWriteAPI) MakeRequest(
 type changingReadAPI struct {
 	directAPI
 	reads int
+}
+
+// MakeRequestWithHeaders answers as the MakeRequest of this fake does, not
+// as the embedded one does.
+func (api *changingReadAPI) MakeRequestWithHeaders(
+	accessToken string,
+	method string,
+	path string,
+	contentType string,
+	query url.Values,
+	body []byte,
+	isBeta bool,
+	headers http.Header,
+) ([]byte, error) {
+	api.syncSources = append(api.syncSources, headers.Get(syncapi.SyncSourceHeader))
+	return api.MakeRequest(accessToken, method, path, contentType, query, body, isBeta)
 }
 
 func (api *changingReadAPI) MakeRequest(
@@ -2806,7 +3905,8 @@ func (api *changingReadAPI) MakeRequest(
 	body []byte,
 	beta bool,
 ) ([]byte, error) {
-	if method == "GET" && !strings.Contains(path, "/configs/sync/manifests") {
+	if method == "GET" && !strings.Contains(path, "/configs/sync/manifests") &&
+		!strings.Contains(path, "/configs/sync/settings") {
 		api.reads++
 		if api.reads == 2 {
 			api.variation = pointer(variation("Concurrent"))
@@ -2866,6 +3966,20 @@ func (api *multiDirectAPI) MakeRequest(
 	api.requests = append(api.requests, method+" "+path)
 	if strings.HasSuffix(path, "/configs/sync/manifests") {
 		return handleManifestRequest(api.manifest, method, query, body)
+	}
+	if strings.HasSuffix(path, "/configs/sync/settings") {
+		// No resource matches a rule, and a claim succeeds.
+		if method != http.MethodGet {
+			return nil, nil
+		}
+		items := make([]map[string]any, 0, len(query["resources"]))
+		for _, resource := range query["resources"] {
+			kind, lookupKey, _ := strings.Cut(resource, ":")
+			items = append(items, map[string]any{
+				"resourceKind": kind, "resourceLookupKey": lookupKey, "direction": syncdomain.SyncDirectionBoth,
+			})
+		}
+		return json.Marshal(map[string]any{"items": items})
 	}
 	if method == "GET" {
 		variations := make([]syncdomain.Variation, 0, len(api.variations))
@@ -2942,6 +4056,16 @@ func runPrompt(t *testing.T, root string, client resources.Client, arguments ...
 	return string(stdout), string(stderr), err
 }
 
+// isEmptyManifestPatch reports whether a manifest patch has no upserts and
+// no deletions, as the access check before the first write sends it.
+func isEmptyManifestPatch(body []byte) bool {
+	var request struct {
+		Upserts   []json.RawMessage `json:"upserts"`
+		Deletions []json.RawMessage `json:"deletions"`
+	}
+	return json.Unmarshal(body, &request) == nil && len(request.Upserts) == 0 && len(request.Deletions) == 0
+}
+
 func handleManifestRequest(
 	manifest *syncapi.SyncManifest,
 	method string,
@@ -3006,6 +4130,48 @@ func handleManifestRequest(
 		)
 	})
 	return json.Marshal(manifest)
+}
+
+// configGoneAPI answers each read of the config "support" with a 404, as
+// LaunchDarkly does after the config is deleted, or when --project names a
+// project that does not have it.
+type configGoneAPI struct{ *directAPI }
+
+func (api configGoneAPI) MakeRequest(
+	token, method, path, contentType string, query url.Values, body []byte, isBeta bool,
+) ([]byte, error) {
+	if method == http.MethodGet && strings.HasSuffix(path, "/ai-configs/support") {
+		return nil, lderrors.NewError(`{"code":"not_found","message":"AI config not found","statusCode":404}`)
+	}
+	return api.directAPI.MakeRequest(token, method, path, contentType, query, body, isBeta)
+}
+
+// MakeRequestWithHeaders answers as the MakeRequest of this fake does, not
+// as the embedded one does.
+func (api configGoneAPI) MakeRequestWithHeaders(
+	token, method, path, contentType string, query url.Values, body []byte, isBeta bool, headers http.Header,
+) ([]byte, error) {
+	api.syncSources = append(api.syncSources, headers.Get(syncapi.SyncSourceHeader))
+	return api.MakeRequest(token, method, path, contentType, query, body, isBeta)
+}
+
+// A tracked variation whose config answers 404 stops the sync, as a wrong
+// --project does. The plan must not read the 404 as a variation that
+// LaunchDarkly archived and delete the local file.
+func TestPromptSyncWithYesDoesNotDeleteTrackedVariationWhenConfigIs404(t *testing.T) {
+	root := initRepository(t)
+	baseline := variation("Baseline")
+	writeVariation(t, root, baseline, false)
+	writeManifest(t, root, baseline)
+	api := configGoneAPI{&directAPI{variation: pointer(baseline), manifest: manifestsByRoot[root]}}
+
+	stdout, _, err := runPrompt(t, root, api, "--yes")
+
+	resources, compileErr := synclocal.Compile(os.DirFS(root))
+	assert.NoError(t, compileErr, "the local variation file of a tracked, unchanged variation was deleted; stdout: %s", stdout)
+	assert.Len(t, resources, 1)
+	assert.Error(t, err, "a 404 for the config stops the sync")
+	assert.NotEmpty(t, manifestsByRoot[root].Items, "the lock and the remote manifest keep the tracked variation")
 }
 
 func initRepository(t *testing.T) string {
@@ -3195,6 +4361,7 @@ func TestServerCanonicalSourcePullRepinsStaleToolVersions(t *testing.T) {
 		directions: map[string]syncdomain.SyncDirection{
 			"variation:support/default": syncdomain.SyncDirectionServerCanonical,
 		},
+		patterns: map[string]string{"variation:support/default": "support/default"},
 	}
 
 	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
@@ -3229,6 +4396,7 @@ func TestLinkedPullRepinsOnTheLatestLaunchDarklyCopy(t *testing.T) {
 		directions: map[string]syncdomain.SyncDirection{
 			"variation:support/default": syncdomain.SyncDirectionServerCanonical,
 		},
+		patterns: map[string]string{"variation:support/default": "support/default"},
 	}
 	onNthRead(api, "/ai-configs/support", 3, func() { api.variation.Name = "Renamed after review" })
 
@@ -3260,6 +4428,7 @@ func TestLinkedPullRecordsTheLockBeforeAFailedPinRefresh(t *testing.T) {
 		directions: map[string]syncdomain.SyncDirection{
 			"variation:support/default": syncdomain.SyncDirectionServerCanonical,
 		},
+		patterns: map[string]string{"variation:support/default": "support/default"},
 	}
 	pulled := server.Instructions
 	// The mapped field changes after the review, so the pin update stops.
@@ -3298,7 +4467,7 @@ support = Agent(name="support", instructions="Help")
 		output, _, err := runScoped(t, root, api, syncprompt.Options{
 			Scope: syncdomain.ScopePrompts,
 			Action: syncprompt.SourceLinkAction{
-				ID: id, File: "agents.py", Format: "python", Select: selectPath,
+				ID: id, File: "agents.py", Select: selectPath,
 				Map: map[string]string{"prompt": "instructions"},
 			},
 			Yes: true,
@@ -3339,7 +4508,7 @@ support = Agent(name="support", instructions="Help")
 		_, _, err := runScoped(t, root, api, syncprompt.Options{
 			Scope: syncdomain.ScopePrompts,
 			Action: syncprompt.SourceLinkAction{
-				ID: id, File: "agents.py", Format: "python", Select: selectPath,
+				ID: id, File: "agents.py", Select: selectPath,
 				Map: map[string]string{"prompt": "instructions"},
 			},
 			Yes: true,
@@ -3397,6 +4566,7 @@ func TestVariationPushRespectsTheSettingOfALinkedTool(t *testing.T) {
 		variation:  &server,
 		tools:      map[string]versionedTool{"search": {Tool: serverTool, Version: 1}},
 		directions: map[string]syncdomain.SyncDirection{"tool:search": syncdomain.SyncDirectionServerCanonical},
+		patterns:   map[string]string{"tool:search": "search"},
 	}
 
 	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
@@ -3483,14 +4653,14 @@ func TestVariationPushDoesNotCreateAServerCanonicalLinkedTool(t *testing.T) {
 		variation:  &server,
 		tools:      map[string]versionedTool{},
 		directions: map[string]syncdomain.SyncDirection{"tool:search": syncdomain.SyncDirectionServerCanonical},
+		patterns:   map[string]string{"tool:search": "search"},
 	}
 
 	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
 
 	require.Error(t, err, "the missing linked tool blocks the plan")
 	assert.Equal(t, []string{"tool search error", "variation support/default update_server"}, planRows(t, stdout))
-	assert.Contains(t, stdout, `tool \"search\" does not exist in LaunchDarkly. Create it in LaunchDarkly and run sync again.`)
-	assert.NotContains(t, stdout, "upsert", "a descriptor has no upsert, so the message does not ask for one")
+	assert.Contains(t, stdout, `tool \"search\" does not exist in LaunchDarkly. Run link again with --upsert to create it, or create it in LaunchDarkly and run sync again.`)
 	_, _, err = runPrompt(t, root, api, "--yes")
 	require.Error(t, err)
 	assert.Empty(t, api.tools, "the push does not create the tool")
@@ -3522,7 +4692,7 @@ func TestLinkKeepsTheDescriptorWhenAStepAfterTheSyncFails(t *testing.T) {
 	_, _, err = runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopePrompts,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "agents.py", Format: "python", Select: `agents[id="support"]`,
+			ID: id, File: "agents.py", Select: `agents[id="support"]`,
 			Map: map[string]string{"prompt": "instructions"},
 		},
 		Yes: true, NoInput: true, ConflictPolicy: syncprompt.ConflictPolicy{Default: resolution},
@@ -3551,7 +4721,7 @@ func TestFailedLinkRestoresThePreviousDescriptor(t *testing.T) {
 		_, _, err := runScoped(t, root, api, syncprompt.Options{
 			Scope: syncdomain.ScopePrompts,
 			Action: syncprompt.SourceLinkAction{
-				ID: id, File: "agents.py", Format: "python", Select: `agents[id="support"]`,
+				ID: id, File: "agents.py", Select: `agents[id="support"]`,
 				Map: map[string]string{"prompt": "instructions"},
 			},
 			Yes: true,
@@ -3574,7 +4744,7 @@ func TestFailedLinkRestoresThePreviousDescriptor(t *testing.T) {
 	_, _, err = runScoped(t, root, api, syncprompt.Options{
 		Scope: syncdomain.ScopePrompts,
 		Action: syncprompt.SourceLinkAction{
-			ID: id, File: "agents.py", Format: "python", Select: `agents[0]`,
+			ID: id, File: "agents.py", Select: `agents[0]`,
 			Map: map[string]string{"prompt": "instructions"},
 		},
 		Yes: true,
@@ -3849,6 +5019,7 @@ func TestVariationPushKeepsUnownedFieldsOfALinkedTool(t *testing.T) {
 		variation:  &server,
 		tools:      map[string]versionedTool{"search": {Tool: serverTool, Version: 1}},
 		directions: map[string]syncdomain.SyncDirection{"tool:search": syncdomain.SyncDirectionServerCanonical},
+		patterns:   map[string]string{"tool:search": "search"},
 	}
 
 	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
@@ -4039,6 +5210,7 @@ func TestVariationPushStopsWhenAnInSyncLinkedToolChangesAfterReview(t *testing.T
 		variation:  &server,
 		tools:      map[string]versionedTool{"search": {Tool: serverTool, Version: 1}},
 		directions: map[string]syncdomain.SyncDirection{"tool:search": syncdomain.SyncDirectionServerCanonical},
+		patterns:   map[string]string{"tool:search": "search"},
 	}
 	onNthRead(api, "/ai-tools/search", 3, func() {
 		tool := api.tools["search"]
@@ -4130,6 +5302,7 @@ func TestConflictResolvedToLocalRespectsTheSettingOfALinkedTool(t *testing.T) {
 		variation:  &server,
 		tools:      map[string]versionedTool{"search": {Tool: serverTool, Version: 1}},
 		directions: map[string]syncdomain.SyncDirection{"tool:search": syncdomain.SyncDirectionServerCanonical},
+		patterns:   map[string]string{"tool:search": "search"},
 	}
 
 	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
@@ -4179,6 +5352,7 @@ func TestConflictFromABaselineCheckStillPlansTheLinkedToolRow(t *testing.T) {
 		variation:  &server,
 		tools:      map[string]versionedTool{"search": {Tool: baselineTool, Version: 1}},
 		directions: map[string]syncdomain.SyncDirection{"tool:search": syncdomain.SyncDirectionServerCanonical},
+		patterns:   map[string]string{"tool:search": "search"},
 	}
 
 	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
@@ -4237,16 +5411,581 @@ func TestSettingFlipToPushStillPlansTheLinkedToolRow(t *testing.T) {
 			"variation:support/default": syncdomain.SyncDirectionCodeCanonical,
 			"tool:search":               syncdomain.SyncDirectionServerCanonical,
 		},
+		patterns: map[string]string{
+			"tool:search": "search",
+		},
 	}
 
-	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
+	// LaunchDarkly changed after the last sync, so only --force pushes.
+	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--output", "json", "--force")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"tool search update_local", "variation support/default update_server"}, planRows(t, stdout),
 		"the flipped push plans a row for its linked tool")
 
-	_, _, err = runPrompt(t, root, api, "--yes")
+	_, _, err = runPrompt(t, root, api, "--yes", "--force")
 
 	require.NoError(t, err)
 	assert.Equal(t, "Baseline tool", *api.tools["search"].Description, "the server-canonical tool is not published")
 	assert.Equal(t, "Local text", api.variation.Instructions, "the code-canonical variation is pushed")
+}
+
+// A linked variation whose selected prompt is empty, or only whitespace, is
+// refused, and the refusal stops the whole run: nothing is written for it,
+// and the other linked variation in the same run is not pushed either.
+func TestLinkedVariationWithAnEmptyPromptStopsTheRun(t *testing.T) {
+	for name, emptyText := range map[string]string{
+		"empty":           "",
+		"whitespace only": "  \n\t\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := initRepository(t)
+			require.NoError(t, os.WriteFile(filepath.Join(root, "full.md"), []byte("Local text\n"), 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "blank.md"), []byte(emptyText), 0o644))
+			writeLocalFile(t, root, "configs/support/full.ref.yaml", "formatVersion: 1\nfile: full.md\nformat: markdown\n")
+			writeLocalFile(t, root, "configs/support/blank.ref.yaml", "formatVersion: 1\nfile: blank.md\nformat: markdown\n")
+			compiled, err := synclocal.CompileWorkspace(root)
+			require.NoError(t, err)
+			require.Len(t, compiled, 2)
+
+			servers := map[string]syncdomain.Variation{}
+			for _, key := range []string{"full", "blank"} {
+				server := variationWithKey(key, "Server "+key)
+				server.Instructions = "Old text"
+				servers[key] = server
+			}
+			writeManifestResources(t, root, servers["full"], servers["blank"])
+			lock := readLock(t, root)
+			for _, resource := range compiled {
+				key := resource.ID().LookupKey[strings.LastIndex(resource.ID().LookupKey, "/")+1:]
+				projection, err := syncdomain.ProjectVariation(servers[key], *resource.Source)
+				require.NoError(t, err)
+				recorded, err := syncdomain.FingerprintProjection(resource.ID(), projection)
+				require.NoError(t, err)
+				lock.SetFingerprint(resource.ID(), recorded)
+				require.NoError(t, lock.SetSource(resource.ID(), resource.Source, "markdown/1", resource.IndexedSelections))
+				for index, item := range manifestsByRoot[root].Items {
+					if item.ResourceLookupKey == resource.ID().LookupKey {
+						manifestsByRoot[root].Items[index].Fingerprint = recorded
+					}
+				}
+			}
+			require.NoError(t, syncmanifest.WriteLock(synclocal.NewStore(root), lock))
+			api := &multiDirectAPI{variations: servers}
+
+			stdout, stderr, err := runPrompt(t, root, api, "--yes")
+
+			output := stdout + stderr
+			if err != nil {
+				output += err.Error()
+			}
+			assert.Zero(t, countRequests(api.requests, http.MethodPatch, "/variations/blank"), "no PATCH for the empty prompt: %v", api.requests)
+			assert.Zero(t, countRequests(api.requests, http.MethodPost, "/variations"), "no POST for the empty prompt: %v", api.requests)
+			assert.Equal(t, "Old text", api.variations["blank"].Instructions, "LaunchDarkly keeps its prompt")
+			require.Error(t, err, "an empty prompt stops the run")
+			assert.Zero(t, countRequests(api.requests, http.MethodPatch, "/variations/full"), "nothing is pushed: %v", api.requests)
+			assert.Equal(t, "Old text", api.variations["full"].Instructions, "the other variation is not pushed either")
+			assert.Contains(t, output, "blank.md", "the refusal names the file")
+			assert.Contains(t, output, "support/blank", "the refusal names the variation")
+			assert.Contains(t, output, "is empty", "the refusal says the prompt is empty")
+		})
+	}
+}
+
+// A linked variation whose source file is gone stops the whole run before
+// anything is written (D3). The error names the variation, its descriptor and
+// the missing file, and says how to get out of it.
+func TestMissingLinkedSourceStopsTheRunAndNamesTheVariationDescriptorAndFile(t *testing.T) {
+	for name, arguments := range map[string][]string{
+		"dry run": {"--dry-run", "--output", "plaintext"},
+		"yes":     {"--yes", "--output", "plaintext"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, api := linkedVariationForPush(t)
+			require.NoError(t, os.Remove(filepath.Join(root, "agents.py")))
+			descriptor := filepath.Join(root, syncdomain.RootDir, "production", "configs", "support", "default.ref.yaml")
+			lockPath := filepath.Join(root, syncdomain.RootDir, "sync.lock")
+			descriptorBefore, err := os.ReadFile(descriptor)
+			require.NoError(t, err)
+			lockBefore, err := os.ReadFile(lockPath)
+			require.NoError(t, err)
+
+			stdout, stderr, err := runPrompt(t, root, api, arguments...)
+
+			require.Error(t, err, "the run fails, so the command exits non-zero")
+			shown := err.Error() + "\n" + stdout + "\n" + stderr
+			assert.Contains(t, shown, "production/support/default", "the error names the variation")
+			assert.Contains(t, shown, ".launchdarkly/production/configs/support/default.ref.yaml", "the error names the descriptor")
+			assert.Contains(t, shown, "agents.py", "the error names the missing source file")
+			assert.Contains(t, shown,
+				"ldcli sync prompts detach --project production --config-key support --key default",
+				"the hint gives the full detach command, which works with --no-input")
+			assert.NotContains(t, shown, `agents.py: source file "agents.py"`, "the file is not repeated")
+			for _, request := range api.requests {
+				assert.True(t, strings.HasPrefix(request, "GET "), "nothing is written to LaunchDarkly: %s", request)
+			}
+			descriptorAfter, err := os.ReadFile(descriptor)
+			require.NoError(t, err)
+			assert.Equal(t, string(descriptorBefore), string(descriptorAfter), "the descriptor is unchanged")
+			lockAfter, err := os.ReadFile(lockPath)
+			require.NoError(t, err)
+			assert.Equal(t, string(lockBefore), string(lockAfter), "the lock is unchanged")
+		})
+	}
+}
+
+// writeEmptyLinkedPrompt links agents.py, whose agent has empty instructions,
+// to support/default. The lock records baseline as the last synced prompt,
+// and LaunchDarkly now has "Help".
+func writeEmptyLinkedPrompt(t *testing.T, baseline string) (string, *directAPI) {
+	t.Helper()
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "agents.py"), []byte("from agents import Agent\nsupport = Agent(instructions=\"\")\n"), 0o644))
+	writeLocalFile(t, root, "configs/support/default.ref.yaml",
+		"formatVersion: 1\nfile: agents.py\nformat: python\nselect: 'agents[id=\"support\"]'\nmap:\n  prompt: instructions\n")
+	compiled, err := synclocal.CompileWorkspace(root)
+	require.NoError(t, err)
+	require.Len(t, compiled, 1)
+	server := variation("Server")
+	server.Instructions = baseline
+	writeManifestResources(t, root)
+	lock := readLock(t, root)
+	projection, err := syncdomain.ProjectVariation(server, *compiled[0].Source)
+	require.NoError(t, err)
+	fingerprint, err := syncdomain.FingerprintProjection(compiled[0].ID(), projection)
+	require.NoError(t, err)
+	lock.SetFingerprint(compiled[0].ID(), fingerprint)
+	require.NoError(t, lock.SetSource(compiled[0].ID(), compiled[0].Source, "python/1", compiled[0].IndexedSelections))
+	require.NoError(t, syncmanifest.WriteLock(synclocal.NewStore(root), lock))
+	server.Instructions = "Help"
+	return root, &directAPI{variation: &server}
+}
+
+func assertEmptyPromptStoppedTheRun(t *testing.T, api *directAPI, stdout, stderr string, err error) {
+	t.Helper()
+	assert.Zero(t, countRequests(api.requests, http.MethodPatch, "/variations/default"), "no PATCH for the empty prompt: %v", api.requests)
+	assert.Equal(t, "Help", api.variation.Instructions, "LaunchDarkly keeps its prompt")
+	require.Error(t, err, "an empty prompt stops the run")
+	output := stdout + stderr + err.Error()
+	assert.Contains(t, output, "the prompt selected from agents.py is empty")
+}
+
+// A code-canonical setting with --force turns a pull into a push after the
+// plan checked the push. The empty prompt is still refused.
+func TestCodeCanonicalPushOfAnEmptyLinkedPromptStopsTheRun(t *testing.T) {
+	root, api := writeEmptyLinkedPrompt(t, "")
+	api.directions = map[string]syncdomain.SyncDirection{
+		"variation:support/default": syncdomain.SyncDirectionCodeCanonical,
+	}
+
+	stdout, stderr, err := runPrompt(t, root, api, "--yes", "--force")
+
+	assertEmptyPromptStoppedTheRun(t, api, stdout, stderr, err)
+}
+
+// A conflict resolved to the local side becomes a push after the plan
+// checked the pushes. The empty prompt is still refused.
+func TestConflictResolvedToAnEmptyLinkedPromptStopsTheRun(t *testing.T) {
+	root, api := writeEmptyLinkedPrompt(t, "Base")
+
+	stdout, stderr, err := runPrompt(t, root, api, "--conflict", "local", "--yes", "--no-input")
+
+	assertEmptyPromptStoppedTheRun(t, api, stdout, stderr, err)
+}
+
+// A push that only renames a linked variation is not refused when the prompt
+// is empty both locally and in LaunchDarkly: the push doesn't empty a prompt.
+func TestRenameOfALinkedVariationWithAnEmptyPromptOnBothSidesIsPushed(t *testing.T) {
+	root := initRepository(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "agents.py"), []byte("from agents import Agent\nsupport = Agent(name=\"Renamed\", instructions=\"\")\n"), 0o644))
+	writeLocalFile(t, root, "configs/support/default.ref.yaml",
+		"formatVersion: 1\nfile: agents.py\nformat: python\nselect: 'agents[id=\"support\"]'\nmap:\n  prompt: instructions\n  name: name\n")
+	compiled, err := synclocal.CompileWorkspace(root)
+	require.NoError(t, err)
+	require.Len(t, compiled, 1)
+	server := variation("Server")
+	server.Instructions = ""
+	writeManifestResources(t, root)
+	lock := readLock(t, root)
+	projection, err := syncdomain.ProjectVariation(server, *compiled[0].Source)
+	require.NoError(t, err)
+	fingerprint, err := syncdomain.FingerprintProjection(compiled[0].ID(), projection)
+	require.NoError(t, err)
+	lock.SetFingerprint(compiled[0].ID(), fingerprint)
+	require.NoError(t, lock.SetSource(compiled[0].ID(), compiled[0].Source, "python/1", compiled[0].IndexedSelections))
+	require.NoError(t, syncmanifest.WriteLock(synclocal.NewStore(root), lock))
+	api := &directAPI{variation: &server}
+
+	stdout, stderr, err := runPrompt(t, root, api, "--yes")
+
+	require.NoError(t, err, "stdout: %s\nstderr: %s", stdout, stderr)
+	assert.Equal(t, 1, countRequests(api.requests, http.MethodPatch, "/variations/default"), "the rename is pushed: %v", api.requests)
+	assert.Equal(t, "Renamed", api.variation.Name)
+	assert.NotContains(t, stdout+stderr, "is empty", "no refusal is shown")
+}
+
+// JSON output keeps the missing file in its own field.
+func TestMissingLinkedSourceJSONNamesTheFile(t *testing.T) {
+	root, api := linkedVariationForPush(t)
+	require.NoError(t, os.Remove(filepath.Join(root, "agents.py")))
+
+	stdout, stderr, err := runPrompt(t, root, api, "--dry-run", "--output", "json")
+
+	require.Error(t, err)
+	shown := err.Error() + "\n" + stdout + "\n" + stderr
+	assert.Contains(t, shown, `"code":"linked_source_missing"`)
+	assert.Contains(t, shown, `"file":"agents.py"`, "the JSON problem names the file")
+	assert.Contains(t, shown, `"resource":"variation production/support/default"`)
+}
+
+// An attach to a variation that a descriptor links adds the tool to the
+// tools list of the descriptor, writes the tool file, and pushes the list.
+// It used to look for a .prompt.md that a linked variation does not have.
+func TestPromptAttachesToolToLinkedVariation(t *testing.T) {
+	root := initRepository(t)
+	source := []byte(`from agents import Agent
+support = Agent(instructions="Local instructions.")
+`)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "agents.py"), source, 0o644))
+	server := variation("Server")
+	server.Instructions = "Local instructions."
+	tool := syncdomain.Tool{
+		Key: "search", Description: pointer("Search documentation"),
+		Schema: map[string]any{"type": "object"},
+	}
+	api := &directAPI{
+		variation: &server,
+		directions: map[string]syncdomain.SyncDirection{
+			"variation:support/default": syncdomain.SyncDirectionBoth,
+		},
+		tools: map[string]versionedTool{"search": {Tool: tool, Version: 4}},
+	}
+	id := syncdomain.VariationID("production", "support", "default")
+	_, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "agents.py", Select: `agents[id="support"]`,
+			Map: map[string]string{"prompt": "instructions"},
+		},
+		Yes: true,
+	})
+	require.NoError(t, err)
+	descriptor := filepath.Join(root, ".launchdarkly", "production", "configs", "support", "default.ref.yaml")
+	require.FileExists(t, descriptor)
+
+	_, _, err = runPrompt(t, root, api, "attach", "tool", "search", "--to=production/support/default", "--yes")
+
+	require.NoError(t, err)
+	content, err := os.ReadFile(descriptor)
+	require.NoError(t, err)
+	assert.Contains(t, string(content), "tools:\n  - key: search\n", "the descriptor lists the tool")
+	require.FileExists(t, filepath.Join(root, ".launchdarkly", "production", "tools", "search.json"))
+	assert.Equal(t, []syncdomain.AttachmentRef{{Key: "search", Version: 4}}, api.variation.Tools, "the sync after the attach pushes the list")
+	actual, err := os.ReadFile(filepath.Join(root, "agents.py"))
+	require.NoError(t, err)
+	assert.Equal(t, source, actual, "the source file does not change")
+}
+
+// An attach to a linked variation whose descriptor has no tools list starts
+// the list from the tools that the variation has in LaunchDarkly. The sync
+// after the attach pushes both tools and keeps the one that LaunchDarkly had.
+func TestPromptAttachToLinkedVariationKeepsLaunchDarklyTools(t *testing.T) {
+	root := initRepository(t)
+	source := []byte("from agents import Agent\nsupport = Agent(instructions=\"Local instructions.\")\n")
+	require.NoError(t, os.WriteFile(filepath.Join(root, "agents.py"), source, 0o644))
+	server := variation("Server")
+	server.Instructions = "Local instructions."
+	server.Tools = []syncdomain.AttachmentRef{{Key: "existing", Version: 2}}
+	existing := syncdomain.Tool{Key: "existing", Description: pointer("Existing"), Schema: map[string]any{"type": "object"}}
+	tool := syncdomain.Tool{Key: "search", Description: pointer("Search documentation"), Schema: map[string]any{"type": "object"}}
+	api := &directAPI{
+		variation:  &server,
+		directions: map[string]syncdomain.SyncDirection{"variation:support/default": syncdomain.SyncDirectionBoth},
+		tools:      map[string]versionedTool{"search": {Tool: tool, Version: 4}, "existing": {Tool: existing, Version: 2}},
+	}
+	id := syncdomain.VariationID("production", "support", "default")
+	_, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "agents.py", Select: `agents[id="support"]`,
+			Map: map[string]string{"prompt": "instructions"},
+		},
+		Yes: true,
+	})
+	require.NoError(t, err)
+
+	_, _, err = runPrompt(t, root, api, "attach", "tool", "search", "--to=production/support/default", "--yes")
+
+	require.NoError(t, err)
+	descriptor := filepath.Join(root, ".launchdarkly", "production", "configs", "support", "default.ref.yaml")
+	content, err := os.ReadFile(descriptor)
+	require.NoError(t, err)
+	assert.Contains(t, string(content), "tools:\n  - key: existing\n  - key: search\n", "the descriptor lists both tools")
+	assert.Equal(t, []syncdomain.AttachmentRef{{Key: "existing", Version: 2}, {Key: "search", Version: 4}},
+		api.variation.Tools, "the push keeps the tool that LaunchDarkly had")
+}
+
+// A linked variation that already lists a skill keeps that list when an
+// attach adds a tools list. The baseline includes the skill, so the plan
+// pushes the new tools list instead of a conflict, and both lists reach
+// LaunchDarkly.
+func TestPromptAttachToLinkedVariationWithASkillListPushesTheToolList(t *testing.T) {
+	root := initRepository(t)
+	source := []byte("from agents import Agent\nsupport = Agent(instructions=\"Local instructions.\")\n")
+	require.NoError(t, os.WriteFile(filepath.Join(root, "agents.py"), source, 0o644))
+	server := variation("Server")
+	server.Instructions = "Local instructions."
+	tool := syncdomain.Tool{Key: "search", Description: pointer("Search documentation"), Schema: map[string]any{"type": "object"}}
+	skill := syncdomain.Skill{Key: "review", Name: "Review", Markdown: "# Review\n"}
+	api := &directAPI{
+		variation:  &server,
+		directions: map[string]syncdomain.SyncDirection{"variation:support/default": syncdomain.SyncDirectionBoth},
+		tools:      map[string]versionedTool{"search": {Tool: tool, Version: 4}},
+		skills:     map[string]versionedSkill{"review": {Skill: skill, Version: 1}},
+	}
+	id := syncdomain.VariationID("production", "support", "default")
+	_, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopePrompts,
+		Action: syncprompt.SourceLinkAction{
+			ID: id, File: "agents.py", Select: `agents[id="support"]`,
+			Map: map[string]string{"prompt": "instructions"},
+		},
+		Yes: true,
+	})
+	require.NoError(t, err)
+	_, _, err = runPrompt(t, root, api, "attach", "skill", "review", "--to=production/support/default", "--yes")
+	require.NoError(t, err)
+	require.Equal(t, []syncdomain.AttachmentRef{{Key: "review", Version: 1}}, api.variation.Skills, "the first attach pushes the skill")
+
+	_, _, err = runPrompt(t, root, api, "attach", "tool", "search", "--to=production/support/default", "--yes")
+
+	require.NoError(t, err, "the second attach is a push, not a conflict")
+	assert.Equal(t, []syncdomain.AttachmentRef{{Key: "search", Version: 4}}, api.variation.Tools)
+	assert.Equal(t, []syncdomain.AttachmentRef{{Key: "review", Version: 1}}, api.variation.Skills, "the skill list stays")
+	descriptor := filepath.Join(root, ".launchdarkly", "production", "configs", "support", "default.ref.yaml")
+	content, err := os.ReadFile(descriptor)
+	require.NoError(t, err)
+	assert.Contains(t, string(content), "tools:\n  - key: search\n")
+	assert.Contains(t, string(content), "skills:\n  - key: review\n")
+}
+
+// A first link of a tool whose docstring differs from LaunchDarkly is a
+// conflict, as a variation link is, instead of a silent pull. Without a
+// terminal it needs --conflict.
+func TestStandaloneToolSourceLinkAsksWhenTheDescriptionDiffers(t *testing.T) {
+	root := initRepository(t)
+	source := []byte(`import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+const server = new McpServer({ name: "orders", version: "1" });
+server.registerTool("lookup", {
+  description: "Look up an order.",
+  inputSchema: { type: "object" },
+}, handler);
+`)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "tools.ts"), source, 0o644))
+	api := &directAPI{
+		tools: map[string]versionedTool{"lookup": {
+			Tool:    syncdomain.Tool{Key: "lookup", Description: pointer("LaunchDarkly wording."), Schema: map[string]any{"type": "object"}},
+			Version: 1,
+		}},
+		directions: map[string]syncdomain.SyncDirection{"tool:lookup": syncdomain.SyncDirectionServerCanonical},
+	}
+	id := syncdomain.ResourceID{Kind: syncdomain.KindTool, ProjectKey: "production", LookupKey: "lookup"}
+	action := syncprompt.SourceLinkAction{
+		ID: id, File: "tools.ts", Select: `tools[id="lookup"]`, Map: map[string]string{"description": "description"},
+	}
+
+	_, _, err := runScoped(t, root, api, syncprompt.Options{Scope: syncdomain.ScopeTools, Action: action, Yes: true, NoInput: true})
+
+	require.ErrorContains(t, err, "conflict resolution requires --conflict")
+	actual, readErr := os.ReadFile(filepath.Join(root, "tools.ts"))
+	require.NoError(t, readErr)
+	assert.Equal(t, source, actual, "the docstring is not replaced")
+	assert.Equal(t, "LaunchDarkly wording.", *api.tools["lookup"].Description)
+
+	output, _, err := runScoped(t, root, api, syncprompt.Options{
+		Scope: syncdomain.ScopeTools, Action: action, Yes: true, NoInput: true,
+		ConflictPolicy: syncprompt.ConflictPolicy{Default: syncprompt.ConflictUseLocal},
+	})
+	require.NoError(t, err)
+	assert.Contains(t, output, `"action": "update_server"`)
+	assert.Equal(t, "Look up an order.", *api.tools["lookup"].Description, "the code side can win")
+}
+
+// When a LaunchDarkly rule owns a variation, --conflict and --resolve have
+// no effect on it, and the plan says so instead of staying silent.
+func TestPlanNamesTheConflictFlagsThatARuleOverrides(t *testing.T) {
+	root := initRepository(t)
+	baseline := variation("Baseline")
+	writeVariation(t, root, baseline, false)
+	writeManifest(t, root, baseline)
+	server := variation("Server edit")
+	api := &directAPI{
+		variation:  pointer(server),
+		directions: map[string]syncdomain.SyncDirection{"variation:support/default": syncdomain.SyncDirectionServerCanonical},
+		patterns:   map[string]string{"variation:support/default": "support/default"},
+	}
+	_, err := synclocal.NewStore(root).ReplaceVariations([]synclocal.VariationReplacement{{
+		ProjectKey: "production", ConfigKey: "support", Variation: variation("Local edit"),
+	}})
+	require.NoError(t, err)
+
+	stdout, notes, err := runPrompt(t, root, api, "--dry-run", "--conflict", "local", "--output", "json")
+
+	require.NoError(t, err)
+	assert.Contains(t, notes, "Note: --conflict=local has no effect on variation production/support/default: a LaunchDarkly rule owns it, so sync pulls.")
+	assert.Contains(t, stdout, `"--conflict=local has no effect on variation production/support/default: a LaunchDarkly rule owns it, so sync pulls."`)
+
+	_, notes, err = runPrompt(t, root, api, "--dry-run", "--resolve", "production/support/default=local")
+	require.NoError(t, err)
+	assert.Contains(t, notes, "Note: --resolve support/default=local has no effect on variation production/support/default: a LaunchDarkly rule owns it, so sync pulls.")
+
+	// The applied run reports a plan that sync reads again after the review,
+	// and that plan carries the same note as the dry run.
+	stdout, notes, err = runPrompt(t, root, api, "--yes", "--conflict", "local", "--output", "json")
+	require.NoError(t, err)
+	assert.Contains(t, notes, "Note: --conflict=local has no effect on variation production/support/default: a LaunchDarkly rule owns it, so sync pulls.")
+	assert.Contains(t, stdout, `"--conflict=local has no effect on variation production/support/default: a LaunchDarkly rule owns it, so sync pulls."`)
+	assert.Contains(t, stdout, `"action": "update_local"`)
+}
+
+// Blitz II row 20: the diff of a linked variation names the source file and
+// shows text. A push shows the mapped field as text, with the source file in
+// the header, because the push writes no file.
+func TestLinkedPushDiffShowsTheMappedFieldAsText(t *testing.T) {
+	root, api := linkedVariationForPush(t)
+
+	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--diff", "--output", "plaintext")
+
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "instructions changed   +1 -1")
+	assert.Contains(t, stdout, "\n      instructions (changed)\n")
+	assert.Contains(t, stdout, "--- LaunchDarkly now\n")
+	assert.Contains(t, stdout, "+++ LaunchDarkly after sync, from agents.py\n")
+	assert.Contains(t, stdout, "-Old text\n")
+	assert.Contains(t, stdout, "+Local text\n")
+	assert.NotContains(t, stdout, "projection")
+	assert.NotContains(t, stdout, `"instructions"`)
+}
+
+// A pull into a linked source shows the text of the source file before and
+// after the sync, under the repository path of the file.
+func TestLinkedPullDiffShowsTheSourceFileText(t *testing.T) {
+	root := initRepository(t)
+	source := "from agents import Agent\nsupport = Agent(instructions=\"Local text\")\n"
+	require.NoError(t, os.WriteFile(filepath.Join(root, "agents.py"), []byte(source), 0o644))
+	writeLocalFile(t, root, "configs/support/default.ref.yaml",
+		"formatVersion: 1\nfile: agents.py\nformat: python\nselect: 'agents[id=\"support\"]'\nmap:\n  prompt: instructions\n")
+	compiled, err := synclocal.CompileWorkspace(root)
+	require.NoError(t, err)
+	require.Len(t, compiled, 1)
+	server := variation("Server name")
+	server.Instructions = "Local text"
+	writeManifestResources(t, root)
+	lock := readLock(t, root)
+	projection, err := syncdomain.ProjectVariation(server, *compiled[0].Source)
+	require.NoError(t, err)
+	recorded, err := syncdomain.FingerprintProjection(compiled[0].ID(), projection)
+	require.NoError(t, err)
+	lock.SetFingerprint(compiled[0].ID(), recorded)
+	require.NoError(t, lock.SetSource(compiled[0].ID(), compiled[0].Source, "python/1", compiled[0].IndexedSelections))
+	require.NoError(t, syncmanifest.WriteLock(synclocal.NewStore(root), lock))
+	server.Instructions = "Server text"
+	api := &directAPI{
+		variation:  &server,
+		directions: map[string]syncdomain.SyncDirection{"variation:support/default": syncdomain.SyncDirectionBoth},
+	}
+
+	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--diff", "--output", "plaintext")
+
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "instructions changed in LaunchDarkly   +1 -1")
+	assert.Contains(t, stdout, "\n      agents.py (changed)\n")
+	assert.Contains(t, stdout, "--- agents.py (now)\n")
+	assert.Contains(t, stdout, "+++ agents.py (after sync)\n")
+	assert.Contains(t, stdout, "-support = Agent(instructions=\"Local text\")\n")
+	assert.Contains(t, stdout, "+support = Agent(instructions=\"Server text\")\n")
+	assert.NotContains(t, stdout, "Local file now")
+	assert.NotContains(t, stdout, `"instructions"`)
+	onDisk, err := os.ReadFile(filepath.Join(root, "agents.py"))
+	require.NoError(t, err)
+	assert.Equal(t, source, string(onDisk), "a dry run writes nothing")
+}
+
+// A pull into a managed file shows the rendered file text, not the JSON of
+// the variation.
+func TestManagedPullDiffShowsTheRenderedFileText(t *testing.T) {
+	root := initRepository(t)
+	local := variation("Support")
+	writeVariation(t, root, local, false)
+	writeManifest(t, root, local)
+	server := local
+	server.Instructions = "Help briefly"
+	api := &directAPI{variation: &server}
+
+	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--diff", "--output", "plaintext")
+
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "instructions changed in LaunchDarkly   +1 -1")
+	assert.Contains(t, stdout, "\n      .launchdarkly/production/configs/support/default.prompt.md (changed)\n")
+	assert.Contains(t, stdout, "--- .launchdarkly/production/configs/support/default.prompt.md (now)\n")
+	assert.Contains(t, stdout, "+++ .launchdarkly/production/configs/support/default.prompt.md (after sync)\n")
+	assert.Contains(t, stdout, "-Help\n")
+	assert.Contains(t, stdout, "+Help briefly\n")
+	assert.NotContains(t, stdout, "Variation content")
+	assert.NotContains(t, stdout, `"instructions"`)
+}
+
+// A pull into a managed file that follows the latest model config shows the
+// file as the apply writes it: without modelConfigVersion, and without the
+// model values that the model config supplies.
+func TestManagedPullDiffKeepsTheFormOfTheLocalFile(t *testing.T) {
+	root := initRepository(t)
+	baseline := variation("Baseline")
+	baseline.ModelConfigKey = "gemini"
+	baseline.ModelConfigVersion = 4
+	baseline.Model = map[string]any{
+		"modelName":  "gemini-1",
+		"parameters": map[string]any{"temperature": 0.2},
+		"custom":     map[string]any{"tone": "friendly"},
+	}
+	local := baseline
+	local.ModelConfigVersion = 0
+	local.Model = map[string]any{"custom": map[string]any{"tone": "friendly"}}
+	writeVariation(t, root, local, false)
+	writeManifest(t, root, baseline)
+	server := baseline
+	server.Model = map[string]any{
+		"modelName":  "gemini-1",
+		"parameters": map[string]any{"temperature": 0.2},
+		"custom":     map[string]any{"tone": "formal"},
+	}
+	api := &directAPI{
+		variation: pointer(server),
+		modelConfigs: []syncapi.ModelConfig{{
+			Key: "gemini", ID: "gemini-1", Version: 4, Params: map[string]any{"temperature": 0.2},
+		}},
+	}
+
+	stdout, _, err := runPrompt(t, root, api, "--dry-run", "--diff", "--output", "json")
+
+	require.NoError(t, err)
+	var output struct {
+		Resources []struct {
+			Action string `json:"action"`
+			Files  []struct {
+				Path  string `json:"path"`
+				After string `json:"after"`
+			} `json:"files"`
+		} `json:"resources"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(stdout), &output))
+	require.Len(t, output.Resources, 1)
+	assert.Equal(t, "update_local", output.Resources[0].Action)
+	require.Len(t, output.Resources[0].Files, 1)
+	after := output.Resources[0].Files[0].After
+	assert.Equal(t, ".launchdarkly/production/configs/support/default.prompt.md", output.Resources[0].Files[0].Path)
+	assert.Contains(t, after, "modelConfigKey: gemini\n")
+	assert.Contains(t, after, "tone: formal\n")
+	assert.NotContains(t, after, "modelConfigVersion", "the file follows the latest version")
+	assert.NotContains(t, after, "temperature", "the model config supplies the parameter")
+	assert.NotContains(t, after, "modelName", "the model config supplies the name")
 }

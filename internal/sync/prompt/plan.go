@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 	syncadapter "github.com/launchdarkly/ldcli/internal/sync/adapter"
+	synclocal "github.com/launchdarkly/ldcli/internal/sync/local"
 	syncmanifest "github.com/launchdarkly/ldcli/internal/sync/manifest"
 )
 
@@ -45,6 +47,9 @@ type ResourceID = syncdomain.ResourceID
 type ServerResource struct {
 	Variation  *syncdomain.Variation
 	ConfigMode syncdomain.VariationMode
+	// ConfigMissing is true when LaunchDarkly has no config for the
+	// variation. ConfigMode is then the mode that a create gives the config.
+	ConfigMissing bool
 }
 
 // PlannedResource is the local and the server state of one resource, and the
@@ -76,8 +81,12 @@ type PlannedResource struct {
 	// version of a tool or skill than its latest version.
 	ServerHasStaleAttachmentPins bool
 	Diff                         variationDiffFields
-	Error                        string
-	Problem                      *syncdomain.Problem
+	// Files is the content of each repository file that a pull writes,
+	// before and after the sync. The review shows this text in place of the
+	// JSON of the variation. A push has no entry, because it writes no file.
+	Files   []synclocal.FilePreview
+	Error   string
+	Problem *syncdomain.Problem
 	// changedAttachments are the tools and skills whose content differs
 	// between the local file and LaunchDarkly.
 	changedAttachments []ResourceID
@@ -92,9 +101,39 @@ type PlannedResource struct {
 	// nameSource is where the name of a local skill comes from: a name in its
 	// file, its key, or a flag of the add that creates it.
 	nameSource string
+	// relationshipsGained is true when the descriptor gained a tools or
+	// skills list and LaunchDarkly, without that list, still matches the
+	// baseline. The server then counts as unchanged.
+	relationshipsGained bool
 	// directionOverride is true when the LaunchDarkly sync setting of the
 	// resource chose the side that wins, instead of the three-way comparison.
 	directionOverride bool
+	// serverNewer is true when the repository owns the resource, but
+	// LaunchDarkly changed after the last sync of this working copy. The row
+	// is a conflict that only --force resolves.
+	serverNewer bool
+	// staleUnderCode is true when the repository owns the resource, but
+	// another working copy synced it after this copy wrote its lock, so the
+	// row keeps its pull or its conflict. --force turns it into a push.
+	staleUnderCode bool
+	// pushOverNewer marks a push of a resource that the repository owns over
+	// a LaunchDarkly version newer than the last sync of this working copy.
+	// holdNewerPushes turns it into a conflict unless --force.
+	pushOverNewer bool
+	// createsConfig is true when the create of the variation also creates
+	// its config, because LaunchDarkly has none.
+	createsConfig bool
+	// managedInLaunchDarkly is true when an explicit LaunchDarkly rule turned
+	// a push of the variation into a pull or a skip. Use showsManagedNote to
+	// know whether the final plan row still deserves the note.
+	managedInLaunchDarkly bool
+}
+
+// showsManagedNote reports whether the row ends up pulled or skipped because
+// of a LaunchDarkly rule. A row that later planning turned into an error or a
+// conflict has its own message instead.
+func (r PlannedResource) showsManagedNote() bool {
+	return r.managedInLaunchDarkly && r.Action != ActionError && r.Action != ActionConflict
 }
 
 func setProblem(resource *PlannedResource, problem *syncdomain.Problem) {
@@ -124,7 +163,7 @@ func blockUnsupportedFields(resource *PlannedResource) {
 		suggestion := "Map only syncable fields, or link the value's real source."
 		if code == syncdomain.ErrorImportUnresolved && state.File != "" {
 			suggestion = "Link the imported value directly: " +
-				sourceLinkCommand(resource.ID, state.File, resource.Source.Format)
+				sourceLinkCommand(resource.ID, state.File)
 		}
 		setProblem(resource, syncdomain.NewProblem(
 			code,
@@ -135,17 +174,62 @@ func blockUnsupportedFields(resource *PlannedResource) {
 	}
 }
 
-func sourceLinkCommand(id ResourceID, file, format string) string {
+// blockEmptyPrompt refuses to write an empty prompt from a linked source
+// over a non-empty prompt in LaunchDarkly, or to create a variation with an
+// empty prompt. An update whose server prompt is empty too doesn't change the
+// prompt, so it goes ahead. It runs once the action of the row is
+// final: after the sync settings (checkSourcePublications) and after a
+// conflict choice (applyConflictResolutions), because either can turn a row
+// into a push.
+func blockEmptyPrompt(resource *PlannedResource) {
+	if resource.Action != ActionCreateServer && resource.Action != ActionUpdateServer {
+		return
+	}
+	if resource.Source == nil || resource.LocalProjection == nil {
+		return
+	}
+	prompt, known := resource.LocalProjection.Value(syncdomain.FieldPrompt)
+	if !known || !isEmptyPrompt(prompt) {
+		return
+	}
+	if resource.Action == ActionUpdateServer && resource.ServerProjection != nil {
+		if serverPrompt, known := resource.ServerProjection.Value(syncdomain.FieldPrompt); known && isEmptyPrompt(serverPrompt) {
+			return
+		}
+	}
+	setProblem(resource, syncdomain.NewProblem(
+		syncdomain.ErrorInvalidSource,
+		fmt.Sprintf("the prompt selected from %s is empty", resource.Source.File),
+		"Add the prompt text, or detach the variation.",
+	).WithResource(resource.ID).WithFile(resource.Source.File, 0, 0))
+}
+
+func isEmptyPrompt(prompt any) bool {
+	switch prompt := prompt.(type) {
+	case string:
+		return syncdomain.NormalizePromptText(prompt) == ""
+	case []syncdomain.Message:
+		for _, message := range prompt {
+			if syncdomain.NormalizePromptText(message.Content) != "" {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func sourceLinkCommand(id ResourceID, file string) string {
 	if id.Kind == syncdomain.KindVariation {
 		configKey, variationKey, _ := id.VariationKeys()
 		return fmt.Sprintf(
-			"ldcli sync prompts link --file %s --format %s --project %s --config-key %s --key %s",
-			file, format, id.ProjectKey, configKey, variationKey,
+			"ldcli sync prompts link --file %s --project %s --config-key %s --key %s",
+			file, id.ProjectKey, configKey, variationKey,
 		)
 	}
 	return fmt.Sprintf(
-		"ldcli sync %ss link --file %s --format %s --project %s --key %s",
-		id.Kind, file, format, id.ProjectKey, id.LookupKey,
+		"ldcli sync %ss link --file %s --project %s --key %s",
+		id.Kind, file, id.ProjectKey, id.LookupKey,
 	)
 }
 
@@ -200,6 +284,9 @@ type Plan struct {
 	standalone map[syncdomain.Kind]int
 	// ForceConfirmation makes link confirm a descriptor-only change.
 	ForceConfirmation bool
+	// flagNotes name the conflict flags that have no effect on a row,
+	// because a LaunchDarkly sync setting decided its side.
+	flagNotes []string
 }
 
 // BuildPlan compares the baseline with the local and the server state. The
@@ -246,6 +333,63 @@ func BuildPlan(baseline syncmanifest.Manifest, local []syncdomain.SyncedResource
 	return plan
 }
 
+// serverUnchangedBeforeRelationships reports whether the server variation
+// still matches the baseline when the projection leaves out a relationship
+// list that the descriptor gained since the baseline, for example from an
+// attach, which seeds the list from LaunchDarkly. The baseline does not say
+// which list it left out, so the check tries the tools list, the skills
+// list, and both, and a match names the gained list. A list that the
+// baseline includes stays in the projection, so a change to it in
+// LaunchDarkly still counts. An empty list on the server is the same as no
+// list. A list in LaunchDarkly with an item that the descriptor does not
+// have is a real difference, so a push does not drop it.
+func serverUnchangedBeforeRelationships(
+	id ResourceID,
+	server syncdomain.Variation,
+	reference syncdomain.Reference,
+	baseline string,
+) bool {
+	withoutTools := reference.Tools != nil && keepsAttachments(*reference.Tools, server.Tools)
+	withoutSkills := reference.Skills != nil && keepsAttachments(*reference.Skills, server.Skills)
+	var candidates []syncdomain.Reference
+	if withoutTools {
+		bare := reference
+		bare.Tools = nil
+		candidates = append(candidates, bare)
+	}
+	if withoutSkills {
+		bare := reference
+		bare.Skills = nil
+		candidates = append(candidates, bare)
+	}
+	if withoutTools && withoutSkills {
+		bare := reference
+		bare.Tools, bare.Skills = nil, nil
+		candidates = append(candidates, bare)
+	}
+	for _, bare := range candidates {
+		projection, err := syncdomain.ProjectVariation(server, bare)
+		if err != nil {
+			continue
+		}
+		if fingerprint, err := syncdomain.FingerprintProjection(id, projection); err == nil && fingerprint == baseline {
+			return true
+		}
+	}
+	return false
+}
+
+// keepsAttachments reports whether the list of a descriptor has every
+// attachment of the list in LaunchDarkly.
+func keepsAttachments(local, server []syncdomain.AttachmentRef) bool {
+	for _, ref := range server {
+		if !slices.ContainsFunc(local, func(candidate syncdomain.AttachmentRef) bool { return candidate.Key == ref.Key }) {
+			return false
+		}
+	}
+	return true
+}
+
 // planResource fingerprints both sides of one resource and chooses its action.
 // local is nil when the resource has no local file.
 func planResource(
@@ -257,6 +401,7 @@ func planResource(
 ) PlannedResource {
 	resource := PlannedResource{
 		ID: id, BaselineFingerprint: baselineFingerprint, Server: server.Variation, ServerMode: server.ConfigMode,
+		createsConfig: server.ConfigMissing,
 	}
 	fail := func(message string) PlannedResource {
 		resource.Action, resource.Error = ActionError, message
@@ -333,18 +478,20 @@ func planResource(
 		}
 	}
 
+	if tracked && resource.Source != nil && server.Variation != nil && resource.ServerFingerprint != baselineFingerprint {
+		// The descriptor gained a tools or skills list, for example from an
+		// attach, so the server projection carries that field now and its
+		// fingerprint differs from a baseline taken without it. LaunchDarkly
+		// did not change, so the list is a local change to push.
+		resource.relationshipsGained = serverUnchangedBeforeRelationships(id, *server.Variation, *resource.Source, baselineFingerprint)
+	}
+
 	resource.Action = chooseAction(tracked, resource)
 	if resource.Action == ActionError {
-		resource.Error = "variation does not exist in LaunchDarkly; set upsert: true to create it"
-		if resource.Source != nil {
-			// A descriptor has no upsert, so the recovery is to create the
-			// variation in LaunchDarkly or to detach it.
-			configKey, variationKey, _ := id.VariationKeys()
-			resource.Error = fmt.Sprintf(
-				"variation does not exist in LaunchDarkly. Create it in LaunchDarkly and run sync again. To stop syncing it, run ldcli sync prompts detach --project %s --config-key %s --key %s.",
-				id.ProjectKey, configKey, variationKey,
-			)
-		}
+		resource.Error = missingVariationError(id, server.ConfigMissing, resource.Source != nil)
+	}
+	if resource.Action != ActionCreateServer {
+		resource.createsConfig = false
 	}
 	if resource.Action == ActionCreateServer {
 		_, variationKey, _ := id.VariationKeys()
@@ -417,6 +564,31 @@ func planAttachments(
 	return resources
 }
 
+// missingVariationError is the error of a local variation that LaunchDarkly
+// does not have and that the plan cannot create. A managed file creates it
+// with upsert. A descriptor has no upsert, so a link with --upsert creates
+// it, and the config too when LaunchDarkly has none.
+func missingVariationError(id ResourceID, configMissing, linked bool) string {
+	configKey, variationKey, _ := id.VariationKeys()
+	missing := "variation does not exist in LaunchDarkly"
+	create := "set upsert: true to create it"
+	if configMissing {
+		missing = fmt.Sprintf("config %q does not exist in LaunchDarkly", configKey)
+		create = "set upsert: true in the variation file to create the config and the variation"
+	}
+	if !linked {
+		return missing + "; " + create
+	}
+	create = "Run link again with --upsert to create it, or create it in LaunchDarkly and run sync again."
+	if configMissing {
+		create = "Run link again with --upsert to create the config and the variation, or create them in LaunchDarkly and run sync again."
+	}
+	return fmt.Sprintf(
+		"%s. %s To stop syncing it, run ldcli sync prompts detach --project %s --config-key %s --key %s.",
+		missing, create, id.ProjectKey, configKey, variationKey,
+	)
+}
+
 // baselineApplies reports whether a lock entry is a baseline for the local
 // side. A managed file and a source projection have fingerprints of
 // different schemas, so a lock entry without a projection schema says
@@ -444,17 +616,19 @@ func checkSourceBaseline(resource *PlannedResource, baseline syncmanifest.Resour
 		return
 	}
 	digest, err := syncdomain.ReferenceDigest(*resource.Source)
+	selection, selectionErr := syncdomain.SelectionDigest(*resource.Source)
 	behavior, behaviorErr := syncadapter.Behavior(resource.Source.Format)
 	schemaChanged := baseline.FingerprintSchema != "" &&
 		baseline.FingerprintSchema != syncdomain.ProjectionFingerprintSchema
-	referenceChanged := baseline.ReferenceDigest != "" && baseline.ReferenceDigest != digest
 	adapterChanged := baseline.AdapterBehavior != "" && baseline.AdapterBehavior != behavior
 	switch {
 	case err != nil:
 		resource.Action, resource.Error = ActionError, err.Error()
+	case selectionErr != nil:
+		resource.Action, resource.Error = ActionError, selectionErr.Error()
 	case behaviorErr != nil:
 		resource.Action, resource.Error = ActionError, behaviorErr.Error()
-	case schemaChanged || referenceChanged:
+	case schemaChanged:
 		setProblem(resource, syncdomain.NewProblem(
 			syncdomain.ErrorBindingStale,
 			"the source descriptor changed",
@@ -466,13 +640,52 @@ func checkSourceBaseline(resource *PlannedResource, baseline syncmanifest.Resour
 			"adapter behavior changed",
 			"Review the descriptor, then run link again.",
 		).WithResource(resource.ID))
-	case baseline.IndexedSelections != nil && !slices.Equal(baseline.IndexedSelections, resource.IndexedSelections):
+	case indexedSelectionsChanged(baseline, *resource, digest, selection):
 		setProblem(resource, syncdomain.NewProblem(
 			syncdomain.ErrorIndexedSelectionChanged,
 			"an indexed source selection changed",
 			"Review the descriptor and run link again. Use a keyed selector when the item has a stable key.",
 		).WithResource(resource.ID).WithFile(resource.Source.File, 0, 0))
 	}
+}
+
+// indexedSelectionsChanged reports whether an indexed item of the source is
+// not the item that the lock recorded. A hand edit to the select or the map
+// of a descriptor is a valid change: the plan compares the new projection
+// with the old baseline, so it pushes the newly selected value, or reports a
+// conflict when LaunchDarkly changed too, and the sync records the new
+// digests. The recorded selections belong to the old selection, so an edit
+// to the file, the format, or the select makes them stale, and they do not
+// count. An edit to the map alone keeps the selection, so the selections of
+// the select still compare. The selections of a map path can belong to the
+// edited map entry, so they do not count then. A lock without a selection
+// digest compares the selections of the select too.
+func indexedSelectionsChanged(baseline syncmanifest.Resource, resource PlannedResource, digest, selection string) bool {
+	if baseline.IndexedSelections == nil {
+		return false
+	}
+	selectionChanged := baseline.SelectionDigest != "" && baseline.SelectionDigest != selection
+	referenceChanged := baseline.ReferenceDigest != "" && baseline.ReferenceDigest != digest
+	switch {
+	case selectionChanged:
+		return false
+	case referenceChanged:
+		return !slices.Equal(selectionsOfSelect(baseline.IndexedSelections), selectionsOfSelect(resource.IndexedSelections))
+	default:
+		return !slices.Equal(baseline.IndexedSelections, resource.IndexedSelections)
+	}
+}
+
+// selectionsOfSelect returns the indexed selections on the select path of a
+// descriptor, without those on its map paths.
+func selectionsOfSelect(selections []syncdomain.IndexedSelection) []syncdomain.IndexedSelection {
+	var result []syncdomain.IndexedSelection
+	for _, selection := range selections {
+		if strings.HasPrefix(selection.Path, "select#") {
+			result = append(result, selection)
+		}
+	}
+	return result
 }
 
 // planAttachment fingerprints both sides of one tool or skill and chooses its
@@ -560,6 +773,9 @@ func planSyncedAttachment(
 		resource.Error = missingAttachmentError(id, resource.Source != nil)
 	case ActionCreateServer:
 		rejectInvalidCreate(&resource, validateAttachmentCreate(local.Attachment))
+		if resource.Action == ActionCreateServer && resource.Source != nil {
+			rejectSchemalessToolCreate(&resource, local.Attachment)
+		}
 	}
 	blockUnsupportedFields(&resource)
 	if resource.LocalFingerprint != resource.ServerFingerprint {
@@ -578,9 +794,9 @@ func planSyncedAttachment(
 func missingAttachmentError(id ResourceID, linked bool) string {
 	missing := missingAttachment(id)
 	if linked {
-		// A descriptor has no upsert, so the recovery is to create the
-		// resource in LaunchDarkly.
-		missing = fmt.Sprintf("%s %q does not exist in LaunchDarkly. Create it in LaunchDarkly and run sync again.",
+		// A descriptor has no upsert, so a link with --upsert creates the
+		// resource, or the user creates it in LaunchDarkly.
+		missing = fmt.Sprintf("%s %q does not exist in LaunchDarkly. Run link again with --upsert to create it, or create it in LaunchDarkly and run sync again.",
 			id.Kind, id.LookupKey)
 	}
 	return fmt.Sprintf("%s To stop syncing it, run ldcli sync %ss detach --project %s --key %s.",
@@ -609,6 +825,24 @@ func validateAttachmentCreate(attachment syncdomain.Attachment) error {
 		name, description = attachment.Skill.CreateName(), attachment.Skill.Description
 	}
 	return syncdomain.ValidateCreate(syncdomain.Kind(attachment.Kind), attachment.Key(), name, description)
+}
+
+// rejectSchemalessToolCreate stops the create of a linked tool that has no
+// schema to send. A schema that an adapter infers from type hints or from a
+// zod object is read-only, so the create request would carry none, and
+// LaunchDarkly refuses it. The problem names the command that creates the
+// tool with a schema.
+func rejectSchemalessToolCreate(resource *PlannedResource, attachment syncdomain.Attachment) {
+	if attachment.Tool == nil || attachment.Tool.Schema != nil {
+		return
+	}
+	id := resource.ID
+	setProblem(resource, syncdomain.NewProblem(
+		syncdomain.ErrorSchemaRequired,
+		fmt.Sprintf("LaunchDarkly needs a JSON schema to create tool %q, and the schema in the code is read-only", id.LookupKey),
+		fmt.Sprintf("Create the tool first with ldcli sync tools add --project %s --key %s --json-schema '<schema>', "+
+			"then run link again without --upsert. Or link a JSON file that holds the schema.", id.ProjectKey, id.LookupKey),
+	).WithResource(id))
 }
 
 // rejectInvalidCreate turns a create that LaunchDarkly would reject into an
@@ -653,7 +887,7 @@ func chooseAction(tracked bool, resource PlannedResource) Action {
 	// A tracked side that exists has a fingerprint, so "unchanged" also means
 	// that the side exists.
 	localUnchanged := resource.LocalFingerprint == resource.BaselineFingerprint
-	serverUnchanged := resource.ServerFingerprint == resource.BaselineFingerprint
+	serverUnchanged := resource.ServerFingerprint == resource.BaselineFingerprint || resource.relationshipsGained
 	switch {
 	case localUnchanged && serverUnchanged:
 		return ActionInSync
@@ -704,11 +938,20 @@ func (plan Plan) HasDestructiveActions() bool {
 	})
 }
 
-// HasChanges reports whether the plan has work to do.
+// HasChanges reports whether the plan has work to do. A row that another
+// working copy synced has work even when it is in sync: the remote manifest
+// holds the other copy's entry, and only an apply writes this copy's entry
+// over it. Without the apply, the note about the other copy never goes.
 func (plan Plan) HasChanges() bool {
 	return slices.ContainsFunc(plan.Resources, func(resource PlannedResource) bool {
-		return resource.Action != ActionInSync
+		return resource.Action != ActionInSync || resource.SyncedElsewhere
 	})
+}
+
+// hasServerNewer reports whether a resource that the repository owns has a
+// newer version in LaunchDarkly than the last sync of this working copy.
+func (plan Plan) hasServerNewer() bool {
+	return slices.ContainsFunc(plan.Resources, func(resource PlannedResource) bool { return resource.serverNewer })
 }
 
 // BlockingError returns one error for each conflict or invalid resource, in
@@ -719,7 +962,11 @@ func (plan Plan) BlockingError() error {
 	for _, resource := range plan.Resources {
 		switch resource.Action {
 		case ActionConflict:
-			blocking = append(blocking, fmt.Errorf("cannot sync conflicted resource %s", resource.ID.Label()))
+			if resource.Problem != nil {
+				blocking = append(blocking, fmt.Errorf("cannot sync %s: %w", resource.ID.Label(), resource.Problem))
+			} else {
+				blocking = append(blocking, fmt.Errorf("cannot sync conflicted resource %s", resource.ID.Label()))
+			}
 		case ActionError:
 			if resource.Problem != nil {
 				blocking = append(blocking, fmt.Errorf("cannot sync %s: %w", resource.ID.Label(), resource.Problem))

@@ -44,7 +44,9 @@ func (store Store) prepareMissingRelationshipAttachments(
 			available[id], fingerprints[id] = attachment, fingerprint
 		}
 	}
-	needed := make(map[syncdomain.ResourceID]struct{})
+	// needed maps each attachment that the pull must define to the
+	// resources that use it, in the order of the replacements.
+	needed := make(map[syncdomain.ResourceID][]syncdomain.ResourceID)
 	for _, replacement := range replacements {
 		for _, kind := range syncdomain.AttachmentKinds {
 			field := syncdomain.FieldTools
@@ -82,11 +84,14 @@ func (store Store) prepareMissingRelationshipAttachments(
 				if fileExists(descriptorTarget) || fileExists(managedTarget) {
 					continue
 				}
-				needed[id] = struct{}{}
+				if !slices.Contains(needed[id], replacement.ID) {
+					needed[id] = append(needed[id], replacement.ID)
+				}
 			}
 		}
 	}
 	rendered := make([]RenderedFile, 0, len(needed))
+	users := make(map[string][]syncdomain.ResourceID, len(needed))
 	for _, id := range slices.SortedFunc(maps.Keys(needed), syncdomain.CompareResourceIDs) {
 		attachment, ok := available[id]
 		if !ok {
@@ -99,6 +104,7 @@ func (store Store) prepareMissingRelationshipAttachments(
 			return nil, err
 		}
 		rendered = append(rendered, file)
+		users[file.Path] = needed[id]
 	}
 	staged, err := store.prepareAttachmentFiles(rendered)
 	if err != nil {
@@ -107,6 +113,7 @@ func (store Store) prepareMissingRelationshipAttachments(
 	// A rendered attachment path is relative to the managed directory, and
 	// every other path that a publish reports is relative to the repository.
 	for index := range staged {
+		staged[index].resources = users[staged[index].displayPath]
 		staged[index].displayPath = path.Join(syncdomain.RootDir, staged[index].displayPath)
 	}
 	return staged, nil
@@ -195,7 +202,7 @@ func (store Store) prepareDescriptorRelationshipReplacement(
 	if err != nil {
 		return stagedFile{}, false, err
 	}
-	mappingChanged, err := descriptorMappingChanged(replacement, current)
+	mappingChanged, err := store.descriptorMappingChanged(replacement, current)
 	if err != nil {
 		return stagedFile{}, false, err
 	}

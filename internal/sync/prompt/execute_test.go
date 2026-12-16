@@ -1,6 +1,7 @@
 package prompt
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/url"
@@ -804,7 +805,7 @@ func TestExecutePlanAppliesIndependentSourceGroups(t *testing.T) {
 	resources[0].LocalFingerprint = "sha256:stale"
 
 	reviewed := append([]PlannedResource(nil), resources...)
-	checkSourcePublications(root, reviewed)
+	checkSourcePublications(root, reviewed, nil)
 	assert.Equal(t, ActionError, reviewed[0].Action)
 	assert.Equal(t, ActionUpdateLocal, reviewed[1].Action)
 
@@ -877,6 +878,203 @@ func TestExecutePlanFailsEveryRowOfAGroupWhenOneMemberDoesNotVerify(t *testing.T
 	assert.False(t, next.Has(resources[1].ID))
 }
 
+// A pull of one variation and a push of another, both reading one constant,
+// is refused at plan time. The refusal of the pull names the shared source,
+// the other variation, and how to split them, though the push is in the run.
+func TestPlanRefusesAPullThatSharesASourceWithAPushAndSaysHowToSplitThem(t *testing.T) {
+	root := t.TempDir()
+	store := synclocal.NewStore(root)
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "agents"), 0o755))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(root, "agents", "support_agent.py"), []byte("AGENT = \"Local\"\n"), 0o644,
+	))
+	reference := syncdomain.Reference{
+		File: "agents/support_agent.py", Format: "python", Select: `constants[id="AGENT"]`,
+		Map: map[string]string{"prompt": "$"},
+	}
+	for _, key := range []string{"ld-owned", "code-owned"} {
+		_, err := store.WriteDescriptor(syncdomain.VariationID("production", key, "default"), reference)
+		require.NoError(t, err)
+	}
+	compiled, err := synclocal.CompileWorkspace(root)
+	require.NoError(t, err)
+	require.Len(t, compiled, 2)
+
+	var resources []PlannedResource
+	var pull, push int
+	for index := range compiled {
+		local := compiled[index]
+		server := local.Variation
+		action := ActionUpdateServer
+		if local.ID() == syncdomain.VariationID("production", "ld-owned", "default") {
+			server.Instructions = "From LaunchDarkly."
+			action = ActionUpdateLocal
+			pull = len(resources)
+		} else {
+			push = len(resources)
+		}
+		serverProjection, projectionErr := syncdomain.ProjectVariation(server, *local.Source)
+		require.NoError(t, projectionErr)
+		localFingerprint, fingerprintErr := syncdomain.FingerprintProjection(local.ID(), local.Projection)
+		require.NoError(t, fingerprintErr)
+		serverFingerprint, fingerprintErr := syncdomain.FingerprintProjection(local.ID(), serverProjection)
+		require.NoError(t, fingerprintErr)
+		resources = append(resources, PlannedResource{
+			ID: local.ID(), Action: action, Source: local.Source,
+			Local: &local.Variation, Server: &server, ServerMode: syncdomain.VariationModeAgent,
+			LocalProjection: local.Projection, ServerProjection: serverProjection,
+			LocalFingerprint: localFingerprint, ServerFingerprint: serverFingerprint,
+		})
+	}
+
+	checkSourcePublications(root, resources, nil)
+
+	require.Equal(t, ActionError, resources[pull].Action, "refusing the pull is correct")
+	require.NotNil(t, resources[pull].Problem)
+	err = Plan{Resources: resources}.BlockingError()
+	require.Error(t, err)
+	message := err.Error()
+	assert.Contains(t, message, "cannot sync "+resources[pull].ID.Label())
+	assert.NotContains(t, message, "non-target projection")
+	assert.Contains(t, message, "agents/support_agent.py")
+	assert.Contains(t, message, `constants[id="AGENT"]`)
+	assert.Contains(t, message, resources[push].ID.Label())
+	assert.Contains(t, message, "own constant")
+	assert.Contains(t, message, "same owner")
+}
+
+// Two linked agents read one constant, and both pull: the first pulls its
+// prompt, which edits the constant, and the second pulls a new name. The
+// group passes the check as one unit, because the second agent is a target of
+// the write. The plan previews the group the same way, so the valid group
+// does not fail a row, and each row shows the shared file.
+func TestPlanPreviewsAGroupThatSharesAnEditAsOneUnit(t *testing.T) {
+	root := t.TempDir()
+	store := synclocal.NewStore(root)
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "agents"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "agents", "triage.py"), []byte(
+		"from agents import Agent\n"+
+			"TRIAGE_PROMPT = \"Sort the request.\"\n"+
+			"triage_a = Agent(name=\"A\", instructions=TRIAGE_PROMPT)\n"+
+			"triage_b = Agent(name=\"B\", instructions=TRIAGE_PROMPT)\n",
+	), 0o644))
+	_, err := store.WriteDescriptor(syncdomain.VariationID("production", "triage", "a"), syncdomain.Reference{
+		File: "agents/triage.py", Format: "python", Select: `agents[id="triage_a"]`,
+		Map: map[string]string{"prompt": "instructions"},
+	})
+	require.NoError(t, err)
+	_, err = store.WriteDescriptor(syncdomain.VariationID("production", "triage", "b"), syncdomain.Reference{
+		File: "agents/triage.py", Format: "python", Select: `agents[id="triage_b"]`,
+		Map: map[string]string{"prompt": "instructions", "name": "name"},
+	})
+	require.NoError(t, err)
+	compiled, err := synclocal.CompileWorkspace(root)
+	require.NoError(t, err)
+	require.Len(t, compiled, 2)
+
+	var resources []PlannedResource
+	for index := range compiled {
+		local := compiled[index]
+		server := local.Variation
+		if local.LookupKey == "triage/a" {
+			server.Instructions = "Sort the request into billing or returns."
+		} else {
+			server.Name = "Triage B"
+		}
+		serverProjection, projectionErr := syncdomain.ProjectVariation(server, *local.Source)
+		require.NoError(t, projectionErr)
+		localFingerprint, fingerprintErr := syncdomain.FingerprintProjection(local.ID(), local.Projection)
+		require.NoError(t, fingerprintErr)
+		serverFingerprint, fingerprintErr := syncdomain.FingerprintProjection(local.ID(), serverProjection)
+		require.NoError(t, fingerprintErr)
+		resources = append(resources, PlannedResource{
+			ID: local.ID(), Action: ActionUpdateLocal, Source: local.Source,
+			Local: &local.Variation, Server: &server, ServerMode: syncdomain.VariationModeAgent,
+			LocalProjection: local.Projection, ServerProjection: serverProjection,
+			LocalFingerprint: localFingerprint, ServerFingerprint: serverFingerprint,
+		})
+	}
+
+	checkSourcePublications(root, resources, nil)
+
+	for _, resource := range resources {
+		assert.Equal(t, ActionUpdateLocal, resource.Action, resource.ID.Label())
+		assert.Nil(t, resource.Problem, resource.ID.Label())
+		require.Len(t, resource.Files, 1, resource.ID.Label())
+		assert.Equal(t, "agents/triage.py", resource.Files[0].Path)
+		assert.Contains(t, string(resource.Files[0].After), "TRIAGE_PROMPT = \"Sort the request into billing or returns.\"\n")
+		assert.Contains(t, string(resource.Files[0].After), "triage_b = Agent(name=\"Triage B\", instructions=TRIAGE_PROMPT)\n")
+	}
+}
+
+// The source check runs again after a conflict resolution. A pull that was
+// valid alone can then join a group that fails. The row drops the file
+// previews of the first pass, so the review and the JSON output show no
+// file for the failed pull.
+func TestSecondSourceCheckDropsTheFilesOfAPullThatNowFails(t *testing.T) {
+	root := t.TempDir()
+	store := synclocal.NewStore(root)
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "agents"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "agents", "triage.py"), []byte(
+		"from agents import Agent\n"+
+			"triage_a = Agent(name=\"A\", instructions=\"Sort A.\")\n"+
+			"triage_b = Agent(name=\"B\", instructions=\"Sort B.\")\n",
+	), 0o644))
+	for _, key := range []string{"a", "b"} {
+		_, err := store.WriteDescriptor(syncdomain.VariationID("production", "triage", key), syncdomain.Reference{
+			File: "agents/triage.py", Format: "python", Select: `agents[id="triage_` + key + `"]`,
+			Map: map[string]string{"prompt": "instructions"},
+		})
+		require.NoError(t, err)
+	}
+	compiled, err := synclocal.CompileWorkspace(root)
+	require.NoError(t, err)
+	require.Len(t, compiled, 2)
+
+	var resources []PlannedResource
+	for index := range compiled {
+		local := compiled[index]
+		server := local.Variation
+		server.Instructions = "Sort again."
+		serverProjection, projectionErr := syncdomain.ProjectVariation(server, *local.Source)
+		require.NoError(t, projectionErr)
+		localFingerprint, fingerprintErr := syncdomain.FingerprintProjection(local.ID(), local.Projection)
+		require.NoError(t, fingerprintErr)
+		serverFingerprint, fingerprintErr := syncdomain.FingerprintProjection(local.ID(), serverProjection)
+		require.NoError(t, fingerprintErr)
+		// The second row is a conflict in the first pass, so only the first
+		// row pulls, and its preview is valid alone. The source of the
+		// second row changed after the plan, so its pull cannot verify.
+		action := ActionUpdateLocal
+		if local.LookupKey == "triage/b" {
+			action, localFingerprint = ActionConflict, "sha256:stale"
+		}
+		resources = append(resources, PlannedResource{
+			ID: local.ID(), Action: action, Source: local.Source,
+			Local: &local.Variation, Server: &server, ServerMode: syncdomain.VariationModeAgent,
+			LocalProjection: local.Projection, ServerProjection: serverProjection,
+			LocalFingerprint: localFingerprint, ServerFingerprint: serverFingerprint,
+		})
+	}
+
+	checkSourcePublications(root, resources, nil)
+	require.Equal(t, ActionUpdateLocal, resources[0].Action)
+	require.Len(t, resources[0].Files, 1, "the first pass previews the valid pull")
+
+	// LaunchDarkly wins the conflict, so both rows pull into one file as
+	// one group, and the stale row fails the group.
+	resources[1].Action = ActionUpdateLocal
+	checkSourcePublications(root, resources, nil)
+
+	for _, resource := range resources {
+		assert.Equal(t, ActionError, resource.Action, resource.ID.Label())
+		assert.Empty(t, resource.Files, "a failed pull shows no file")
+	}
+	var output bytes.Buffer
+	require.NoError(t, writePlanOutput(&output, outputJSON, Plan{Resources: resources}, true))
+	assert.NotContains(t, output.String(), `"files"`)
+}
+
 // notFoundAPI answers every read with a 404.
 type notFoundAPI struct{}
 
@@ -909,7 +1107,7 @@ func TestLinkedPublishOfAMissingToolAsksToCreateOrDetach(t *testing.T) {
 	_, linkedErr := newAttachmentResolver(client).publish("project", linked, false)
 	_, managedErr := newAttachmentResolver(client).publish("project", managed, false)
 
-	require.EqualError(t, linkedErr, `tool "search" does not exist in LaunchDarkly. Create it in LaunchDarkly and run sync again. `+
+	require.EqualError(t, linkedErr, `tool "search" does not exist in LaunchDarkly. Run link again with --upsert to create it, or create it in LaunchDarkly and run sync again. `+
 		"To stop syncing it, run ldcli sync tools detach --project project --key search.")
 	require.EqualError(t, managedErr, `tool "lookup" does not exist in LaunchDarkly. `+
 		`To create it, add "upsert": true to its file and run ldcli sync tools --project project --key lookup.`)
@@ -997,4 +1195,36 @@ func TestSettledRowKeepsTheProjectionOfALinkedTool(t *testing.T) {
 	assert.Equal(t, "New lookup", *result.Local.Attachments[0].Tool.Description, "the pulled managed tool is settled")
 	assert.NotNil(t, result.Local.Attachments[1].Projection, "the linked tool keeps its projection for the publish")
 	assert.Nil(t, result.Local.Attachments[1].Tool.CustomParameters)
+}
+
+// lockedMutationAPI answers every write with the 403 that the sync lock sends
+// for a variation that code owns, with the given message.
+type lockedMutationAPI struct{ message string }
+
+func (api lockedMutationAPI) MakeRequest(_ string, method string, _ string, _ string, _ url.Values, _ []byte, _ bool) ([]byte, error) {
+	if method == "PATCH" {
+		body, _ := json.Marshal(map[string]any{"code": "managed_in_code", "message": api.message, "statusCode": 403})
+		return nil, errors.New(string(body))
+	}
+	return []byte(`{}`), nil
+}
+
+func (lockedMutationAPI) MakeUnauthenticatedRequest(string, string, []byte) ([]byte, error) {
+	return nil, nil
+}
+
+// A write that the sync lock rejects is a variation_managed_in_code problem
+// about that variation, not a missing permission.
+func TestApplyServerChangeReportsALockRejectionForTheVariation(t *testing.T) {
+	variation := testVariation("local")
+	resource := PlannedResource{ID: testResourceID(), Action: ActionUpdateServer, Local: &variation}
+	client := syncapi.NewClient(lockedMutationAPI{message: "X is managed in code."}, "token", "https://example.com")
+
+	_, err := applyServerChange(client, newAttachmentResolver(client), resource)
+
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok, "err: %v", err)
+	assert.Equal(t, syncdomain.ErrorVariationManagedInCode, problem.Code)
+	assert.Contains(t, problem.Message, "because it is managed in code")
+	assert.Equal(t, resource.ID.Label(), problem.Resource)
 }

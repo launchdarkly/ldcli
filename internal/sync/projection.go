@@ -562,6 +562,22 @@ func ReferenceDigest(reference Reference) (string, error) {
 	})
 }
 
+// SelectionDigest returns a stable digest of the part of a descriptor that
+// chooses the source item: the file, the format, and the select. The indexed
+// selections of a sync belong to this selection. A change to the map alone
+// keeps the selection, so the indexed selections still compare.
+func SelectionDigest(reference Reference) (string, error) {
+	return fingerprint("reference selection", struct {
+		Schema string `json:"schema"`
+		File   string `json:"file"`
+		Format string `json:"format"`
+		Select string `json:"select,omitempty"`
+	}{
+		Schema: "launchdarkly.config.selection/1",
+		File:   reference.File, Format: reference.Format, Select: reference.Select,
+	})
+}
+
 // FillReadOnlyFields copies the server value of each read-only field that
 // the source cannot read, so that the two sides compare on equal terms.
 func FillReadOnlyFields(local, server Projection) (Projection, error) {

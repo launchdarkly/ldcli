@@ -157,6 +157,21 @@ func missingTargetFlags(options Options) string {
 	}
 }
 
+// noVariations returns the problem of a config without variations. It names
+// the commands that create the first variation.
+func noVariations(projectKey, configKey string) *syncdomain.Problem {
+	target := fmt.Sprintf("--project %s --config-key %s --key <variation-key>", projectKey, configKey)
+	return syncdomain.NewProblem(
+		syncdomain.ErrorNoVariations,
+		fmt.Sprintf("config %q in project %q has no variations to pull", configKey, projectKey),
+		"To create a variation from a file in your code, run ldcli sync prompts link "+target+
+			" --file <file> --upsert. "+
+			"A Markdown file needs no other flags. "+
+			"For the flags of other files, run ldcli sync prompts link --help. "+
+			"To create one in LaunchDarkly, run ldcli sync prompts add "+target+" with --model-config-key and --content.",
+	)
+}
+
 // promptForVariations asks the user for a project, a config, and one or more
 // variations. ProjectKey and ConfigKey skip their questions. The bool result
 // is true when the user cancels.
@@ -179,7 +194,7 @@ func promptForVariations(options Options) ([]synclocal.VariationFile, bool, erro
 		return nil, canceled, err
 	}
 	if len(config.Variations) == 0 {
-		return nil, false, fmt.Errorf("config %q has no prompt variations", config.Key)
+		return nil, false, noVariations(project.Key, config.Key)
 	}
 
 	choices, existingCount, err := variationChoices(options.Store, project.Key, config)
@@ -304,7 +319,7 @@ func finishSelection(options Options, files []synclocal.VariationFile) error {
 		return errors.Join(err, options.Store.RollbackCreation(creation))
 	}
 
-	writeSummary(options.Output, options.Initial, len(creation.VariationPaths), "variation")
+	writeSummary(options.Output, len(creation.VariationPaths), "variation")
 	return nil
 }
 
@@ -356,17 +371,14 @@ func writeNoChangeSummary(output io.Writer, dryRun bool) {
 	_ = syncconsole.New(output).Line(message)
 }
 
-// writeSummary reports how many files of kind the add created.
-func writeSummary(output io.Writer, initial bool, count int, kind string) {
-	verb := "Added"
-	if initial {
-		verb = "Bootstrapped"
-	}
+// writeSummary reports how many files of kind the add created. The first
+// add of a repository says the same as every later add.
+func writeSummary(output io.Writer, count int, kind string) {
 	noun := kind + " file"
 	if count != 1 {
 		noun += "s"
 	}
-	_ = syncconsole.New(output).Printf("%s %d %s in %s.\n", verb, count, noun, syncdomain.RootDir)
+	_ = syncconsole.New(output).Printf("Added %d %s in %s.\n", count, noun, syncdomain.RootDir)
 }
 
 // writePreviews lists each file that the add creates, with its number of

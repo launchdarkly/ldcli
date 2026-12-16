@@ -38,12 +38,12 @@ Agents break these rules most often:
 
 ### Agent Hooks
 
-Hooks load these rules at the start of a session. They also lint the Markdown files that an agent writes. The hooks are advisory, so they never block an action. Each hook runs `.agents/skills/simple-english/scripts/hook.py`, which needs `python3`.
+Hooks load these rules at the start of a session. They also lint the Markdown files that an agent writes. The hooks never block a tool call. The reply check can make the agent rewrite a reply one time. Each hook runs `.agents/skills/simple-english/scripts/hook.py`, which needs `python3`.
 
 | Tool | Configuration | What the hooks do |
 | --- | --- | --- |
 | Cursor | `.cursor/hooks.json` | Load the rules at session start. Lint each Markdown file after a write. |
-| Claude Code | `.claude/settings.json` | Load the rules at session start. Lint each Markdown file after a write. Report bold text, headers, lists, and em dashes in each reply. |
+| Claude Code | `.claude/settings.json` | Load the rules at session start. Lint each Markdown file after a write. Ask the agent to rewrite a reply one time if it has bold text, headers, lists, or em dashes. |
 | Codex | `.codex/hooks.json` | Load the rules at session start. |
 
 These limits apply:

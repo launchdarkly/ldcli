@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -115,6 +116,21 @@ func (client Client) Config(projectKey, configKey string) (Config, error) {
 	return config, nil
 }
 
+// CreateConfig creates an AI Config with no variations. A sync creates one
+// before the first variation of a linked source when the user asks for it.
+func (client Client) CreateConfig(projectKey string, config Config) error {
+	request := mutation{
+		method: http.MethodPost, action: "create", resource: "config", key: config.Key,
+		body: struct {
+			Key  string                   `json:"key"`
+			Name string                   `json:"name"`
+			Mode syncdomain.VariationMode `json:"mode"`
+		}{Key: config.Key, Name: config.Name, Mode: config.Mode},
+	}
+	_, err := client.mutate(request, projectPath(projectKey, "ai-configs")...)
+	return err
+}
+
 // ModelConfig returns the latest version of one model config.
 func (client Client) ModelConfig(projectKey, modelConfigKey string) (ModelConfig, error) {
 	response, err := client.read(
@@ -125,6 +141,36 @@ func (client Client) ModelConfig(projectKey, modelConfigKey string) (ModelConfig
 		return ModelConfig{}, err
 	}
 	return decodeJSON[ModelConfig](response, "model config response")
+}
+
+// modelConfigVersionsPageLimit is the largest page of model config versions
+// that LaunchDarkly serves.
+const modelConfigVersionsPageLimit = 100
+
+// ModelConfigVersions returns every version of one model config, newest
+// first. A global model config has only its current version.
+func (client Client) ModelConfigVersions(projectKey, modelConfigKey string) ([]ModelConfig, error) {
+	var versions []ModelConfig
+	for {
+		response, err := client.read(
+			fmt.Sprintf("list versions of model config %q in project %q", modelConfigKey, projectKey), projectKey,
+			pageQuery(modelConfigVersionsPageLimit, len(versions)),
+			projectPath(projectKey, "ai-configs/model-configs", modelConfigKey, "versions")...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		page, err := decodeJSON[Page[ModelConfig]](response, "model config versions response")
+		if err != nil {
+			return nil, err
+		}
+		versions = append(versions, page.Items...)
+		// A short page is the last one, also when the response has no
+		// totalCount. A count, when there is one, can end the read sooner.
+		if len(page.Items) < modelConfigVersionsPageLimit || (page.TotalCount > 0 && len(versions) >= page.TotalCount) {
+			return versions, nil
+		}
+	}
 }
 
 // ModelConfigs returns every model config that a project can use.

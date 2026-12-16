@@ -35,6 +35,10 @@ func (adapter ecmaScriptAdapter) Inspect(bundle adapter.SourceBundle) (*adapter.
 
 func (ecmaScriptAdapter) Defaults(syncdomain.Kind) (string, map[string]string) { return "", nil }
 
+// SelectsStrings marks TypeScript and JavaScript as formats whose select can
+// pick a plain string.
+func (ecmaScriptAdapter) SelectsStrings() {}
+
 func (adapter ecmaScriptAdapter) Dependencies(document adapter.Document) ([]string, error) {
 	tree, err := code.ParseTree(document, typeScriptLanguage(document.Path, adapter.typed))
 	if err != nil {
@@ -105,7 +109,9 @@ func parseTypeScript(document adapter.Document, typed bool, imported map[string]
 		calls := typeScriptPromptCalls(value, imports, document.Data)
 		for index, call := range calls {
 			fields := typeScriptPromptFields(call, imports, document.Data, constants)
-			resource := adapter.Resource(id, fields)
+			resource := adapter.ResourceAt(id, fields, int(call.StartByte()), int(call.EndByte()))
+			// Only LangChain builds a prompt template in TypeScript.
+			resource.Call = "langchain-prompt"
 			if len(calls) > 1 {
 				// The ordinal is the position of the prompt in the chain.
 				resource.Fields["id"] = adapter.PositionalID(fmt.Sprintf("%s#%d", id, index+1))
@@ -162,7 +168,8 @@ func parseTypeScript(document adapter.Document, typed bool, imported map[string]
 			callable := typeScriptCallable(node, document.Data)
 			fields := typeScriptPromptFields(node, imports, document.Data, constants)
 			id := typeScriptQualifiedID(node, callable, document.Data)
-			resource := adapter.Resource(id, fields)
+			resource := adapter.ResourceAt(id, fields, int(node.StartByte()), int(node.EndByte()))
+			resource.Call = "langchain-prompt"
 			fallbacks.Distinguish(resource, id)
 			collections["prompts"] = append(collections["prompts"], resource)
 		}
@@ -214,7 +221,7 @@ func typeScriptVercelTools(
 			continue
 		}
 		fields := typeScriptObject(arguments[0], source, constants).Fields
-		tools = append(tools, adapter.Resource(prefix+key, fields))
+		tools = append(tools, adapter.ResourceAt(prefix+key, fields, int(call.StartByte()), int(call.EndByte())))
 	}
 	return tools
 }
@@ -258,8 +265,10 @@ func typeScriptAssignedCall(call *sitter.Node) bool {
 // value or a constant of the same file that is declared before it.
 func typeScriptConstants(root *sitter.Node, source []byte, imported map[string]*adapter.Node) (map[string]*adapter.Node, []*adapter.Node) {
 	type declaration struct {
-		id    string
-		value *sitter.Node
+		id string
+		// node is the declaration, whose span a list of the file names.
+		// value is the value of the declaration.
+		node, value *sitter.Node
 	}
 	var declarations []declaration
 	counts := map[string]int{}
@@ -270,7 +279,7 @@ func typeScriptConstants(root *sitter.Node, source []byte, imported map[string]*
 		for _, export := range typeScriptModuleExports(node, source) {
 			if export.value != nil {
 				id := typeScriptQualifiedID(node, export.local, source)
-				declarations = append(declarations, declaration{id: id, value: export.value})
+				declarations = append(declarations, declaration{id: id, node: export.value, value: export.value})
 				counts[id]++
 			}
 		}
@@ -278,7 +287,7 @@ func typeScriptConstants(root *sitter.Node, source []byte, imported map[string]*
 		// constant that a default import binds.
 		if node.Kind() == "export_statement" {
 			if valueNode := typeScriptDefaultExport(node, source); valueNode != nil {
-				declarations = append(declarations, declaration{id: "default", value: valueNode})
+				declarations = append(declarations, declaration{id: "default", node: node, value: valueNode})
 				counts["default"]++
 			}
 			return
@@ -332,7 +341,7 @@ func typeScriptConstants(root *sitter.Node, source []byte, imported map[string]*
 			return
 		}
 		id := typeScriptBindingID(node, code.Text(name, source), source)
-		declarations = append(declarations, declaration{id: id, value: valueNode})
+		declarations = append(declarations, declaration{id: id, node: node, value: valueNode})
 		counts[id]++
 	})
 	declared := func(id string) bool { return counts[id] != 0 }
@@ -449,7 +458,7 @@ func typeScriptConstants(root *sitter.Node, source []byte, imported map[string]*
 		}
 		values[item.id] = value
 		code.RecordDeclaration(values, item.id, int(item.value.EndByte()))
-		resource := code.Constant(item.id, value)
+		resource := code.ConstantAt(item.id, value, int(item.node.StartByte()), int(item.node.EndByte()))
 		// A binding of a nested block resolves the uses in its block, and
 		// is not a constant of the file.
 		if !typeScriptBlockScoped(item.id) {
@@ -2057,7 +2066,131 @@ func typeScriptObject(node *sitter.Node, source []byte, constants map[string]*ad
 	}
 }
 
+// typeScriptValue reads a value. A value that sync cannot read, such as a
+// template with a substitution, a sum, or a call, records the constants that
+// it reads.
 func typeScriptValue(node *sitter.Node, source []byte, constants map[string]*adapter.Node) *adapter.Node {
+	value := typeScriptPlainValue(node, source, constants)
+	if node != nil && value.Expression() {
+		value.References = typeScriptReferences(node, source, constants)
+	}
+	return value
+}
+
+// typeScriptReferences returns the constants that the names of an
+// expression read, in source order. An identifier resolves as a plain use of
+// the name does: through the scopes of the file and through its imports. A
+// member chain resolves as a plain read of the chain does: to a field of a
+// class, to an export of a namespace import, or to an entry of an object
+// constant. A name inside a plain string is not an identifier, and a
+// property name is not a value.
+func typeScriptReferences(node *sitter.Node, source []byte, constants map[string]*adapter.Node) []adapter.ConstantReference {
+	if constants == nil {
+		return nil
+	}
+	var references []adapter.ConstantReference
+	record := func(value *adapter.Node) {
+		if reference, ok := adapter.ReferenceTo(value); ok && !slices.Contains(references, reference) {
+			references = append(references, reference)
+		}
+	}
+	code.Walk(node, func(child *sitter.Node) {
+		switch child.Kind() {
+		case "identifier":
+			record(typeScriptConstant(child, code.Text(child, source), int(child.StartByte()), source, constants))
+		case "member_expression":
+			record(typeScriptMemberValue(child, source, constants))
+		}
+	})
+	return references
+}
+
+// typeScriptMemberValue returns the value that a member chain reads: a
+// field of a class, or a field of a static object, such as an export of a
+// namespace import or an entry of an object constant. It returns nil for
+// another chain.
+func typeScriptMemberValue(node *sitter.Node, source []byte, constants map[string]*adapter.Node) *adapter.Node {
+	if value := typeScriptMemberConstant(node, source, constants); value != nil {
+		return value
+	}
+	object := typeScriptUnwrap(node.ChildByFieldName("object"))
+	property := node.ChildByFieldName("property")
+	if object == nil || property == nil {
+		return nil
+	}
+	switch object.Kind() {
+	case "identifier", "member_expression", "subscript_expression":
+		if base := typeScriptValue(object, source, constants); base.Fields != nil {
+			return base.Fields[code.Text(property, source)]
+		}
+	}
+	return nil
+}
+
+// typeScriptMemberConstant returns the class field constant that a member
+// chain reads: Prompts.system reads the static field of the class, and
+// this.instructions in a method reads the field of the class. It returns
+// nil for another chain.
+func typeScriptMemberConstant(node *sitter.Node, source []byte, constants map[string]*adapter.Node) *adapter.Node {
+	object := typeScriptUnwrap(node.ChildByFieldName("object"))
+	property := node.ChildByFieldName("property")
+	if object == nil || property == nil || constants == nil {
+		return nil
+	}
+	switch object.Kind() {
+	case "identifier":
+		declared := func(id string) bool { _, ok := constants[id]; return ok }
+		first, field := code.Text(object, source), code.Text(property, source)
+		id := typeScriptScopedName(node, first+".static."+field, source, declared)
+		if !declared(id) {
+			return nil
+		}
+		// A parameter, a variable, or another class of the same name in a
+		// nearer scope hides the class, so the bare name must resolve to
+		// the class itself.
+		class := strings.TrimSuffix(id, ".static."+field)
+		if bound := typeScriptScopedName(node, first, source, declared); declared(bound) && !typeScriptOwnsStatics(node, first, bound, class, source) {
+			return nil
+		}
+		if value := constants[id]; value != nil {
+			return value.Clone()
+		}
+	case "this":
+		id := strings.Join(append(typeScriptMemberScopes(node, source), code.Text(property, source)), ".")
+		if value := constants[id]; value != nil {
+			return value.Clone()
+		}
+	}
+	return nil
+}
+
+// typeScriptOwnsStatics reports whether the binding bound of a bare name is
+// the class declaration whose static fields have the ids under class. A
+// class in a nested block is recorded under a block id, so the two ids
+// differ there, and the class declarations of the file decide.
+func typeScriptOwnsStatics(node *sitter.Node, name, bound, class string, source []byte) bool {
+	if bound == class {
+		return true
+	}
+	root := node
+	for root.Parent() != nil {
+		root = root.Parent()
+	}
+	owns := false
+	code.Walk(root, func(candidate *sitter.Node) {
+		if owns || candidate.Kind() != "class_declaration" && candidate.Kind() != "abstract_class_declaration" {
+			return
+		}
+		declared := candidate.ChildByFieldName("name")
+		if declared == nil || code.Text(declared, source) != name {
+			return
+		}
+		owns = typeScriptBindingID(candidate, name, source) == bound && typeScriptQualifiedID(candidate, name, source) == class
+	})
+	return owns
+}
+
+func typeScriptPlainValue(node *sitter.Node, source []byte, constants map[string]*adapter.Node) *adapter.Node {
 	node = typeScriptUnwrap(node)
 	if node == nil {
 		return adapter.ReadOnly(0, 0, "value is missing")
@@ -2115,32 +2248,8 @@ func typeScriptValue(node *sitter.Node, source []byte, constants map[string]*ada
 	case "member_expression":
 		// Each segment of values.CONFIG.instructions is a static object. A
 		// wrapper on a segment, such as values.CONFIG!.prompt, changes nothing.
-		object := typeScriptUnwrap(node.ChildByFieldName("object"))
-		property := node.ChildByFieldName("property")
-		if object != nil && property != nil && object.Kind() == "identifier" && constants != nil {
-			// Prompts.system reads the static field of the class.
-			declared := func(id string) bool { _, ok := constants[id]; return ok }
-			name := code.Text(object, source) + ".static." + code.Text(property, source)
-			if id := typeScriptScopedName(node, name, source, declared); declared(id) {
-				if value := constants[id]; value != nil {
-					return value.Clone()
-				}
-			}
-		}
-		if object != nil && property != nil && object.Kind() == "this" && constants != nil {
-			// this.instructions in a method reads the class field constant.
-			id := strings.Join(append(typeScriptMemberScopes(node, source), code.Text(property, source)), ".")
-			if value := constants[id]; value != nil {
-				return value.Clone()
-			}
-		}
-		if object != nil && property != nil &&
-			(object.Kind() == "identifier" || object.Kind() == "member_expression" || object.Kind() == "subscript_expression") {
-			if base := typeScriptValue(object, source, constants); base.Fields != nil {
-				if value := base.Fields[code.Text(property, source)]; value != nil {
-					return value
-				}
-			}
+		if value := typeScriptMemberValue(node, source, constants); value != nil {
+			return value
 		}
 	case "subscript_expression":
 		// CONFIG["prompt"] and LIST[1] read a static object or array.
@@ -2163,8 +2272,26 @@ func typeScriptValue(node *sitter.Node, source []byte, constants map[string]*ada
 		if value := typeScriptConstant(node, code.Text(node, source), start, source, constants); value != nil {
 			return value
 		}
+		return adapter.ReadOnly(start, end, fmt.Sprintf(
+			"%s is not a constant with a literal value, so its value is known at run time only. %s",
+			code.Text(node, source), code.PlainLiteralFix,
+		))
+	case "binary_expression":
+		if operator := node.ChildByFieldName("operator"); operator != nil && code.Text(operator, source) == "+" {
+			return adapter.ReadOnly(start, end, code.AdditionReason(code.AddsStringLiteral(node, source, typeScriptStringLiteral)))
+		}
+	case "call_expression":
+		if function := node.ChildByFieldName("function"); function != nil {
+			return adapter.ReadOnly(start, end, code.CallReason(code.Text(function, source)))
+		}
 	}
-	return adapter.ReadOnly(start, end, "dynamic expression has no safe inverse")
+	return adapter.ReadOnly(start, end, code.DynamicReason(node.Kind()))
+}
+
+// typeScriptStringLiteral reports whether a node is a string or a template
+// literal.
+func typeScriptStringLiteral(node *sitter.Node) bool {
+	return node.Kind() == "string" || node.Kind() == "template_string"
 }
 
 // typeScriptMessages reads a message list: a literal array, or a constant or

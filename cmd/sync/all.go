@@ -18,6 +18,7 @@ func NewAllCmd(client resources.Client) *cobra.Command {
 		Long: "Synchronize prompt variations, tools, and skills with LaunchDarkly in one plan. " +
 			"Sync applies tools and skills before the prompt variations that use them. " +
 			"One conflict choice covers every conflict. " +
+			staleCheckoutHelp + " " +
 			"To choose for one resource, use sync prompts, sync tools, or sync skills with --key.",
 		Example: `  # Preview every change
   ldcli sync all --dry-run

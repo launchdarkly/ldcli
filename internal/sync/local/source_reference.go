@@ -28,6 +28,15 @@ func (definition SourceDefinition) ID() syncdomain.ResourceID {
 	return syncdomain.ResourceID{}
 }
 
+// Reference returns the reference that the definition compiled from, with
+// its map explicit.
+func (definition SourceDefinition) Reference() Reference {
+	if definition.Variation != nil {
+		return *definition.Variation.Source
+	}
+	return *definition.Attachment.Source
+}
+
 // CompileSource compiles a proposed reference without writing its descriptor.
 func CompileSource(repositoryRoot string, id syncdomain.ResourceID, reference Reference) (SourceDefinition, error) {
 	bundle, err := ReadSourceBundle(repositoryRoot, reference)
@@ -115,6 +124,13 @@ func compileDescriptor(
 		return SourceDefinition{}, err
 	}
 	primary, err := readSource(reference.File)
+	if problem, ok := syncdomain.ProblemFrom(err); ok && problem.Code == syncdomain.ErrorLinkedSourceMissing {
+		return SourceDefinition{}, syncdomain.NewProblem(
+			syncdomain.ErrorLinkedSourceMissing,
+			fmt.Sprintf("source file does not exist (descriptor %s)", descriptorPath),
+			"Restore the file, link the "+string(id.Kind)+" to another file, or run "+detachCommand(id)+".",
+		).WithResource(id).WithFile(reference.File, 0, 0)
+	}
 	if err != nil {
 		return SourceDefinition{}, err
 	}
@@ -147,6 +163,12 @@ func compileSource(id syncdomain.ResourceID, reference Reference, bundle syncada
 		return SourceDefinition{}, publicationProblem(
 			reference.File, "source is generated, vendored, or minified", "Link the authored source file.", nil,
 		)
+	}
+	// A descriptor of a code format can leave out the map. The resolved
+	// reference carries it, so that later steps read an explicit map.
+	reference, err := syncadapter.ResolveReference(bundle, id, reference)
+	if err != nil {
+		return SourceDefinition{}, err
 	}
 	projection, indexedSelections, err := syncadapter.ParseSourceWithSelections(bundle, id, reference)
 	if err != nil {
@@ -202,4 +224,17 @@ func sortedDependencyPaths(bundle syncadapter.SourceBundle) []string {
 	paths := slices.Collect(maps.Keys(bundle.Dependencies))
 	slices.Sort(paths)
 	return paths
+}
+
+// detachCommand returns the full detach command of one resource, which
+// works with --no-input.
+func detachCommand(id syncdomain.ResourceID) string {
+	if id.Kind == syncdomain.KindVariation {
+		configKey, variationKey, _ := id.VariationKeys()
+		return fmt.Sprintf(
+			"ldcli sync prompts detach --project %s --config-key %s --key %s",
+			id.ProjectKey, configKey, variationKey,
+		)
+	}
+	return fmt.Sprintf("ldcli sync %ss detach --project %s --key %s", id.Kind, id.ProjectKey, id.LookupKey)
 }

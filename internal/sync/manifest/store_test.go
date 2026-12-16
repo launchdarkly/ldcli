@@ -23,7 +23,9 @@ type manifestClient struct {
 	manifests      map[string]syncapi.SyncManifest
 	patchResponses []syncapi.SyncManifest
 	patchErr       error
-	patches        []patchCall
+	// patchErrProject limits patchErr to one project. Empty fails every patch.
+	patchErrProject string
+	patches         []patchCall
 }
 
 func (client *manifestClient) GetSyncManifest(projectKey, _ string) (syncapi.SyncManifest, error) {
@@ -41,7 +43,7 @@ func (client *manifestClient) PatchSyncManifest(
 		upserts:    append([]syncapi.SyncManifestUpsert(nil), upserts...),
 		deletions:  append([]syncapi.SyncManifestDeletion(nil), deletions...),
 	})
-	if client.patchErr != nil {
+	if client.patchErr != nil && (client.patchErrProject == "" || client.patchErrProject == projectKey) {
 		return syncapi.SyncManifest{}, client.patchErr
 	}
 	response := client.patchResponses[0]
@@ -172,6 +174,30 @@ func TestStoreReportsOptimisticConflict(t *testing.T) {
 	_, err := store.Update(previous, next)
 
 	require.ErrorContains(t, err, `sync manifest for project "project" changed in LaunchDarkly`)
+}
+
+// A patch that LaunchDarkly refuses with a 403 names the action that the
+// manifest write needs, so that the user knows which permission to ask for.
+func TestStoreNamesTheMissingActionWhenThePatchIsForbidden(t *testing.T) {
+	client := &manifestClient{
+		manifests: map[string]syncapi.SyncManifest{"production": {Source: "git:example/repo"}},
+		patchErr:  errors.New(`{"code":"forbidden","message":"Access to the requested resource was denied","statusCode":403}`),
+	}
+	store := NewStore(client, "git:example/repo")
+	previous, err := store.Load([]string{"production"})
+	require.NoError(t, err)
+	next := previous.Clone()
+	next.SetFingerprint(syncdomain.VariationID("production", "support", "default"), fingerprint("a"))
+
+	_, err = store.Update(previous, next)
+
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok, "a forbidden patch is a sync problem: %v", err)
+	assert.Equal(t, syncdomain.ErrorSyncManifestForbidden, problem.Code)
+	assert.Contains(t, problem.Message, `project "production"`)
+	assert.Contains(t, problem.Suggestion, "updateSyncManifest")
+	assert.Contains(t, problem.Suggestion, "proj/production:ai-code-sync/*")
+	assert.True(t, syncapi.IsForbidden(err), "the cause stays in the chain")
 }
 
 func TestStoreReadsBackAnUncertainPatchThatSucceeded(t *testing.T) {

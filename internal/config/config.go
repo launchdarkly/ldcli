@@ -195,14 +195,15 @@ func GetConfigFile() string {
 	return filepath.Join(configFilePath, "config.yml")
 }
 
-func AccessTokenIsSet(filename string) (bool, error) {
+// CheckNoTokenExists checks if the config file already contains an access token and returns an error if it does.
+func CheckNoTokenExists(filename string) error {
 	config, err := New(filename, os.ReadFile)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if config.AccessToken != "" {
-		return false, errors.NewError("Your access token is already set. Remove it from the config if you wish to reset it.")
+		return errors.NewError("Your access token is already set. Remove it from the config if you wish to reset it.")
 	}
 
-	return true, nil
+	return nil
 }
