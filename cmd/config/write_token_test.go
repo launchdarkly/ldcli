@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/launchdarkly/ldcli/cmd/cliflags"
+	"github.com/launchdarkly/ldcli/internal/pendingaccount"
 )
 
 func TestBaseURIToSave(t *testing.T) {
@@ -65,8 +66,13 @@ func TestWriteAccessToken(t *testing.T) {
 				require.NoError(t, viper.ReadInConfig())
 			}
 			viper.Set(cliflags.BaseURIFlag, tt.baseURI)
+			require.NoError(t, pendingaccount.Save("api-old", "2026-12-22T10:00:00Z", ""))
 
 			require.NoError(t, WriteAccessToken("api-new"))
+
+			_, stillPending := pendingaccount.For("api-old")
+			assert.False(t, stillPending, "a new token removes the pending-account record")
+			assert.NoFileExists(t, filepath.Join(dir, "ldcli", "pending-account.yml"))
 
 			got, err := os.ReadFile(path)
 			require.NoError(t, err)

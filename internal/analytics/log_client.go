@@ -31,6 +31,9 @@ func (c *LogClient) SendSignupStartedEvent(method string) {
 func (c *LogClient) SendSignupCompletedEvent(newAccount bool) {
 	log.Printf("SendSignupCompletedEvent, newAccount: %v", newAccount)
 }
+func (c *LogClient) SendClaimCompletedEvent() {
+	log.Printf("SendClaimCompletedEvent")
+}
 func (c *LogClient) SendDevServerUIEvent(name string, properties map[string]interface{}) {
 	log.Printf("SendDevServerUIEvent, name: %s, properties: %v", name, properties)
 }

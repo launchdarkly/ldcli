@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -18,6 +19,7 @@ import (
 
 	cmdAnalytics "github.com/launchdarkly/ldcli/cmd/analytics"
 	awsdevopsagentcmd "github.com/launchdarkly/ldcli/cmd/aws_devops_agent"
+	claimcmd "github.com/launchdarkly/ldcli/cmd/claim"
 	"github.com/launchdarkly/ldcli/cmd/cliflags"
 	configcmd "github.com/launchdarkly/ldcli/cmd/config"
 	devcmd "github.com/launchdarkly/ldcli/cmd/dev_server"
@@ -41,6 +43,7 @@ import (
 	"github.com/launchdarkly/ldcli/internal/flags"
 	"github.com/launchdarkly/ldcli/internal/members"
 	"github.com/launchdarkly/ldcli/internal/observability"
+	"github.com/launchdarkly/ldcli/internal/pendingaccount"
 	"github.com/launchdarkly/ldcli/internal/projects"
 	"github.com/launchdarkly/ldcli/internal/resources"
 	"github.com/launchdarkly/ldcli/internal/setup"
@@ -73,6 +76,12 @@ type RootCmd struct {
 	Commands   []Command
 	cmd        *cobra.Command
 	helpCalled bool
+	// isTerminal and stderrIsTerminal tell if stdout and stderr are
+	// terminals. The pending-account reminder needs both.
+	isTerminal       func() bool
+	stderrIsTerminal func() bool
+	// stdinIsTerminal tells if stdin is a terminal. The logged-out hint for agents needs it.
+	stdinIsTerminal func() bool
 }
 
 func (cmd RootCmd) Cmd() *cobra.Command {
@@ -90,7 +99,136 @@ func (cmd RootCmd) HelpCalled() bool {
 }
 
 func (cmd RootCmd) Execute() error {
-	return cmd.cmd.Execute()
+	executed, err := cmd.cmd.ExecuteC()
+	if executed != nil && isClaimedError(err) {
+		// The server revoked the pending token, because somebody claimed the
+		// account. The record and the reminder do not apply now.
+		pendingaccount.ClearFor(tokenAfterCommand(executed))
+		return err
+	}
+	cmd.remindToClaim(executed)
+
+	return cmd.addLoggedOutHint(executed, err)
+}
+
+// SetStderrIsTerminal replaces the check that tells if stderr is a terminal. Tests use it.
+func (cmd *RootCmd) SetStderrIsTerminal(fn func() bool) {
+	cmd.stderrIsTerminal = fn
+}
+
+// SetStdinIsTerminal replaces the check that tells if stdin is a terminal. Tests use it.
+func (cmd *RootCmd) SetStdinIsTerminal(fn func() bool) {
+	cmd.stdinIsTerminal = fn
+}
+
+// isClaimedError tells if err is the 401 pending_account_claimed of the
+// server, in any output format.
+func isClaimedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+
+	return strings.Contains(msg, errs.CodePendingAccountClaimed) || strings.Contains(msg, errs.PendingAccountClaimedMessage)
+}
+
+// LoggedOutHint is the next step for an agent that runs a command with no access token.
+const LoggedOutHint = "Not logged in. Run `ldcli signup` to create a pending account an agent can use, or `ldcli login`."
+
+// addLoggedOutHint adds LoggedOutHint to an error that comes from a missing
+// access token, if stdin or stdout is not a terminal. Then an agent or a CI
+// job learns that it can create a pending account. A person at a terminal
+// gets the error as before.
+func (cmd RootCmd) addLoggedOutHint(executed *cobra.Command, err error) error {
+	if err == nil || executed == nil || !isNoTokenError(err) {
+		return err
+	}
+	stdinTTY := cmd.stdinIsTerminal != nil && cmd.stdinIsTerminal()
+	stdoutTTY := cmd.isTerminal != nil && cmd.isTerminal()
+	if stdinTTY && stdoutTTY {
+		return err
+	}
+
+	message := strings.TrimSpace(err.Error())
+	var out string
+	if cliflags.GetOutputKind(executed) == "json" {
+		body := map[string]interface{}{}
+		if json.Unmarshal([]byte(message), &body) != nil || body["message"] == nil {
+			body = map[string]interface{}{"code": "no_access_token", "message": message}
+		}
+		body["suggestion"] = LoggedOutHint
+		data, _ := json.Marshal(body)
+		out = string(data)
+	} else {
+		out = message + "\n" + LoggedOutHint
+	}
+
+	if errors.Is(err, errs.Error{}) {
+		return errs.NewError(out)
+	}
+	return errors.New(out)
+}
+
+// isNoTokenError tells if err comes from a missing access token.
+func isNoTokenError(err error) bool {
+	msg := err.Error()
+
+	return strings.Contains(msg, `required flag(s) "`+cliflags.AccessTokenFlag+`" not set`) ||
+		strings.Contains(msg, "no access token configured")
+}
+
+// noClaimReminder are the commands that do not show the reminder to claim a
+// pending account. signup and claim show their own text. The others make
+// shell completion scripts.
+var noClaimReminder = map[string]bool{
+	"signup":                        true,
+	"claim":                         true,
+	"login":                         true,
+	"completion":                    true,
+	cobra.ShellCompRequestCmd:       true,
+	cobra.ShellCompNoDescRequestCmd: true,
+}
+
+// remindToClaim shows one line on stderr if the access token is the token of
+// a pending account. It shows the line only at a terminal and never for JSON output.
+func (cmd RootCmd) remindToClaim(executed *cobra.Command) {
+	if executed == nil || cmd.isTerminal == nil || cmd.stderrIsTerminal == nil {
+		return
+	}
+	for c := executed; c != nil; c = c.Parent() {
+		if noClaimReminder[c.Name()] {
+			return
+		}
+	}
+	if !cmd.isTerminal() || !cmd.stderrIsTerminal() || cliflags.GetOutputKind(executed) == "json" {
+		return
+	}
+	if line := signupcmd.PendingNudge(tokenAfterCommand(executed)); line != "" {
+		fmt.Fprintln(executed.ErrOrStderr(), line)
+	}
+}
+
+// tokenAfterCommand returns the access token as it is after the command ran.
+// viper keeps the token from when the command started. A command can write a
+// new token to the configuration file, so the file has the current token. A
+// token from --access-token or LD_ACCESS_TOKEN takes precedence over the file.
+func tokenAfterCommand(executed *cobra.Command) string {
+	if f := executed.Flags().Lookup(cliflags.AccessTokenFlag); f != nil && f.Changed {
+		return viper.GetString(cliflags.AccessTokenFlag)
+	}
+	if os.Getenv("LD_ACCESS_TOKEN") != "" {
+		return viper.GetString(cliflags.AccessTokenFlag)
+	}
+	filename := viper.ConfigFileUsed()
+	if filename == "" {
+		filename = config.GetConfigFile()
+	}
+	stored, err := config.StoredAccessToken(filename)
+	if err != nil {
+		return viper.GetString(cliflags.AccessTokenFlag)
+	}
+
+	return stored
 }
 
 func init() {
@@ -120,6 +258,7 @@ func forceTTYDefaultOutput(getenv func(string) string) bool {
 // LaunchDarkly API and so don't require --access-token.
 var authExemptCommands = map[string]bool{
 	"aws-devops-agent": true,
+	"claim":            true,
 	"completion":       true,
 	"config":           true,
 	"help":             true,
@@ -180,7 +319,10 @@ func NewRootCommand(
 		SilenceUsage:  true,
 	}
 	rootCmd := &RootCmd{
-		cmd: cmd,
+		cmd:              cmd,
+		isTerminal:       isTerminal,
+		stderrIsTerminal: func() bool { return term.IsTerminal(int(os.Stderr.Fd())) },
+		stdinIsTerminal:  func() bool { return term.IsTerminal(int(os.Stdin.Fd())) },
 	}
 
 	hf := cmd.HelpFunc()
@@ -312,6 +454,7 @@ func NewRootCommand(
 		signupClient = signup.NewClient(clients.ResourcesClient)
 	}
 	cmd.AddCommand(signupcmd.NewSignupCmd(analyticsTrackerFn, signupClient))
+	cmd.AddCommand(claimcmd.NewClaimCmd(analyticsTrackerFn, signupClient))
 	cmd.AddCommand(resourcecmd.NewResourcesCmd())
 	cmd.AddCommand(devcmd.NewDevServerCmd(clients.ResourcesClient, analyticsTrackerFn, clients.DevClient))
 	cmd.AddCommand(awsdevopsagentcmd.NewAWSDevOpsAgentCmd(analyticsTrackerFn))

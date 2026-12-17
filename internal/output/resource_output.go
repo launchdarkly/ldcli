@@ -197,12 +197,28 @@ func CmdOutputError(outputKind string, err error) string {
 
 	var r resource
 	_ = json.Unmarshal([]byte(output), &r)
+	if r != nil {
+		// The generic 401 and 403 next steps do not apply to a pending account.
+		switch r["code"] {
+		case errs.CodePendingAccountRestricted:
+			r["suggestion"] = errs.PendingAccountRestrictedSuggestion
+		case errs.CodePendingAccountQuotaExceeded:
+			r["suggestion"] = errs.PendingAccountQuotaSuggestion
+		case errs.CodePendingAccountClaimed:
+			r["message"] = errs.PendingAccountClaimedMessage
+			delete(r, "suggestion")
+		}
+	}
 
 	if outputKind == "json" {
 		// convert to a well-formatted output
 		formattedOutput, _ := json.Marshal(r)
 
 		return string(formattedOutput)
+	}
+
+	if r != nil && r["code"] == errs.CodePendingAccountClaimed {
+		return errs.PendingAccountClaimedMessage
 	}
 
 	// plaintext and markdown use the same error format

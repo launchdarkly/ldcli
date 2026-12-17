@@ -15,6 +15,48 @@ var suggestions = map[int]string{
 		"rate limit allocation.",
 }
 
+// CodePendingAccountRestricted is the 403 code for a request that the access
+// token of a pending account cannot make. The token works only for the
+// default project until somebody claims the account.
+const CodePendingAccountRestricted = "pending_account_restricted"
+
+// PendingAccountRestrictedSuggestion is the next step for CodePendingAccountRestricted.
+const PendingAccountRestrictedSuggestion = "This is the access token of a pending account. " +
+	"It works only for the flags, environments, segments and SDK keys of the default project. " +
+	"To use this feature, claim the account: run `ldcli claim --email <address>`. " +
+	"For a new claim link, run `ldcli claim --link`."
+
+// CodePendingAccountQuotaExceeded is the 403 code for a request that goes over
+// a limit of a pending account. The body also has limit and max.
+const CodePendingAccountQuotaExceeded = "pending_account_quota_exceeded"
+
+// PendingAccountQuotaSuggestion is the next step for CodePendingAccountQuotaExceeded.
+const PendingAccountQuotaSuggestion = "This is a pending account, and pending accounts have limits. " +
+	"To remove the limit, claim the account: run `ldcli claim --email <address>`."
+
+// CodePendingAccountClaimed is the 401 code for the token of a pending account
+// that somebody claimed. The server revoked the token.
+const CodePendingAccountClaimed = "pending_account_claimed"
+
+// PendingAccountClaimedMessage is the message for CodePendingAccountClaimed.
+const PendingAccountClaimedMessage = "This account was claimed. Run `ldcli login`."
+
+// SuggestionForError returns the next step for an error response. A known
+// error code has its own next step. Other errors get the next step for the status.
+// A claimed pending account gets no suggestion, because its message is the next step.
+func SuggestionForError(statusCode int, code, baseURI string) string {
+	switch code {
+	case CodePendingAccountRestricted:
+		return PendingAccountRestrictedSuggestion
+	case CodePendingAccountQuotaExceeded:
+		return PendingAccountQuotaSuggestion
+	case CodePendingAccountClaimed:
+		return ""
+	}
+
+	return SuggestionForStatus(statusCode, baseURI)
+}
+
 func SuggestionForStatus(statusCode int, baseURI string) string {
 	s, ok := suggestions[statusCode]
 	if !ok {

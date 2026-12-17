@@ -1,27 +1,20 @@
 package signup
 
 import (
-	"bufio"
-	"encoding/json"
 	stderrors "errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
+	"time"
 
-	"github.com/pkg/browser"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
-	"golang.org/x/term"
 
 	cmdAnalytics "github.com/launchdarkly/ldcli/cmd/analytics"
 	"github.com/launchdarkly/ldcli/cmd/cliflags"
-	configcmd "github.com/launchdarkly/ldcli/cmd/config"
 	"github.com/launchdarkly/ldcli/internal/analytics"
 	"github.com/launchdarkly/ldcli/internal/errors"
-	"github.com/launchdarkly/ldcli/internal/login"
 	"github.com/launchdarkly/ldcli/internal/signup"
 )
 
@@ -32,13 +25,39 @@ const (
 
 	methodEmailCode = "email_code"
 	methodBrowser   = "browser"
+	methodPending   = "pending"
 )
 
 const long = `Create a new LaunchDarkly account.
 
-With no flags, the command opens the signup page in your browser.
+With no flags, the command creates a pending account with no email address.
+It writes an access token to the configuration file and shows an SDK key,
+a claim link and an expiry date. If the server sends it, the command also
+shows when the claim link expires, which is sooner. Run ldcli claim --link
+for a new claim link. By default, a claim link expires after 1 hour, and
+LaunchDarkly deletes a pending account 3 days after it creates it, unless
+somebody claims it. Then the SDK key stops working and your app gets the
+default values in your code. The command shows the times that the server
+sends. To claim the account, open the claim link or run
+ldcli claim --email <address>. Do not share the claim link. It gives the
+account to the person who opens it. To see the state of the account, run
+ldcli claim --status.
 
-With --email, the command signs you up from the terminal in two steps:
+The access token of a pending account works only for the flags,
+environments, segments and SDK keys of the default project. Other requests
+get an error that tells you to claim the account. A pending account also
+has volume limits, for example on the number of flags.
+
+If stdin and stdout are terminals and the output is not JSON, the command
+then asks for an email address to claim the account now. It asks for the
+code from the email and claims the account, as ldcli claim does. To keep
+the account pending, press Enter.
+
+While the access token is the token of a pending account, other commands
+show a reminder to run ldcli claim. They show it only at a terminal and
+never for JSON output.
+
+With --email, the command signs you up in two steps:
 
   1. ldcli signup --email <address>
      LaunchDarkly sends a six-digit code to the email address.
@@ -52,37 +71,21 @@ If your email domain matches an existing account, step 2 creates nothing.
 The command shows a link to join that account. To create a new account,
 run step 2 again with --new-account.
 
+If the server does not support signup from the terminal, the command opens
+the signup page in your browser.
+
 If an access token is already set, the command does not sign you up.
 Run ldcli login to use your existing account.`
 
-// deps are the parts of the command that tests replace.
-type deps struct {
-	client          signup.Client
-	trackerFn       analytics.TrackerFn
-	openURL         func(string) error
-	stdin           io.Reader
-	stdinIsTerminal func() bool
-	deviceName      func() string
-	writeToken      func(string) error
-}
-
 func NewSignupCmd(analyticsTrackerFn analytics.TrackerFn, client signup.Client) *cobra.Command {
-	return newSignupCmd(deps{
-		client:          client,
-		trackerFn:       analyticsTrackerFn,
-		openURL:         browser.OpenURL,
-		stdin:           os.Stdin,
-		stdinIsTerminal: func() bool { return term.IsTerminal(int(os.Stdin.Fd())) },
-		deviceName:      login.GetDeviceName,
-		writeToken:      configcmd.WriteAccessToken,
-	})
+	return newSignupCmd(DefaultDeps(analyticsTrackerFn, client))
 }
 
-func newSignupCmd(d deps) *cobra.Command {
+func newSignupCmd(d Deps) *cobra.Command {
 	cmd := &cobra.Command{
 		Long: long,
 		PreRun: func(cmd *cobra.Command, args []string) {
-			d.trackerFn(
+			d.TrackerFn(
 				viper.GetString(cliflags.AccessTokenFlag),
 				viper.GetString(cliflags.BaseURIFlag),
 				viper.GetBool(cliflags.AnalyticsOptOut),
@@ -91,19 +94,20 @@ func newSignupCmd(d deps) *cobra.Command {
 		RunE:  run(d),
 		Short: "Create a new LaunchDarkly account",
 		Use:   "signup",
-		Example: `  ldcli signup --email dev@example.com
+		Example: `  ldcli signup
+  ldcli signup --email dev@example.com
   ldcli signup --email dev@example.com --code 123456
   ldcli signup --email dev@example.com --code 123456 --new-account`,
 	}
 
-	cmd.Flags().String(emailFlag, "", "Sign up from the terminal with this email address. LaunchDarkly sends a six-digit code to it.")
+	cmd.Flags().String(emailFlag, "", "Sign up with this email address. LaunchDarkly sends a six-digit code to it.")
 	cmd.Flags().String(codeFlag, "", "The six-digit code from the email. Use it with --email.")
 	cmd.Flags().Bool(newAccountFlag, false, "Create a new account even if your email domain matches an existing account. Use it with --code.")
 
 	return cmd
 }
 
-func run(d deps) func(*cobra.Command, []string) error {
+func run(d Deps) func(*cobra.Command, []string) error {
 	return func(cmd *cobra.Command, args []string) error {
 		email, _ := cmd.Flags().GetString(emailFlag)
 		code, _ := cmd.Flags().GetString(codeFlag)
@@ -112,20 +116,20 @@ func run(d deps) func(*cobra.Command, []string) error {
 		code = strings.TrimSpace(code)
 		outputKind := cliflags.GetOutputKind(cmd)
 
-		if email == "" {
-			if code != "" || newAccount {
-				return errors.NewError("--code and --new-account need --email.")
-			}
-			// Stage 1 keeps the browser signup when there is no email.
-			return openSignupPage(cmd, d, "plaintext")
+		if email == "" && (code != "" || newAccount) {
+			return errors.NewError("--code and --new-account need --email.")
 		}
 
 		if viper.GetString(cliflags.AccessTokenFlag) != "" {
-			return newSignupError(outputKind, "access_token_set",
+			return NewError(outputKind, "access_token_set",
 				"An access token is already set, so the command did not sign you up. "+
 					"Run `ldcli login` to use your existing account. "+
 					"To sign up, remove the token from the configuration file, LD_ACCESS_TOKEN, and --access-token.",
 				nil)
+		}
+
+		if email == "" {
+			return createPending(cmd, d, outputKind)
 		}
 
 		if code == "" {
@@ -133,13 +137,13 @@ func run(d deps) func(*cobra.Command, []string) error {
 			if err != nil || !sent {
 				return err
 			}
-			if !d.stdinIsTerminal() {
+			if !d.StdinIsTerminal() {
 				if newAccount {
 					return errors.NewError("--new-account needs --code when stdin is not a terminal.")
 				}
 				return writeCodeSent(cmd, email, outputKind)
 			}
-			code, err = promptForCode(cmd, d.stdin, email)
+			code, err = PromptForCode(cmd, d.Stdin, email, "")
 			if err != nil {
 				return err
 			}
@@ -149,77 +153,148 @@ func run(d deps) func(*cobra.Command, []string) error {
 	}
 }
 
+// createPending creates a pending account. If the server does not have the
+// route, it opens the signup page in the browser.
+func createPending(cmd *cobra.Command, d Deps, outputKind string) error {
+	baseURI := viper.GetString(cliflags.BaseURIFlag)
+	pending, err := d.Client.CreatePending(baseURI, signup.PendingInput{DeviceName: d.DeviceName()})
+	if stderrors.Is(err, signup.ErrNotAvailable) {
+		fmt.Fprintln(cmd.ErrOrStderr(), "Pending accounts are not available on this server. The command opens the signup page in your browser.")
+		return openSignupPage(cmd, d, outputKind)
+	}
+	if err != nil {
+		return pendingError(outputKind, err)
+	}
+
+	if err := d.WriteToken(pending.AccessToken); err != nil {
+		return errors.NewError(fmt.Sprintf(
+			"LaunchDarkly created a pending account, but the command could not write the access token: %v. To claim the account, open %s %s",
+			err, pending.ClaimURL, DoNotShareLink))
+	}
+	d.savePending(pending.AccessToken, pending.ExpiresAt, pending.ClaimLinkExpiresAt)
+	SendEvent(d, pending.AccessToken, func(t analytics.Tracker) { t.SendSignupStartedEvent(methodPending) })
+
+	writePending(cmd, pending, outputKind)
+
+	// Only a person at a terminal gets the claim prompt. An agent, a CI job
+	// and JSON output get the same result as before.
+	if outputKind == "json" || !d.StdinIsTerminal() || !d.stdoutIsTerminal() {
+		return nil
+	}
+
+	return offerClaim(cmd, d, pending)
+}
+
+// offerClaim asks for an email address to claim the new pending account. If
+// the person presses Enter, the account stays pending. If the claim fails, the
+// account also stays pending, and its token stays in the configuration file.
+func offerClaim(cmd *cobra.Command, d Deps, pending signup.PendingAccount) error {
+	errOut := cmd.ErrOrStderr()
+	expires := formatExpiry(pending.ExpiresAt)
+	fmt.Fprintln(errOut)
+	fmt.Fprintln(errOut, "To skip the claim, press Enter.")
+	fmt.Fprint(errOut, "Claim this account now? Email: ")
+	line, _ := ReadLine(d.Stdin)
+	email := strings.TrimSpace(line)
+	if email == "" {
+		fmt.Fprintf(cmd.OutOrStdout(),
+			"You did not claim the account, so it stays pending until %s.\nTo claim it, open %s %s or run: %s\n",
+			expires, pending.ClaimURL, DoNotShareLink, claimCommand)
+		if line := ClaimLinkExpiryLine(pending.ClaimLinkExpiresAt); line != "" {
+			fmt.Fprintln(cmd.OutOrStdout(), line)
+		}
+		return nil
+	}
+
+	err := claimInline(cmd, d, pending.AccessToken, email)
+	if err != nil {
+		fmt.Fprintf(errOut, "You did not claim the account. %s\n", strings.TrimSpace(err.Error()))
+		fmt.Fprintf(errOut,
+			"The account stays pending until %s, and its access token stays in the configuration file. "+
+				"To try again, run: %s\n",
+			expires, ClaimNewCodeCommand(email))
+	}
+
+	return nil
+}
+
+// claimInline claims the pending account with the claim steps of ldcli claim.
+func claimInline(cmd *cobra.Command, d Deps, token, email string) error {
+	baseURI := viper.GetString(cliflags.BaseURIFlag)
+	res, err := StartClaim(d, baseURI, token, email, "plaintext")
+	if err != nil {
+		return err
+	}
+	for _, line := range NewClaimLinkLines(res) {
+		fmt.Fprintln(cmd.ErrOrStderr(), line)
+	}
+	code, err := PromptForCode(cmd, d.Stdin, email, NoCodeNote)
+	if err != nil {
+		return err
+	}
+
+	return FinishClaim(cmd, d, baseURI, token, email, code, "plaintext")
+}
+
 // start asks the server to send the code. It returns false if the server does
 // not have the route and the command opened the browser instead.
-func start(cmd *cobra.Command, d deps, email, outputKind string) (bool, error) {
+func start(cmd *cobra.Command, d Deps, email, outputKind string) (bool, error) {
 	baseURI := viper.GetString(cliflags.BaseURIFlag)
-	err := d.client.Start(baseURI, signup.StartInput{Email: email, DeviceName: d.deviceName()})
+	err := d.Client.Start(baseURI, signup.StartInput{Email: email, DeviceName: d.DeviceName()})
 	if stderrors.Is(err, signup.ErrNotAvailable) {
 		fmt.Fprintln(cmd.ErrOrStderr(), "Signup from the terminal is not available on this server. The command opens the signup page in your browser.")
 		return false, openSignupPage(cmd, d, outputKind)
 	}
 	if err != nil {
-		return false, apiError(outputKind, err, "")
+		return false, ClientError(outputKind, err, "")
 	}
 
-	sendTrackerEvent(d, "", func(t analytics.Tracker) { t.SendSignupStartedEvent(methodEmailCode) })
+	SendEvent(d, "", func(t analytics.Tracker) { t.SendSignupStartedEvent(methodEmailCode) })
 
 	return true, nil
 }
 
-func verify(cmd *cobra.Command, d deps, email, code string, newAccount bool, outputKind string) error {
+func verify(cmd *cobra.Command, d Deps, email, code string, newAccount bool, outputKind string) error {
 	baseURI := viper.GetString(cliflags.BaseURIFlag)
-	res, err := d.client.Verify(baseURI, signup.VerifyInput{
+	res, err := d.Client.Verify(baseURI, signup.VerifyInput{
 		Email:      email,
 		Code:       code,
-		DeviceName: d.deviceName(),
+		DeviceName: d.DeviceName(),
 		NewAccount: newAccount,
 	})
 	if stderrors.Is(err, signup.ErrNotAvailable) {
-		return newSignupError(outputKind, "not_available",
-			"Signup from the terminal is not available on this server. Run `ldcli signup` with no flags to sign up in your browser.",
+		return NewError(outputKind, "not_available",
+			"Signup from the terminal is not available on this server. Open the signup page in your browser.",
 			nil)
 	}
 	if err != nil {
-		return apiError(outputKind, err, fmt.Sprintf("ldcli signup --email %s", email))
+		return ClientError(outputKind, err, fmt.Sprintf("ldcli signup --email %s", email))
 	}
 
 	if res.Account == nil {
 		rerun := fmt.Sprintf("ldcli signup --email %s --code %s --new-account", email, code)
-		return newSignupError(outputKind, signup.OutcomeDomainMatch,
+		return NewError(outputKind, signup.OutcomeDomainMatch,
 			fmt.Sprintf("An account for your email domain already exists, so LaunchDarkly did not create an account.\n"+
 				"To join the existing account, open %s\n"+
 				"To create a new account, run: %s", res.JoinURL, rerun),
 			map[string]interface{}{"joinUrl": res.JoinURL, "nextCommand": rerun})
 	}
 
-	if err := d.writeToken(res.Account.AccessToken); err != nil {
-		msg := fmt.Sprintf("LaunchDarkly created your account, but the command could not write the access token: %v.", err)
-		if res.Account.PasswordResetURL != "" {
-			msg += fmt.Sprintf(" To set a password, open %s. Then run `ldcli login`.", res.Account.PasswordResetURL)
-		}
-		return errors.NewError(msg)
+	if err := d.WriteToken(res.Account.AccessToken); err != nil {
+		return WriteTokenError("LaunchDarkly created your account", *res.Account, err)
 	}
-	sendTrackerEvent(d, res.Account.AccessToken, func(t analytics.Tracker) { t.SendSignupCompletedEvent(newAccount) })
+	SendEvent(d, res.Account.AccessToken, func(t analytics.Tracker) { t.SendSignupCompletedEvent(newAccount) })
 
-	return writeCreated(cmd, *res.Account, outputKind)
+	WriteAccount(cmd, *res.Account, outputKind, "created",
+		"LaunchDarkly created your account. The command wrote your access token to the configuration file.")
+	if outputKind != "json" {
+		fmt.Fprintln(cmd.OutOrStdout(), "Next step: run `ldcli setup` to add LaunchDarkly to your app.")
+	}
+
+	return nil
 }
 
-func promptForCode(cmd *cobra.Command, stdin io.Reader, email string) (string, error) {
-	fmt.Fprintf(cmd.ErrOrStderr(), "LaunchDarkly sent a six-digit code to %s.\nEnter the code: ", email)
-	line, err := bufio.NewReader(stdin).ReadString('\n')
-	if err != nil && line == "" {
-		return "", errors.NewError("The command did not get a code.")
-	}
-	code := strings.TrimSpace(line)
-	if code == "" {
-		return "", errors.NewError("The command did not get a code.")
-	}
-
-	return code, nil
-}
-
-func openSignupPage(cmd *cobra.Command, d deps, outputKind string) error {
+func openSignupPage(cmd *cobra.Command, d Deps, outputKind string) error {
 	signupURL, err := url.JoinPath(
 		viper.GetString(cliflags.BaseURIFlag),
 		"/signup",
@@ -229,17 +304,17 @@ func openSignupPage(cmd *cobra.Command, d deps, outputKind string) error {
 	}
 
 	if outputKind == "json" {
-		writeJSON(cmd, map[string]interface{}{"status": "browser_opened", "url": signupURL})
+		WriteJSON(cmd, map[string]interface{}{"status": "browser_opened", "url": signupURL})
 	} else {
 		fmt.Fprintf(cmd.OutOrStdout(), "Opening your browser to %s to create a new LaunchDarkly account.\n", signupURL)
 		fmt.Fprintln(cmd.OutOrStdout(), "If your browser does not open automatically, you can paste the above URL into your browser.")
 	}
 
-	err = d.openURL(signupURL)
+	err = d.OpenURL(signupURL)
 	if err != nil {
 		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to open browser automatically: %v\n", err)
 	}
-	sendTrackerEvent(d, "", func(t analytics.Tracker) { t.SendSignupStartedEvent(methodBrowser) })
+	SendEvent(d, "", func(t analytics.Tracker) { t.SendSignupStartedEvent(methodBrowser) })
 
 	return nil
 }
@@ -247,7 +322,7 @@ func openSignupPage(cmd *cobra.Command, d deps, outputKind string) error {
 func writeCodeSent(cmd *cobra.Command, email, outputKind string) error {
 	next := fmt.Sprintf("ldcli signup --email %s --code <code>", email)
 	if outputKind == "json" {
-		writeJSON(cmd, map[string]interface{}{"status": "code_sent", "email": email, "nextCommand": next})
+		WriteJSON(cmd, map[string]interface{}{"status": "code_sent", "email": email, "nextCommand": next})
 		return nil
 	}
 
@@ -258,188 +333,111 @@ func writeCodeSent(cmd *cobra.Command, email, outputKind string) error {
 	return nil
 }
 
-func writeCreated(cmd *cobra.Command, account signup.Account, outputKind string) error {
-	envKeys := make([]string, 0, len(account.Environments))
-	for _, env := range account.Environments {
-		envKeys = append(envKeys, env.Key)
+const claimCommand = "ldcli claim --email <address>"
+
+// NewClaimLinkCommand makes a new claim link for the pending account.
+const NewClaimLinkCommand = "ldcli claim --link"
+
+// DoNotShareLink follows each claim link that ldcli shows. A claim link gives
+// the account to the person who opens it.
+const DoNotShareLink = "(do not share this link)"
+
+// ClaimLinkExpiryLine tells when the claim link expires, and how to get a new
+// one. It returns "" if the server did not send the expiry.
+
+func ClaimLinkExpiryLine(claimLinkExpiresAt string) string {
+	if claimLinkExpiresAt == "" {
+		return ""
 	}
+
+	return fmt.Sprintf("The claim link expires %s. Run `%s` for a new one.", formatExpiry(claimLinkExpiresAt), NewClaimLinkCommand)
+}
+
+func writePending(cmd *cobra.Command, pending signup.PendingAccount, outputKind string) {
+	expires := formatExpiry(pending.ExpiresAt)
+	warning := fmt.Sprintf(
+		"LaunchDarkly deletes this account on %s unless somebody claims it. "+
+			"Then the SDK key stops working and your app gets the default values in your code.",
+		expires)
 
 	if outputKind == "json" {
 		out := map[string]interface{}{
-			"status":       "created",
-			"accountId":    account.AccountID,
-			"projectKey":   account.ProjectKey,
-			"environments": account.Environments,
-			"tokenWritten": true,
+			"status":          "pending",
+			"accountId":       pending.AccountID,
+			"projectKey":      pending.ProjectKey,
+			"environments":    pending.Environments,
+			"sdkKey":          pending.SDKKey,
+			"claimUrl":        pending.ClaimURL,
+			"claimUrlWarning": DoNotShareLink,
+			"expiresAt":       pending.ExpiresAt,
+			"tokenWritten":    true,
+			"warning":         warning,
+			"nextCommand":     claimCommand,
 		}
-		if account.PasswordResetURL != "" {
-			out["passwordResetUrl"] = account.PasswordResetURL
+		if pending.ClaimLinkExpiresAt != "" {
+			out["claimLinkExpiresAt"] = pending.ClaimLinkExpiresAt
+			out["newClaimLinkCommand"] = NewClaimLinkCommand
 		}
-		writeJSON(cmd, out)
-		return nil
+		WriteJSON(cmd, out)
+		return
 	}
 
 	w := cmd.OutOrStdout()
-	fmt.Fprintln(w, "LaunchDarkly created your account. The command wrote your access token to the configuration file.")
-	fmt.Fprintf(w, "Account ID: %s\n", account.AccountID)
-	fmt.Fprintf(w, "Project: %s\n", account.ProjectKey)
+	fmt.Fprintln(w, "LaunchDarkly created a pending account. The command wrote its access token to the configuration file.")
+	envKeys := make([]string, 0, len(pending.Environments))
+	for _, env := range pending.Environments {
+		envKeys = append(envKeys, env.Key)
+	}
+	fmt.Fprintf(w, "Account ID: %s\n", pending.AccountID)
+	fmt.Fprintf(w, "Project: %s\n", pending.ProjectKey)
 	fmt.Fprintf(w, "Environments: %s\n", strings.Join(envKeys, ", "))
-	if account.PasswordResetURL != "" {
-		fmt.Fprintf(w, "To set a password for the LaunchDarkly web app, open %s\n", account.PasswordResetURL)
+	fmt.Fprintf(w, "SDK key (test environment): %s\n", pending.SDKKey)
+	fmt.Fprintf(w, "Claim link: %s %s\n", pending.ClaimURL, DoNotShareLink)
+	if line := ClaimLinkExpiryLine(pending.ClaimLinkExpiresAt); line != "" {
+		fmt.Fprintln(w, line)
 	}
+	fmt.Fprintf(w, "Account expires: %s\n", expires)
+	fmt.Fprintln(w)
+	fmt.Fprintf(w, "Warning: %s\n", warning)
+	fmt.Fprintf(w, "To claim the account, open the claim link or run: %s\n", claimCommand)
 	fmt.Fprintln(w, "Next step: run `ldcli setup` to add LaunchDarkly to your app.")
-
-	return nil
 }
 
-// apiError turns an error from the signup client into the command error. It
-// gives a next step for the errors that the command knows. newCodeCommand is
-// the command that sends a new code. It is empty for the start request.
-func apiError(outputKind string, err error, newCodeCommand string) error {
+// pendingError gives the error for a failed pending-account request. The
+// request has no email address, so the rate-limit message names only the network.
+func pendingError(outputKind string, err error) error {
 	var apiErr *signup.APIError
-	if !stderrors.As(err, &apiErr) {
-		return newSignupError(outputKind, "", err.Error(), nil)
-	}
-	code := apiErr.Code
-
-	switch {
-	case signup.IsTrialLimit(code):
-		reason := apiErr.Message
-		if reason == "" {
-			reason = "This email address has too many trial accounts."
-		}
-		message := reason + " LaunchDarkly did not create an account."
-		if !strings.Contains(reason, "ldcli login") {
-			message += " Run `ldcli login` to use an existing account."
-		}
-		return newSignupError(outputKind, code, message, nil)
-
-	case code == signup.CodeSSOEnforced:
-		return newSignupError(outputKind, code,
-			"Your team uses single sign-on (SSO), so LaunchDarkly did not create an account. "+
-				"Sign in to your team's account with SSO in the browser, then run `ldcli login`.",
-			nil)
-
-	case apiErr.StatusCode == http.StatusTooManyRequests:
-		if code == "" {
-			code = signup.CodeRateLimited
-		}
-		message := "LaunchDarkly got too many signup requests from this network or for this email address."
-		if newCodeCommand != "" {
-			// The verify route locks out a network for a short time after too many wrong codes.
-			message = "LaunchDarkly got too many verify requests from this network. " +
-				"Too many wrong codes from one network cause a short lockout."
-		}
-		extra := map[string]interface{}{"statusCode": apiErr.StatusCode}
+	if stderrors.As(err, &apiErr) {
 		switch {
-		case apiErr.RetryAfter != "":
-			message += fmt.Sprintf(" Try again in %s seconds.", apiErr.RetryAfter)
-			extra["retryAfter"] = apiErr.RetryAfter
-		case newCodeCommand != "":
-			message += " Wait one minute, then try again."
-		default:
-			message += " Try again later."
-		}
-		return newSignupError(outputKind, code, message, extra)
-
-	case apiErr.StatusCode == http.StatusForbidden:
-		return newSignupError(outputKind, code,
-			"LaunchDarkly does not accept new signups now, so the command did not sign you up.",
-			map[string]interface{}{"statusCode": apiErr.StatusCode})
-
-	case code == signup.CodeAccountExists:
-		return newSignupError(outputKind, code,
-			"This email address already has a LaunchDarkly account, so LaunchDarkly did not create an account. Run `ldcli login` to use it.",
-			nil)
-
-	case apiErr.StatusCode == http.StatusConflict:
-		return newSignupError(outputKind, code,
-			strings.TrimSuffix(apiErr.Error(), ".")+". LaunchDarkly did not create an account. Run `ldcli login` to use an existing account.",
-			map[string]interface{}{"statusCode": apiErr.StatusCode})
-
-	case apiErr.StatusCode == http.StatusBadRequest && (code == "" || signup.IsCodeError(code)) && newCodeCommand != "":
-		// A code error from the verify route: wrong, expired, or too many
-		// attempts. If the server sends no code, the attempts tell them apart.
-		message := apiErr.Error()
-		extra := map[string]interface{}{"statusCode": apiErr.StatusCode}
-		if apiErr.AttemptsRemaining != nil {
-			extra["attemptsRemaining"] = *apiErr.AttemptsRemaining
-		}
-		canRetry := code == "" || code == signup.CodeInvalidCode
-		if canRetry && apiErr.AttemptsRemaining != nil && *apiErr.AttemptsRemaining > 0 {
-			message += fmt.Sprintf(" Attempts left: %d.", *apiErr.AttemptsRemaining)
-		} else {
-			message = withoutNewCodeRequest(message) + " To get a new code, run: " + newCodeCommand
-			extra["nextCommand"] = newCodeCommand
-		}
-		if code == "" {
-			code = signup.CodeInvalidCode
-		}
-		return newSignupError(outputKind, code, message, extra)
-	}
-
-	message := apiErr.Error()
-	if outputKind != "json" && code != "" {
-		message = fmt.Sprintf("%s (code: %s)", message, code)
-	}
-	return newSignupError(outputKind, code, message, map[string]interface{}{"statusCode": apiErr.StatusCode})
-}
-
-// withoutNewCodeRequest removes the server sentence "Please request a new
-// code." because the command adds its own sentence with the command to run.
-func withoutNewCodeRequest(message string) string {
-	trimmed := strings.TrimSpace(message)
-	for _, sentence := range []string{"Please request a new code.", "Request a new code."} {
-		if strings.HasSuffix(strings.ToLower(trimmed), strings.ToLower(sentence)) {
-			return strings.TrimSpace(trimmed[:len(trimmed)-len(sentence)])
+		case apiErr.StatusCode == http.StatusTooManyRequests:
+			message := "LaunchDarkly got too many requests for pending accounts from this network. Try again later."
+			extra := map[string]interface{}{"statusCode": apiErr.StatusCode}
+			if apiErr.RetryAfter != "" {
+				message = fmt.Sprintf("LaunchDarkly got too many requests for pending accounts from this network. Try again in %s seconds.", apiErr.RetryAfter)
+				extra["retryAfter"] = apiErr.RetryAfter
+			}
+			return NewError(outputKind, signup.CodeRateLimited, message, extra)
+		case apiErr.Code == signup.CodeServiceUnavailable || apiErr.StatusCode == http.StatusServiceUnavailable:
+			return NewError(outputKind, signup.CodeServiceUnavailable,
+				"LaunchDarkly cannot create a pending account now. Try again later, or run `ldcli signup --email <address>`.",
+				map[string]interface{}{"statusCode": apiErr.StatusCode})
 		}
 	}
 
-	return trimmed
+	return ClientError(outputKind, err, "")
 }
 
-// newSignupError makes an error that the root command prints. For JSON output
-// the error is a JSON object, so an agent can read the code and the next step.
-func newSignupError(outputKind, code, message string, extra map[string]interface{}) error {
-	if outputKind == "json" {
-		out := map[string]interface{}{"message": message}
-		if code != "" {
-			out["code"] = code
-		}
-		for k, v := range extra {
-			out[k] = v
-		}
-		return errors.NewError(strings.TrimSpace(marshalJSON(out)))
+// FormatExpiry shows an RFC 3339 time in UTC, as the signup output does.
+func FormatExpiry(expiresAt string) string {
+	return formatExpiry(expiresAt)
+}
+
+// formatExpiry shows an RFC 3339 time in UTC. If the time is not RFC 3339, it shows the value as it is.
+func formatExpiry(expiresAt string) string {
+	t, err := time.Parse(time.RFC3339, expiresAt)
+	if err != nil {
+		return expiresAt
 	}
 
-	return errors.NewError(message)
-}
-
-func writeJSON(cmd *cobra.Command, v interface{}) {
-	fmt.Fprint(cmd.OutOrStdout(), marshalJSON(v))
-}
-
-// marshalJSON does not escape "<" and ">", because the next command has "<code>" in it.
-func marshalJSON(v interface{}) string {
-	var b strings.Builder
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
-
-	return b.String()
-}
-
-// sendTrackerEvent sends one signup event and waits for it. The root command
-// waits only for its own tracker, so the event would be lost without the wait.
-func sendTrackerEvent(d deps, accessToken string, send func(analytics.Tracker)) {
-	if accessToken == "" {
-		accessToken = viper.GetString(cliflags.AccessTokenFlag)
-	}
-	tracker := d.trackerFn(
-		accessToken,
-		viper.GetString(cliflags.BaseURIFlag),
-		viper.GetBool(cliflags.AnalyticsOptOut),
-	)
-	send(tracker)
-	tracker.Wait()
+	return t.UTC().Format("2006-01-02 15:04 UTC")
 }

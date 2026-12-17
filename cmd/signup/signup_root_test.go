@@ -122,3 +122,32 @@ func TestSignupThroughRoot_RefusesWithAccessTokenFlag(t *testing.T) {
 	assert.Contains(t, err.Error(), "ldcli login")
 	client.AssertNotCalled(t, "Start", mock.Anything, mock.Anything)
 }
+
+func TestSignupThroughRoot_PendingWritesTokenToConfigFile(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+
+	client := &signup.MockClient{}
+	client.On("CreatePending", "https://app.launchdarkly.com", mock.Anything).Return(signup.PendingAccount{
+		AccessToken: "api-pending",
+		SDKKey:      "sdk-123",
+		ClaimURL:    "https://app.launchdarkly.com/claim/tok",
+		ExpiresAt:   "2026-12-22T10:00:00Z",
+	}, nil).Once()
+
+	out, err := cmd.CallCmd(
+		t,
+		cmd.APIClients{SignupClient: client},
+		analytics.NoopClientFn{}.Tracker(),
+		[]string{"signup"},
+	)
+
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "SDK key (test environment): sdk-123")
+	conf, err := config.New(filepath.Join(dir, "ldcli", "config.yml"), os.ReadFile)
+	require.NoError(t, err)
+	assert.Equal(t, "api-pending", conf.AccessToken)
+	client.AssertExpectations(t)
+}

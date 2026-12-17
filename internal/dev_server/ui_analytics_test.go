@@ -46,6 +46,7 @@ func (r *recordingTracker) SendSetupFlagToggledEvent(on bool, count int, duratio
 }
 func (r *recordingTracker) SendSignupStartedEvent(method string)     {}
 func (r *recordingTracker) SendSignupCompletedEvent(newAccount bool) {}
+func (r *recordingTracker) SendClaimCompletedEvent()                 {}
 func (r *recordingTracker) SendDevServerUIEvent(name string, properties map[string]interface{}) {
 	r.record(name, properties)
 }

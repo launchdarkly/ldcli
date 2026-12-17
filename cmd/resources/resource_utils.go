@@ -186,6 +186,12 @@ func stripFlagName(flagName string) string {
 	return r.Replace(flagName)
 }
 
+// FlagName returns the flag name of the generated commands for an API
+// parameter name, for example "project" for "project-key".
+func FlagName(paramName string) string {
+	return getFlagName(paramName)
+}
+
 func getFlagName(paramName string) string {
 	flagName := strcase.ToKebab(paramName)
 	flagName = stripFlagName(flagName)
