@@ -78,6 +78,10 @@ dockers:
     build_flag_templates:
       - "--pull"
       - "--platform=linux/amd64"
+      # Single-platform images, so docker_manifests can combine them. Newer
+      # buildx adds attestations by default, which makes each one a manifest list.
+      - "--provenance=false"
+      - "--sbom=false"
 
   # ARM64v8
   - image_templates:
@@ -91,6 +95,10 @@ dockers:
     build_flag_templates:
       - "--pull"
       - "--platform=linux/arm64/v8"
+      # Single-platform images, so docker_manifests can combine them. Newer
+      # buildx adds attestations by default, which makes each one a manifest list.
+      - "--provenance=false"
+      - "--sbom=false"
 docker_manifests:
   - name_template: "launchdarkly/ldcli:{{ .Version}}"
     skip_push: false
