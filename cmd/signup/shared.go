@@ -46,6 +46,9 @@ type Deps struct {
 	// PendingExpiresAt is optional. It returns the account expiry that the
 	// record of the token has, or "".
 	PendingExpiresAt func(token string) string
+	// IsPending is optional. It tells if the record says that token is the
+	// token of a pending account.
+	IsPending func(token string) bool
 }
 
 func (d Deps) stdoutIsTerminal() bool {
@@ -82,6 +85,10 @@ func DefaultDeps(trackerFn analytics.TrackerFn, client signup.Client) Deps {
 		PendingExpiresAt: func(token string) string {
 			marker, _ := pendingaccount.For(token)
 			return marker.ExpiresAt
+		},
+		IsPending: func(token string) bool {
+			_, ok := pendingaccount.For(token)
+			return ok
 		},
 	}
 }

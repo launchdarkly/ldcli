@@ -33,6 +33,8 @@ type harness struct {
 	setToken string
 	saved    []string
 	cleared  int
+	// pending is true if the record says that the token is a pending token.
+	pending bool
 }
 
 type result struct {
@@ -74,6 +76,7 @@ func (h *harness) run(t *testing.T, args ...string) result {
 			h.saved = append(h.saved, token+" "+expiresAt+" "+claimLinkExpiresAt)
 			return nil
 		},
+		IsPending: func(token string) bool { return h.pending && token == pendingToken },
 		ClearPendingFor: func(token string) {
 			if token == pendingToken {
 				h.cleared++
@@ -178,7 +181,7 @@ func TestClaimStart(t *testing.T) {
 		assert.Contains(t, r.stdout, "ldcli claim --email dev@example.com --code <code>")
 		assert.Contains(t, r.stdout, "If you do not get a code, this email address already has a LaunchDarkly account")
 		assert.Contains(t, r.stdout, "The claim link that ldcli showed before does not work now. To get a new one, run `ldcli claim --link`.")
-		assert.Contains(t, r.stdout, "open the link in that email, or run `ldcli claim --link` for a new claim link")
+		assert.Contains(t, r.stdout, "sent a sign-in email with no claim link instead. To claim the account in your browser, run `ldcli claim --link` to get a claim link, open it, and sign in.")
 		assert.NotContains(t, r.stdout, "that `ldcli signup` showed")
 		assert.Empty(t, h.token)
 		h.client.AssertNotCalled(t, "ClaimVerify", mock.Anything, mock.Anything, mock.Anything)
@@ -706,10 +709,10 @@ func TestClaimVerifyCredentials(t *testing.T) {
 			"  test (Test): client-side ID cs-test, SDK key: yes, mobile key: yes. Created while pending.\n"+
 			"  staging (Staging): client-side ID cs-staging, SDK key: yes, mobile key: no\n"+
 			signupcmd.RotateNote+" To rotate them, run:\n"+
-			"  ldcli environments reset-sdk-key --project-key default --environment-key test\n"+
-			"  ldcli environments reset-mobile-key --project-key default --environment-key test\n"+
+			"  ldcli environments reset-sdk-key --project default --environment test\n"+
+			"  ldcli environments reset-mobile-key --project default --environment test\n"+
 			"The claim removed: 1 access token, 2 webhooks.\n")
-		assert.NotContains(t, r.stdout, "environment-key staging", "keys made after the claim do not need a rotation")
+		assert.NotContains(t, r.stdout, "--environment staging", "keys made after the claim do not need a rotation")
 	})
 
 	t.Run("JSON has the credentials, the rotate commands and the cleanup", func(t *testing.T) {
@@ -744,5 +747,73 @@ func TestClaimVerifyCredentials(t *testing.T) {
 		require.NoError(t, r.err)
 		assert.NotContains(t, r.stdout, "Keys:")
 		assert.NotContains(t, r.stdout, "The claim removed")
+	})
+}
+
+func TestClaimStatusForATokenThatWasNeverPending(t *testing.T) {
+	notPending := &signup.APIError{StatusCode: 401, Code: "unauthorized", Message: "The access token is not a pending account's token."}
+
+	t.Run("a working token has no pending account, and the command exits 0", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimStatus", baseURI, pendingToken).Return(signup.ClaimStatus{}, notPending).Once()
+		h.client.On("CheckToken", baseURI, pendingToken).Return(nil).Once()
+
+		r := h.run(t, "--status")
+
+		require.NoError(t, r.err)
+		assert.Equal(t, "State: none\nThe access token is not the token of a pending account, so there is no pending account to show.\n", r.stdout)
+		assert.NotContains(t, r.stdout, "ldcli login")
+	})
+
+	t.Run("JSON has the state none", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("ClaimStatus", baseURI, pendingToken).Return(signup.ClaimStatus{}, notPending).Once()
+		h.client.On("CheckToken", baseURI, pendingToken).Return(nil).Once()
+
+		r := h.run(t, "--status")
+
+		require.NoError(t, r.err)
+		assert.JSONEq(t, `{"state":"none","tokenWorks":true}`, r.stdout)
+	})
+
+	t.Run("a rejected token gets ldcli login", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("ClaimStatus", baseURI, pendingToken).Return(signup.ClaimStatus{}, notPending).Once()
+		h.client.On("CheckToken", baseURI, pendingToken).
+			Return(&signup.APIError{StatusCode: 401, Code: "unauthorized", Message: "invalid access token"}).Once()
+
+		r := h.run(t, "--status")
+
+		require.Error(t, r.err)
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(r.err.Error()), &out))
+		assert.Equal(t, "unauthorized", out["code"])
+		assert.Equal(t, "ldcli login", out["nextCommand"])
+	})
+
+	t.Run("a claimed code from caller-identity is the claimed state", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimStatus", baseURI, pendingToken).Return(signup.ClaimStatus{}, notPending).Once()
+		h.client.On("CheckToken", baseURI, pendingToken).
+			Return(&signup.APIError{StatusCode: 401, Code: signup.CodePendingClaimed}).Once()
+
+		r := h.run(t, "--status")
+
+		require.NoError(t, r.err)
+		assert.Equal(t, "This account was claimed. Run `ldcli login`.\n", r.stdout)
+	})
+
+	t.Run("with a pending record, a 401 keeps the claim advice and does not check the token", func(t *testing.T) {
+		h := newHarness(t)
+		h.pending = true
+		h.client.On("ClaimStatus", baseURI, pendingToken).Return(signup.ClaimStatus{}, notPending).Once()
+
+		r := h.run(t, "--status")
+
+		require.Error(t, r.err)
+		assert.Contains(t, r.err.Error(), "If you claimed it, run `ldcli login`.")
+		h.client.AssertNotCalled(t, "CheckToken", mock.Anything, mock.Anything)
 	})
 }

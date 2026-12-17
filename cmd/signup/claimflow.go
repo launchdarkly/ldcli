@@ -20,8 +20,8 @@ import (
 // The claim start stops the claim link that ldcli showed before, so the note
 // does not send the person to that link.
 const NoCodeNote = "If you do not get a code, this email address already has a LaunchDarkly account, " +
-	"and LaunchDarkly sent a sign-in email instead. Then open the link in that email, " +
-	"or run `ldcli claim --link` for a new claim link, and sign in to claim the account in your browser."
+	"and LaunchDarkly sent a sign-in email with no claim link instead. To claim the account in your browser, " +
+	"run `ldcli claim --link` to get a claim link, open it, and sign in."
 
 // AlreadyClaimedMessage is for the token of an account that somebody claimed.
 // That token works, so there is nothing to do.

@@ -535,3 +535,26 @@ func TestClaimStatusReadsClaimedAt(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, signup.ClaimStatus{State: signup.StateClaimed, ClaimedAt: "2026-12-17T09:30:00Z"}, res)
 }
+
+func TestCheckToken(t *testing.T) {
+	t.Run("a working token gives nil", func(t *testing.T) {
+		server, got := newServer(t, http.StatusOK, `{"accountId":"acct-1"}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		require.NoError(t, c.CheckToken(server.URL, "api-x"))
+		assert.Equal(t, "/api/v2/caller-identity", got.path)
+		assert.Equal(t, "api-x", got.auth)
+	})
+
+	t.Run("a rejected token gives the API error", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusUnauthorized, `{"code":"unauthorized","message":"invalid access token"}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		err := c.CheckToken(server.URL, "api-x")
+
+		var apiErr *signup.APIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, 401, apiErr.StatusCode)
+		assert.Equal(t, "unauthorized", apiErr.Code)
+	})
+}

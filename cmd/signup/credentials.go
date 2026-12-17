@@ -5,6 +5,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/launchdarkly/ldcli/cmd/resources"
 	"github.com/launchdarkly/ldcli/internal/signup"
 )
 
@@ -18,12 +19,17 @@ func RotateCommands(cred signup.Credential) []string {
 	if !cred.CreatedWhilePending {
 		return nil
 	}
+	// The generated commands take the flag names that FlagName gives for
+	// the path parameters of the API, so the commands stay correct.
+	args := fmt.Sprintf("--%s %s --%s %s",
+		resources.FlagName("project-key"), cred.ProjectKey,
+		resources.FlagName("environment-key"), cred.EnvironmentKey)
 	var cmds []string
 	if cred.HasSDKKey {
-		cmds = append(cmds, fmt.Sprintf("ldcli environments reset-sdk-key --project-key %s --environment-key %s", cred.ProjectKey, cred.EnvironmentKey))
+		cmds = append(cmds, "ldcli environments reset-sdk-key "+args)
 	}
 	if cred.HasMobileKey {
-		cmds = append(cmds, fmt.Sprintf("ldcli environments reset-mobile-key --project-key %s --environment-key %s", cred.ProjectKey, cred.EnvironmentKey))
+		cmds = append(cmds, "ldcli environments reset-mobile-key "+args)
 	}
 
 	return cmds

@@ -48,8 +48,8 @@ account in two steps:
 If stdin is a terminal, step 1 asks for the code and then does step 2.
 
 If the email address already has a LaunchDarkly account, step 1 sends a
-sign-in email and no code. Then open the link in that email, or run
-ldcli claim --link for a new claim link, and claim the account in your browser.
+sign-in email with no code and no claim link. Then run ldcli claim --link
+to get a claim link, open it, and sign in to claim the account.
 
 With --link, the command makes a new claim link for the pending account.
 The old claim link stops working. By default, a claim link expires after
@@ -58,8 +58,9 @@ The server sets these times, and ldcli shows the times that it gets.
 A claim link gives the account to the person who opens it, so do not share it.
 
 With --status, the command shows the state of the pending account:
-pending (with both expiry times), claimed, or expired. The command exits
-with 0 for pending and claimed, and with 1 for expired. After a claim from
+pending (with both expiry times), claimed, expired, or none. None means
+that the access token is not the token of a pending account. The command
+exits with 0 for pending, claimed, and none, and with 1 for expired. After a claim from
 the terminal, the access token belongs to the claimed account, and the
 state is claimed.
 
@@ -272,6 +273,12 @@ func claimStatus(cmd *cobra.Command, d signupcmd.Deps, baseURI, token, outputKin
 		res = signup.ClaimStatus{State: signup.StateClaimed}
 	case stderrors.As(err, &apiErr) && apiErr.StatusCode == http.StatusGone:
 		res = signup.ClaimStatus{State: signup.StateExpired}
+	case stderrors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized &&
+		(d.IsPending == nil || !d.IsPending(token)):
+		// The status route gives 401 to every token that is not a pending
+		// token. With no record of a pending account, the token can be a
+		// working token that was never pending, so find if it works.
+		return statusForOtherToken(cmd, d, baseURI, token, outputKind)
 	case stderrors.Is(err, signup.ErrNotAvailable):
 		return signupcmd.NewError(outputKind, "not_available",
 			"This server cannot show the state of a pending account. Run `ldcli claim --link` to see the expiry times.",
@@ -354,6 +361,43 @@ func writeClaimed(cmd *cobra.Command, res signup.ClaimStatus, tokenWorks bool, o
 		fmt.Fprintf(w, "Claimed: %s\n", signupcmd.FormatExpiry(res.ClaimedAt))
 	}
 	fmt.Fprintln(w, "The access token belongs to the claimed account. You do not need to do anything.")
+
+	return nil
+}
+
+// StateNone is the state of a token that has no pending account.
+const StateNone = "none"
+
+// statusForOtherToken asks caller-identity if the token works. A working
+// token has no pending account, which is not an error. Only a rejected token
+// gets the next step ldcli login.
+func statusForOtherToken(cmd *cobra.Command, d signupcmd.Deps, baseURI, token, outputKind string) error {
+	err := d.Client.CheckToken(baseURI, token)
+	var apiErr *signup.APIError
+	switch {
+	case stderrors.As(err, &apiErr) && apiErr.Code == signup.CodePendingClaimed:
+		if d.ClearPendingFor != nil {
+			d.ClearPendingFor(token)
+		}
+		return writeClaimed(cmd, signup.ClaimStatus{State: signup.StateClaimed}, false, outputKind)
+	case stderrors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized:
+		return signupcmd.NewError(outputKind, signup.CodeUnauthorized,
+			"LaunchDarkly rejected the access token. Run `ldcli login`. Login replaces a token that LaunchDarkly rejects.",
+			map[string]interface{}{"statusCode": apiErr.StatusCode, "nextCommand": "ldcli login"})
+	}
+
+	// The token works, or the check did not get an answer. In both cases,
+	// the token is not a pending token, and nothing tells to log in.
+	if outputKind == "json" {
+		out := map[string]interface{}{"state": StateNone}
+		if err == nil {
+			out["tokenWorks"] = true
+		}
+		signupcmd.WriteJSON(cmd, out)
+		return nil
+	}
+	fmt.Fprintln(cmd.OutOrStdout(), "State: none")
+	fmt.Fprintln(cmd.OutOrStdout(), "The access token is not the token of a pending account, so there is no pending account to show.")
 
 	return nil
 }

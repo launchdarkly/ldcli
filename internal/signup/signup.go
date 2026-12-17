@@ -27,6 +27,9 @@ const (
 	ClaimLinkPath = "/internal/account/cli-pending/claim-link"
 	// ClaimStatusPath tells if a pending account is pending, claimed or expired (decision 14).
 	ClaimStatusPath = "/internal/account/cli-pending/status"
+	// CallerIdentityPath is the route that ldcli login also uses to find if
+	// LaunchDarkly accepts an access token.
+	CallerIdentityPath = "/api/v2/caller-identity"
 )
 
 // Values of the state field of the claim status response.
@@ -267,6 +270,9 @@ type Client interface {
 	// older server gives CodeAlreadyClaimed (409) to the token of a claimed
 	// account. An expired account gives an APIError with status 410.
 	ClaimStatus(baseURI, accessToken string) (ClaimStatus, error)
+	// CheckToken returns nil if LaunchDarkly accepts the access token.
+	// Otherwise it returns an APIError, or another error for a network problem.
+	CheckToken(baseURI, accessToken string) error
 }
 
 type client struct {
@@ -441,6 +447,18 @@ func (c client) ClaimStatus(baseURI, accessToken string) (ClaimStatus, error) {
 	}
 
 	return res, nil
+}
+
+func (c client) CheckToken(baseURI, accessToken string) error {
+	endpoint, err := url.JoinPath(baseURI, CallerIdentityPath)
+	if err != nil {
+		return fmt.Errorf("could not make the caller identity URL: %w", err)
+	}
+	if _, err := c.http.MakeRequest(accessToken, http.MethodGet, endpoint, "application/json", nil, nil, false); err != nil {
+		return toAPIError(err)
+	}
+
+	return nil
 }
 
 // toAPIError reads the JSON error that resources.ResourcesClient returns for a

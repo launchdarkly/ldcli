@@ -54,3 +54,9 @@ func (c *MockClient) ClaimStatus(baseURI, accessToken string) (ClaimStatus, erro
 
 	return args.Get(0).(ClaimStatus), args.Error(1)
 }
+
+func (c *MockClient) CheckToken(baseURI, accessToken string) error {
+	args := c.Called(baseURI, accessToken)
+
+	return args.Error(0)
+}

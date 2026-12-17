@@ -978,5 +978,5 @@ func TestSignupInlineClaimShowsTheNewClaimLink(t *testing.T) {
 	require.NoError(t, r.err)
 	assert.Contains(t, r.stderr, "LaunchDarkly made a new claim link. The claim link that ldcli showed before does not work now.\n"+
 		"Claim link: https://app.example.com/claim/from-email (do not share this link)\n")
-	assert.Contains(t, r.stderr, "open the link in that email, or run `ldcli claim --link`")
+	assert.Contains(t, r.stderr, "sent a sign-in email with no claim link instead. To claim the account in your browser, run `ldcli claim --link`")
 }
