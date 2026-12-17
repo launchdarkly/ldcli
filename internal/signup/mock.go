@@ -44,3 +44,9 @@ func (c *MockClient) NewClaimLink(baseURI, accessToken string) (ClaimLink, error
 
 	return args.Get(0).(ClaimLink), args.Error(1)
 }
+
+func (c *MockClient) ClaimStatus(baseURI, accessToken string) (ClaimStatus, error) {
+	args := c.Called(baseURI, accessToken)
+
+	return args.Get(0).(ClaimStatus), args.Error(1)
+}

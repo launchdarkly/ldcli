@@ -1184,3 +1184,28 @@ func TestCmdOutputErrorForARestrictedPendingToken(t *testing.T) {
 			"Suggestion: "+errors.PendingAccountRestrictedSuggestion, result)
 	})
 }
+
+func TestCmdOutputErrorForPendingAccountCodes(t *testing.T) {
+	t.Run("a quota error keeps limit and max and gets the claim suggestion", func(t *testing.T) {
+		body := `{"code":"pending_account_quota_exceeded","message":"Pending accounts are limited to 2 environments.","limit":"maxEnvironments","max":2,"statusCode":403}`
+
+		result := output.CmdOutputError("json", errors.NewError(body))
+
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(result), &out))
+		assert.Equal(t, "maxEnvironments", out["limit"])
+		assert.Equal(t, float64(2), out["max"])
+		assert.Equal(t, errors.PendingAccountQuotaSuggestion, out["suggestion"])
+	})
+
+	t.Run("a claimed error has the claimed message and no suggestion", func(t *testing.T) {
+		body := `{"code":"pending_account_claimed","message":"Unauthorized","statusCode":401,"suggestion":"Run ldcli login."}`
+
+		assert.Equal(t, errors.PendingAccountClaimedMessage, output.CmdOutputError("plaintext", errors.NewError(body)))
+
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(output.CmdOutputError("json", errors.NewError(body))), &out))
+		assert.Equal(t, errors.PendingAccountClaimedMessage, out["message"])
+		assert.NotContains(t, out, "suggestion")
+	})
+}

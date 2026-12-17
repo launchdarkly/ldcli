@@ -32,6 +32,7 @@ type harness struct {
 	output   string
 	setToken string
 	saved    []string
+	cleared  int
 }
 
 type result struct {
@@ -72,6 +73,11 @@ func (h *harness) run(t *testing.T, args ...string) result {
 		SavePending: func(token, expiresAt, claimLinkExpiresAt string) error {
 			h.saved = append(h.saved, token+" "+expiresAt+" "+claimLinkExpiresAt)
 			return nil
+		},
+		ClearPendingFor: func(token string) {
+			if token == pendingToken {
+				h.cleared++
+			}
 		},
 	})
 	var stdout, stderr bytes.Buffer
@@ -150,6 +156,17 @@ func TestClaimNeedsToken(t *testing.T) {
 }
 
 func TestClaimStart(t *testing.T) {
+	t.Run("a claimed account gets the claimed message", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimStart", baseURI, pendingToken, startInput()).
+			Return(&signup.APIError{StatusCode: 401, Code: signup.CodePendingClaimed, Message: "Unauthorized"}).Once()
+
+		r := h.run(t, "--email", email)
+
+		require.Error(t, r.err)
+		assert.Equal(t, "This account was claimed. Run `ldcli login`.", r.err.Error())
+	})
+
 	t.Run("sends the code with the pending token and exits", func(t *testing.T) {
 		h := newHarness(t)
 		h.client.On("ClaimStart", baseURI, pendingToken, startInput()).Return(nil).Once()
@@ -438,7 +455,7 @@ func TestClaimLink(t *testing.T) {
 		r := h.run(t, "--link")
 
 		require.NoError(t, r.err)
-		assert.JSONEq(t, `{"status":"claim_link_created","claimUrl":"https://app.example.com/claim/new",
+		assert.JSONEq(t, `{"status":"claim_link_created","claimUrl":"https://app.example.com/claim/new","claimUrlWarning":"(don't share this link)",
 			"claimLinkExpiresAt":"2026-12-18T10:00:00Z","accountExpiresAt":"2026-12-22T10:00:00Z",
 			"nextCommand":"ldcli claim --email <address>"}`, r.stdout)
 	})
@@ -502,4 +519,86 @@ func TestClaimLink(t *testing.T) {
 			assert.Empty(t, h.saved)
 		})
 	}
+}
+
+func TestClaimStatus(t *testing.T) {
+	pending := signup.ClaimStatus{
+		State:              signup.StatePending,
+		AccountExpiresAt:   "2026-12-20T10:00:00Z",
+		ClaimLinkExpiresAt: "2026-12-17T11:00:00Z",
+	}
+	claimedErr := &signup.APIError{StatusCode: 401, Code: signup.CodePendingClaimed, Message: "This account was claimed. Run `ldcli login`."}
+	expiredErr := &signup.APIError{StatusCode: 410, Code: signup.CodePendingExpired, Message: "The pending account expired."}
+
+	t.Run("shows a pending account with both expiry times and keeps them", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimStatus", baseURI, pendingToken).Return(pending, nil).Once()
+
+		r := h.run(t, "--status")
+
+		require.NoError(t, r.err)
+		assert.Equal(t, "State: pending\n"+
+			"Account expires: 2026-12-20 10:00 UTC\n"+
+			"Claim link expires: 2026-12-17 11:00 UTC\n"+
+			"To claim the account, run: ldcli claim --email <address>\n", r.stdout)
+		assert.Equal(t, []string{pendingToken + " 2026-12-20T10:00:00Z 2026-12-17T11:00:00Z"}, h.saved)
+	})
+
+	t.Run("writes JSON for a pending account", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("ClaimStatus", baseURI, pendingToken).Return(pending, nil).Once()
+
+		r := h.run(t, "--status")
+
+		require.NoError(t, r.err)
+		assert.JSONEq(t, `{"state":"pending","accountExpiresAt":"2026-12-20T10:00:00Z",
+			"claimLinkExpiresAt":"2026-12-17T11:00:00Z","nextCommand":"ldcli claim --email <address>"}`, r.stdout)
+	})
+
+	t.Run("a claimed account exits 0, names ldcli login, and clears the record", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimStatus", baseURI, pendingToken).Return(signup.ClaimStatus{}, claimedErr).Once()
+
+		r := h.run(t, "--status")
+
+		require.NoError(t, r.err)
+		assert.Equal(t, "This account was claimed. Run `ldcli login`.\n", r.stdout)
+		assert.Equal(t, 1, h.cleared)
+	})
+
+	t.Run("a claimed state in the body is the same as the 401", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("ClaimStatus", baseURI, pendingToken).Return(signup.ClaimStatus{State: signup.StateClaimed}, nil).Once()
+
+		r := h.run(t, "--status")
+
+		require.NoError(t, r.err)
+		assert.JSONEq(t, `{"state":"claimed","nextCommand":"ldcli login"}`, r.stdout)
+		assert.Equal(t, 1, h.cleared)
+	})
+
+	t.Run("an expired account is an error and clears the record", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("ClaimStatus", baseURI, pendingToken).Return(signup.ClaimStatus{}, expiredErr).Once()
+
+		r := h.run(t, "--status")
+
+		require.Error(t, r.err)
+		assert.JSONEq(t, `{"code":"expired","state":"expired","nextCommand":"ldcli signup",
+			"message":"The pending account expired, and LaunchDarkly deleted it. Run `+"`ldcli signup`"+` to create an account."}`, r.err.Error())
+		assert.Equal(t, 1, h.cleared)
+	})
+
+	t.Run("does not use --link, --email, or --code", func(t *testing.T) {
+		h := newHarness(t)
+
+		r := h.run(t, "--status", "--link")
+
+		require.Error(t, r.err)
+		assert.Contains(t, r.err.Error(), "--status does not use")
+		h.client.AssertNotCalled(t, "ClaimStatus", mock.Anything, mock.Anything)
+	})
 }

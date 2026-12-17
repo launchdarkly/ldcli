@@ -34,14 +34,19 @@ With no flags, the command creates a pending account with no email address.
 It writes an access token to the configuration file and shows an SDK key,
 a claim link and an expiry date. If the server sends it, the command also
 shows when the claim link expires, which is sooner. Run ldcli claim --link
-for a new claim link. LaunchDarkly deletes a pending account at
-the expiry date unless somebody claims it. Then the SDK key stops working
-and your app gets the default values in your code. To claim the account,
-open the claim link or run ldcli claim --email <address>.
+for a new claim link. By default, a claim link expires after 1 hour, and
+LaunchDarkly deletes a pending account 3 days after it creates it, unless
+somebody claims it. Then the SDK key stops working and your app gets the
+default values in your code. The command shows the times that the server
+sends. To claim the account, open the claim link or run
+ldcli claim --email <address>. Do not share the claim link. It gives the
+account to the person who opens it. To see the state of the account, run
+ldcli claim --status.
 
 The access token of a pending account works only for the flags,
 environments, segments and SDK keys of the default project. Other requests
-get an error that tells you to claim the account.
+get an error that tells you to claim the account. A pending account also
+has volume limits, for example on the number of flags.
 
 If stdin and stdout are terminals and the output is not JSON, the command
 then asks for an email address to claim the account now. It asks for the
@@ -163,8 +168,8 @@ func createPending(cmd *cobra.Command, d Deps, outputKind string) error {
 
 	if err := d.WriteToken(pending.AccessToken); err != nil {
 		return errors.NewError(fmt.Sprintf(
-			"LaunchDarkly created a pending account, but the command could not write the access token: %v. To claim the account, open %s",
-			err, pending.ClaimURL))
+			"LaunchDarkly created a pending account, but the command could not write the access token: %v. To claim the account, open %s %s",
+			err, pending.ClaimURL, DoNotShareLink))
 	}
 	d.savePending(pending.AccessToken, pending.ExpiresAt, pending.ClaimLinkExpiresAt)
 	SendEvent(d, pending.AccessToken, func(t analytics.Tracker) { t.SendSignupStartedEvent(methodPending) })
@@ -193,8 +198,8 @@ func offerClaim(cmd *cobra.Command, d Deps, pending signup.PendingAccount) error
 	email := strings.TrimSpace(line)
 	if email == "" {
 		fmt.Fprintf(cmd.OutOrStdout(),
-			"You did not claim the account, so it stays pending until %s.\nTo claim it, open %s or run: %s\n",
-			expires, pending.ClaimURL, claimCommand)
+			"You did not claim the account, so it stays pending until %s.\nTo claim it, open %s %s or run: %s\n",
+			expires, pending.ClaimURL, DoNotShareLink, claimCommand)
 		if line := ClaimLinkExpiryLine(pending.ClaimLinkExpiresAt); line != "" {
 			fmt.Fprintln(cmd.OutOrStdout(), line)
 		}
@@ -329,8 +334,13 @@ const claimCommand = "ldcli claim --email <address>"
 // NewClaimLinkCommand makes a new claim link for the pending account.
 const NewClaimLinkCommand = "ldcli claim --link"
 
+// DoNotShareLink follows each claim link that ldcli shows. A claim link gives
+// the account to the person who opens it.
+const DoNotShareLink = "(don't share this link)"
+
 // ClaimLinkExpiryLine tells when the claim link expires, and how to get a new
 // one. It returns "" if the server did not send the expiry.
+
 func ClaimLinkExpiryLine(claimLinkExpiresAt string) string {
 	if claimLinkExpiresAt == "" {
 		return ""
@@ -348,16 +358,17 @@ func writePending(cmd *cobra.Command, pending signup.PendingAccount, outputKind 
 
 	if outputKind == "json" {
 		out := map[string]interface{}{
-			"status":       "pending",
-			"accountId":    pending.AccountID,
-			"projectKey":   pending.ProjectKey,
-			"environments": pending.Environments,
-			"sdkKey":       pending.SDKKey,
-			"claimUrl":     pending.ClaimURL,
-			"expiresAt":    pending.ExpiresAt,
-			"tokenWritten": true,
-			"warning":      warning,
-			"nextCommand":  claimCommand,
+			"status":          "pending",
+			"accountId":       pending.AccountID,
+			"projectKey":      pending.ProjectKey,
+			"environments":    pending.Environments,
+			"sdkKey":          pending.SDKKey,
+			"claimUrl":        pending.ClaimURL,
+			"claimUrlWarning": DoNotShareLink,
+			"expiresAt":       pending.ExpiresAt,
+			"tokenWritten":    true,
+			"warning":         warning,
+			"nextCommand":     claimCommand,
 		}
 		if pending.ClaimLinkExpiresAt != "" {
 			out["claimLinkExpiresAt"] = pending.ClaimLinkExpiresAt
@@ -377,7 +388,7 @@ func writePending(cmd *cobra.Command, pending signup.PendingAccount, outputKind 
 	fmt.Fprintf(w, "Project: %s\n", pending.ProjectKey)
 	fmt.Fprintf(w, "Environments: %s\n", strings.Join(envKeys, ", "))
 	fmt.Fprintf(w, "SDK key (test environment): %s\n", pending.SDKKey)
-	fmt.Fprintf(w, "Claim link: %s\n", pending.ClaimURL)
+	fmt.Fprintf(w, "Claim link: %s %s\n", pending.ClaimURL, DoNotShareLink)
 	if line := ClaimLinkExpiryLine(pending.ClaimLinkExpiresAt); line != "" {
 		fmt.Fprintln(w, line)
 	}

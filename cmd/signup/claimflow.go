@@ -77,6 +77,8 @@ func ClaimError(outputKind string, err error, newCodeCommand string) error {
 	if stderrors.As(err, &apiErr) {
 		extra := map[string]interface{}{"statusCode": apiErr.StatusCode}
 		switch {
+		case apiErr.Code == signup.CodePendingClaimed:
+			return ClientError(outputKind, err, "")
 		case apiErr.Code == signup.CodeAlreadyClaimed || (apiErr.StatusCode == http.StatusConflict && apiErr.Code == ""):
 			return NewError(outputKind, signup.CodeAlreadyClaimed,
 				"Somebody claimed this account already. If it was you, "+UnsetTokenStep+", then run `ldcli login`.",

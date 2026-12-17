@@ -453,3 +453,40 @@ func TestCreatePendingReadsTheClaimLinkExpiry(t *testing.T) {
 	assert.Equal(t, "2026-12-18T10:00:00Z", res.ClaimLinkExpiresAt)
 	assert.Equal(t, "2026-12-22T10:00:00Z", res.ExpiresAt)
 }
+
+func TestClaimStatus(t *testing.T) {
+	t.Run("returns the pending state and both expiries", func(t *testing.T) {
+		server, got := newServer(t, http.StatusOK, `{"state":"pending","accountExpiresAt":"2026-12-20T10:00:00Z","claimLinkExpiresAt":"2026-12-17T11:00:00Z"}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		res, err := c.ClaimStatus(server.URL, "api-pending")
+
+		require.NoError(t, err)
+		assert.Equal(t, "/internal/account/cli-pending/status", got.path)
+		assert.Equal(t, "api-pending", got.auth)
+		assert.Equal(t, signup.ClaimStatus{State: "pending", AccountExpiresAt: "2026-12-20T10:00:00Z", ClaimLinkExpiresAt: "2026-12-17T11:00:00Z"}, res)
+	})
+
+	t.Run("returns an APIError for a claimed account", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusUnauthorized, `{"code":"pending_account_claimed","message":"This account was claimed. Run `+"`ldcli login`"+`."}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		_, err := c.ClaimStatus(server.URL, "api-pending")
+
+		var apiErr *signup.APIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, 401, apiErr.StatusCode)
+		assert.Equal(t, signup.CodePendingClaimed, apiErr.Code)
+	})
+
+	t.Run("returns an APIError for an expired account", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusGone, `{"code":"pending_account_expired","message":"Expired"}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		_, err := c.ClaimStatus(server.URL, "api-pending")
+
+		var apiErr *signup.APIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, 410, apiErr.StatusCode)
+	})
+}

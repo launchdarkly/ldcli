@@ -17,7 +17,7 @@ import (
 	"github.com/launchdarkly/ldcli/internal/resources"
 )
 
-const claimReminder = "run ldcli claim to keep this account (LaunchDarkly deletes it on 2026-12-22 10:00 UTC)\n"
+const claimReminder = "run ldcli claim to keep this account. LaunchDarkly deletes it on 2026-12-22 10:00 UTC.\n"
 
 // runForReminder runs args through RootCmd.Execute, which shows the reminder.
 func runForReminder(t *testing.T, stdoutTTY, stderrTTY bool, args ...string) string {

@@ -25,6 +25,15 @@ const (
 	ClaimVerifyPath = "/internal/account/cli-claim/verify"
 	// ClaimLinkPath makes a new claim link for a pending account (decision 13).
 	ClaimLinkPath = "/internal/account/cli-pending/claim-link"
+	// ClaimStatusPath tells if a pending account is pending, claimed or expired (decision 14).
+	ClaimStatusPath = "/internal/account/cli-pending/status"
+)
+
+// Values of the state field of the claim status response.
+const (
+	StatePending = "pending"
+	StateClaimed = "claimed"
+	StateExpired = "expired"
 )
 
 // Values of the outcome field in a 2xx response of the verify route.
@@ -59,6 +68,9 @@ const (
 	CodeRateLimited = "rate_limited"
 	// CodeAlreadyClaimed means that somebody claimed the pending account already.
 	CodeAlreadyClaimed = "already_claimed"
+	// CodePendingClaimed (401) means that somebody claimed the pending
+	// account, so the server revoked its token. Run ldcli login.
+	CodePendingClaimed = "pending_account_claimed"
 	// CodeExpired (410) is the code of the claim-link route for an expired
 	// pending account. The claim routes send CodePendingExpired.
 	CodeExpired = "expired"
@@ -151,6 +163,14 @@ type ClaimLink struct {
 	AccountExpiresAt   string `json:"accountExpiresAt"`
 }
 
+// ClaimStatus is the state of a pending account.
+type ClaimStatus struct {
+	State string `json:"state"`
+	// AccountExpiresAt and ClaimLinkExpiresAt are RFC 3339 times, for the pending state.
+	AccountExpiresAt   string `json:"accountExpiresAt,omitempty"`
+	ClaimLinkExpiresAt string `json:"claimLinkExpiresAt,omitempty"`
+}
+
 // ClaimStartInput is the body of the claim start request.
 type ClaimStartInput struct {
 	Email      string `json:"email"`
@@ -204,6 +224,10 @@ type Client interface {
 	// NewClaimLink makes a new claim link for the pending account of the
 	// access token. The server stops the old claim link.
 	NewClaimLink(baseURI, accessToken string) (ClaimLink, error)
+	// ClaimStatus tells if the pending account of the access token is still pending.
+	// A claimed account gives an APIError with CodePendingClaimed, and an
+	// expired account gives an APIError with status 410.
+	ClaimStatus(baseURI, accessToken string) (ClaimStatus, error)
 }
 
 type client struct {
@@ -343,6 +367,27 @@ func (c client) NewClaimLink(baseURI, accessToken string) (ClaimLink, error) {
 	}
 	if res.ClaimURL == "" {
 		return ClaimLink{}, stderrors.New("the claim link response has no claim URL")
+	}
+
+	return res, nil
+}
+
+func (c client) ClaimStatus(baseURI, accessToken string) (ClaimStatus, error) {
+	endpoint, err := url.JoinPath(baseURI, ClaimStatusPath)
+	if err != nil {
+		return ClaimStatus{}, fmt.Errorf("could not make the claim status URL: %w", err)
+	}
+	body, err := c.http.MakeRequest(accessToken, http.MethodGet, endpoint, "application/json", nil, nil, false)
+	if err != nil {
+		return ClaimStatus{}, toAPIError(err)
+	}
+
+	var res ClaimStatus
+	if err := json.Unmarshal(body, &res); err != nil {
+		return ClaimStatus{}, fmt.Errorf("could not read the claim status response: %w", err)
+	}
+	if res.State == "" {
+		return ClaimStatus{}, stderrors.New("the claim status response has no state")
 	}
 
 	return res, nil

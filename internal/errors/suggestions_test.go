@@ -84,6 +84,17 @@ func TestSuggestionForError(t *testing.T) {
 		assert.NotContains(t, result, "custom role")
 	})
 
+	t.Run("a pending account quota names ldcli claim", func(t *testing.T) {
+		result := errors.SuggestionForError(403, "pending_account_quota_exceeded", "https://app.launchdarkly.com")
+
+		assert.Equal(t, errors.PendingAccountQuotaSuggestion, result)
+		assert.Contains(t, result, "ldcli claim --email <address>")
+	})
+
+	t.Run("a claimed pending account gets no generic 401 suggestion", func(t *testing.T) {
+		assert.Empty(t, errors.SuggestionForError(401, "pending_account_claimed", "https://app.launchdarkly.com"))
+	})
+
 	t.Run("another 403 gets the status suggestion", func(t *testing.T) {
 		result := errors.SuggestionForError(403, "forbidden", "https://app.launchdarkly.com")
 

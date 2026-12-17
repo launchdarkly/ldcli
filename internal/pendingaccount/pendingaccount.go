@@ -67,6 +67,14 @@ func Clear() {
 	_ = os.Remove(pendingMarkerPath())
 }
 
+// ClearFor removes the pending-account file if it is the record of token.
+// The record of another token stays.
+func ClearFor(token string) {
+	if _, ok := For(token); ok {
+		Clear()
+	}
+}
+
 // For returns the marker if token is the token of a pending account.
 func For(token string) (Marker, bool) {
 	if token == "" {

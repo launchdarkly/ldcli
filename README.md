@@ -141,11 +141,19 @@ If stdin and stdout are terminals and the output is not JSON, `signup` then asks
 
 While the access token is the token of a pending account, other commands show `run ldcli claim to keep this account` on stderr. They show it only at a terminal and never for JSON output. The file `pending-account.yml` next to the configuration file records a SHA-256 fingerprint of the pending token, not the token.
 
-LaunchDarkly deletes a pending account at the expiry date, 7 days after creation, unless somebody claims it. Then the SDK key stops working, and your app gets the default values in your code.
+LaunchDarkly deletes a pending account at the expiry date unless somebody claims it. By default, the expiry date is 3 days after creation. The server sets the time, and the CLI shows the time that the server sends. Then the SDK key stops working, and your app gets the default values in your code.
 
-The claim link expires after 24 hours, or at the expiry date of the account if that is sooner. If the server sends the claim link expiry, `signup` shows it: "The claim link expires <time>. Run `ldcli claim --link` for a new one." To get a new claim link, run `ldcli claim --link`. The old claim link stops working. The reminder on stderr also shows the claim link expiry when the CLI knows it.
+By default, the claim link expires after 1 hour, or at the expiry date of the account if that is sooner. A claim link gives the account to the person who opens it, so the CLI shows "(don't share this link)" next to each claim link. If the server sends the claim link expiry, `signup` shows it: "The claim link expires <time>. Run `ldcli claim --link` for a new one." To get a new claim link, run `ldcli claim --link`. The old claim link stops working. The reminder on stderr also shows the claim link expiry when the CLI knows it.
 
 The access token of a pending account works only for the flags, environments, segments and SDK keys of the default project. `ldcli setup` uses these. Other requests, for example new tokens, members, webhooks, integrations and account settings, get HTTP 403 with the code `pending_account_restricted`. The command then shows the message of the server and a suggestion to run `ldcli claim`, and exits with a non-zero status. To use these features, claim the account.
+
+A pending account also has volume limits, for example on the number of flags. If a request goes over a limit, the server sends HTTP 403 with the code `pending_account_quota_exceeded`. The command shows the message of the server and a suggestion to run `ldcli claim`. The JSON error also has the `limit` and `max` fields.
+
+To see the state of the pending account, run `ldcli claim --status`. It shows `pending` with the account expiry and the claim link expiry, `claimed`, or `expired`. It exits with 0 for `pending` and `claimed`, and with 1 for `expired`. The `--json` flag gives the same data as JSON.
+
+After somebody claims the account, LaunchDarkly rejects the pending token with HTTP 401 and the code `pending_account_claimed`. Each command then shows "This account was claimed. Run `ldcli login`." and exits with 1. The CLI removes `pending-account.yml` and does not show the reminder.
+
+If a command fails because no access token is set, and stdin or stdout is not a terminal, the error has one more line: "Not logged in. Run `ldcli signup` to create a pending account an agent can use, or `ldcli login`." For JSON output, this line is the `suggestion` field.
 
 To claim a pending account from the terminal, run these steps. The command uses the access token of the pending account.
 

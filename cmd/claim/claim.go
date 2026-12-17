@@ -21,9 +21,10 @@ import (
 )
 
 const (
-	emailFlag = "email"
-	codeFlag  = "code"
-	linkFlag  = "link"
+	emailFlag  = "email"
+	codeFlag   = "code"
+	linkFlag   = "link"
+	statusFlag = "status"
 )
 
 const long = `Claim the pending account that ldcli signup created.
@@ -47,8 +48,14 @@ If the email address already has a LaunchDarkly account, step 1 sends a
 sign-in email and no code. Then claim the account in your browser.
 
 With --link, the command makes a new claim link for the pending account.
-The old claim link stops working. A claim link expires after 24 hours, or
-at the expiry of the pending account if that is sooner.
+The old claim link stops working. By default, a claim link expires after
+1 hour, and a pending account expires 3 days after LaunchDarkly creates it.
+The server sets these times, and ldcli shows the times that it gets.
+A claim link gives the account to the person who opens it, so do not share it.
+
+With --status, the command shows the state of the pending account:
+pending (with both expiry times), claimed, or expired. The command exits
+with 0 for pending and claimed, and with 1 for expired.
 
 You can also claim the account in your browser with the claim link that
 ldcli signup or ldcli claim --link showed. Then run ldcli login to get a new token. LaunchDarkly
@@ -73,12 +80,14 @@ func newClaimCmd(d signupcmd.Deps) *cobra.Command {
 		Use:   "claim",
 		Example: `  ldcli claim --email dev@example.com
   ldcli claim --email dev@example.com --code 123456
-  ldcli claim --link`,
+  ldcli claim --link
+  ldcli claim --status`,
 	}
 
 	cmd.Flags().String(emailFlag, "", "Your email address. LaunchDarkly sends a six-digit code to it.")
 	cmd.Flags().String(codeFlag, "", "The six-digit code from the email.")
 	cmd.Flags().Bool(linkFlag, false, "Make a new claim link. The old claim link stops working.")
+	cmd.Flags().Bool(statusFlag, false, "Show the state of the pending account: pending, claimed, or expired.")
 
 	return cmd
 }
@@ -90,13 +99,17 @@ func run(d signupcmd.Deps) func(*cobra.Command, []string) error {
 		email = strings.TrimSpace(email)
 		code = strings.TrimSpace(code)
 		link, _ := cmd.Flags().GetBool(linkFlag)
+		status, _ := cmd.Flags().GetBool(statusFlag)
 		outputKind := cliflags.GetOutputKind(cmd)
 		baseURI := viper.GetString(cliflags.BaseURIFlag)
 
+		if status && (link || email != "" || code != "") {
+			return errors.NewError("--status does not use --link, --email, or --code.")
+		}
 		if link && (email != "" || code != "") {
 			return errors.NewError("--link does not use --email or --code.")
 		}
-		if !link && email == "" {
+		if !link && !status && email == "" {
 			return errors.NewError("--email needs a value. To make a new claim link, run `ldcli claim --link`.")
 		}
 		token := viper.GetString(cliflags.AccessTokenFlag)
@@ -104,6 +117,9 @@ func run(d signupcmd.Deps) func(*cobra.Command, []string) error {
 			return signupcmd.NewError(outputKind, "no_access_token",
 				"No access token is set. Run `ldcli signup` to create a pending account, or open the claim link that `ldcli signup` showed.",
 				nil)
+		}
+		if status {
+			return claimStatus(cmd, d, baseURI, token, outputKind)
 		}
 		if link {
 			return newClaimLink(cmd, d, baseURI, token, outputKind)
@@ -179,6 +195,7 @@ func newClaimLink(cmd *cobra.Command, d signupcmd.Deps, baseURI, token, outputKi
 		signupcmd.WriteJSON(cmd, map[string]interface{}{
 			"status":             "claim_link_created",
 			"claimUrl":           res.ClaimURL,
+			"claimUrlWarning":    signupcmd.DoNotShareLink,
 			"claimLinkExpiresAt": res.ClaimLinkExpiresAt,
 			"accountExpiresAt":   res.AccountExpiresAt,
 			"nextCommand":        "ldcli claim --email <address>",
@@ -188,7 +205,7 @@ func newClaimLink(cmd *cobra.Command, d signupcmd.Deps, baseURI, token, outputKi
 
 	w := cmd.OutOrStdout()
 	fmt.Fprintln(w, "LaunchDarkly made a new claim link. The old claim link does not work now.")
-	fmt.Fprintf(w, "Claim link: %s\n", res.ClaimURL)
+	fmt.Fprintf(w, "Claim link: %s %s\n", res.ClaimURL, signupcmd.DoNotShareLink)
 	if line := signupcmd.ClaimLinkExpiryLine(res.ClaimLinkExpiresAt); line != "" {
 		fmt.Fprintln(w, line)
 	}
@@ -222,4 +239,76 @@ func claimLinkError(outputKind string, err error) error {
 	}
 
 	return signupcmd.ClaimError(outputKind, err, "")
+}
+
+// claimStatus shows the state of the pending account. A claimed account is
+// not an error, because the next step is clear: ldcli login. An expired
+// account is an error, so a script can stop.
+func claimStatus(cmd *cobra.Command, d signupcmd.Deps, baseURI, token, outputKind string) error {
+	res, err := d.Client.ClaimStatus(baseURI, token)
+	var apiErr *signup.APIError
+	switch {
+	case stderrors.As(err, &apiErr) && apiErr.Code == signup.CodePendingClaimed:
+		res = signup.ClaimStatus{State: signup.StateClaimed}
+	case stderrors.As(err, &apiErr) && apiErr.StatusCode == http.StatusGone:
+		res = signup.ClaimStatus{State: signup.StateExpired}
+	case stderrors.Is(err, signup.ErrNotAvailable):
+		return signupcmd.NewError(outputKind, "not_available",
+			"This server cannot show the state of a pending account. Run `ldcli claim --link` to see the expiry times.",
+			nil)
+	case err != nil:
+		return signupcmd.ClaimError(outputKind, err, "")
+	}
+
+	switch res.State {
+	case signup.StateClaimed:
+		if d.ClearPendingFor != nil {
+			d.ClearPendingFor(token)
+		}
+		if outputKind == "json" {
+			signupcmd.WriteJSON(cmd, map[string]interface{}{"state": signup.StateClaimed, "nextCommand": "ldcli login"})
+			return nil
+		}
+		fmt.Fprintln(cmd.OutOrStdout(), errors.PendingAccountClaimedMessage)
+		return nil
+
+	case signup.StateExpired:
+		if d.ClearPendingFor != nil {
+			d.ClearPendingFor(token)
+		}
+		return signupcmd.NewError(outputKind, signup.StateExpired,
+			"The pending account expired, and LaunchDarkly deleted it. Run `ldcli signup` to create an account.",
+			map[string]interface{}{"state": signup.StateExpired, "nextCommand": "ldcli signup"})
+	}
+
+	if d.SavePending != nil {
+		// If the record is not written, only the reminder shows the old expiry.
+		_ = d.SavePending(token, res.AccountExpiresAt, res.ClaimLinkExpiresAt)
+	}
+	if outputKind == "json" {
+		out := map[string]interface{}{
+			"state":       res.State,
+			"nextCommand": "ldcli claim --email <address>",
+		}
+		if res.AccountExpiresAt != "" {
+			out["accountExpiresAt"] = res.AccountExpiresAt
+		}
+		if res.ClaimLinkExpiresAt != "" {
+			out["claimLinkExpiresAt"] = res.ClaimLinkExpiresAt
+		}
+		signupcmd.WriteJSON(cmd, out)
+		return nil
+	}
+
+	w := cmd.OutOrStdout()
+	fmt.Fprintf(w, "State: %s\n", res.State)
+	if res.AccountExpiresAt != "" {
+		fmt.Fprintf(w, "Account expires: %s\n", signupcmd.FormatExpiry(res.AccountExpiresAt))
+	}
+	if res.ClaimLinkExpiresAt != "" {
+		fmt.Fprintf(w, "Claim link expires: %s\n", signupcmd.FormatExpiry(res.ClaimLinkExpiresAt))
+	}
+	fmt.Fprintln(w, "To claim the account, run: ldcli claim --email <address>")
+
+	return nil
 }

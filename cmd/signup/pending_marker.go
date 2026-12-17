@@ -1,8 +1,6 @@
 package signup
 
 import (
-	"strings"
-
 	"github.com/launchdarkly/ldcli/internal/pendingaccount"
 )
 
@@ -24,16 +22,12 @@ func PendingNudge(token string) string {
 	if !ok {
 		return ""
 	}
-	line := "run ldcli claim to keep this account"
-	var details []string
+	line := "run ldcli claim to keep this account."
 	if marker.ExpiresAt != "" {
-		details = append(details, "LaunchDarkly deletes it on "+formatExpiry(marker.ExpiresAt))
+		line += " LaunchDarkly deletes it on " + formatExpiry(marker.ExpiresAt) + "."
 	}
 	if marker.ClaimLinkExpiresAt != "" {
-		details = append(details, "the claim link expires "+formatExpiry(marker.ClaimLinkExpiresAt))
-	}
-	if len(details) > 0 {
-		line += " (" + strings.Join(details, ", and ") + ")"
+		line += " The claim link expires " + formatExpiry(marker.ClaimLinkExpiresAt) + " " + DoNotShareLink + "."
 	}
 
 	return line

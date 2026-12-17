@@ -27,7 +27,7 @@ func TestPendingMarker(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 
-	assert.Equal(t, "run ldcli claim to keep this account (LaunchDarkly deletes it on 2026-12-22 10:00 UTC)", PendingNudge("api-pending"))
+	assert.Equal(t, "run ldcli claim to keep this account. LaunchDarkly deletes it on 2026-12-22 10:00 UTC.", PendingNudge("api-pending"))
 	assert.Empty(t, PendingNudge("api-claimed"), "a different token is not a pending token")
 	assert.Empty(t, PendingNudge(""))
 
@@ -43,6 +43,6 @@ func TestPendingNudgeShowsTheClaimLinkExpiry(t *testing.T) {
 	require.NoError(t, SavePendingMarker("api-pending", "2026-12-22T10:00:00Z", "2026-12-18T10:00:00Z"))
 
 	assert.Equal(t,
-		"run ldcli claim to keep this account (LaunchDarkly deletes it on 2026-12-22 10:00 UTC, and the claim link expires 2026-12-18 10:00 UTC)",
+		"run ldcli claim to keep this account. LaunchDarkly deletes it on 2026-12-22 10:00 UTC. The claim link expires 2026-12-18 10:00 UTC (don't share this link).",
 		PendingNudge("api-pending"))
 }

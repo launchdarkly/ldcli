@@ -19,6 +19,7 @@ import (
 	"github.com/launchdarkly/ldcli/internal/analytics"
 	"github.com/launchdarkly/ldcli/internal/errors"
 	"github.com/launchdarkly/ldcli/internal/login"
+	"github.com/launchdarkly/ldcli/internal/pendingaccount"
 	"github.com/launchdarkly/ldcli/internal/signup"
 )
 
@@ -39,6 +40,9 @@ type Deps struct {
 	// the stored token is the token of a pending account.
 	SavePending  func(token, expiresAt, claimLinkExpiresAt string) error
 	ClearPending func()
+	// ClearPendingFor is optional. It removes the record only if it is the
+	// record of the token, for example after the server rejects that token.
+	ClearPendingFor func(token string)
 }
 
 func (d Deps) stdoutIsTerminal() bool {
@@ -71,6 +75,7 @@ func DefaultDeps(trackerFn analytics.TrackerFn, client signup.Client) Deps {
 		WriteToken:       configcmd.WriteAccessToken,
 		SavePending:      SavePendingMarker,
 		ClearPending:     ClearPendingMarker,
+		ClearPendingFor:  pendingaccount.ClearFor,
 	}
 }
 
@@ -165,6 +170,10 @@ func ClientError(outputKind string, err error, newCodeCommand string) error {
 	code := apiErr.Code
 
 	switch {
+	case code == signup.CodePendingClaimed:
+		return NewError(outputKind, code, errors.PendingAccountClaimedMessage,
+			map[string]interface{}{"statusCode": apiErr.StatusCode, "nextCommand": "ldcli login"})
+
 	case signup.IsTrialLimit(code):
 		reason := apiErr.Message
 		if reason == "" {
