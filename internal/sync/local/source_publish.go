@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"syscall"
 
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 	syncadapter "github.com/launchdarkly/ldcli/internal/sync/adapter"
@@ -903,7 +902,7 @@ func (store Store) stageSourceDocument(names []string, original, updated []byte)
 	if err != nil {
 		return stagedFile{}, fmt.Errorf("inspect source file %q: %w", file, err)
 	}
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
+	if hasMultipleHardLinks(path, info) {
 		return stagedFile{}, publicationProblem(file, "source has multiple hard links", "Use a file with one link.", nil)
 	}
 	// A link can point into a vendored or minified tree, so the resolved
