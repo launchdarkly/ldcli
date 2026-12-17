@@ -30,7 +30,7 @@ func TestClaimThroughRoot_ReplacesTokenInConfigFile(t *testing.T) {
 	viper.SetConfigFile(configPath)
 	require.NoError(t, viper.ReadInConfig())
 
-	require.NoError(t, signupcmd.SavePendingMarker("api-pending", "2026-12-22T10:00:00Z"))
+	require.NoError(t, signupcmd.SavePendingMarker("api-pending", "2026-12-22T10:00:00Z", ""))
 	require.NotEmpty(t, signupcmd.PendingNudge("api-pending"))
 
 	client := &signup.MockClient{}

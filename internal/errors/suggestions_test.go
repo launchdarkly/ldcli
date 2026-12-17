@@ -73,3 +73,20 @@ func TestSuggestionForStatus(t *testing.T) {
 		assert.Contains(t, result, "/settings/authorization")
 	})
 }
+
+func TestSuggestionForError(t *testing.T) {
+	t.Run("a pending account restriction names ldcli claim", func(t *testing.T) {
+		result := errors.SuggestionForError(403, "pending_account_restricted", "https://app.launchdarkly.com")
+
+		assert.Equal(t, errors.PendingAccountRestrictedSuggestion, result)
+		assert.Contains(t, result, "ldcli claim --email <address>")
+		assert.Contains(t, result, "ldcli claim --link")
+		assert.NotContains(t, result, "custom role")
+	})
+
+	t.Run("another 403 gets the status suggestion", func(t *testing.T) {
+		result := errors.SuggestionForError(403, "forbidden", "https://app.launchdarkly.com")
+
+		assert.Equal(t, errors.SuggestionForStatus(403, "https://app.launchdarkly.com"), result)
+	})
+}

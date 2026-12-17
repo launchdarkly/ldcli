@@ -27,7 +27,7 @@ func runForReminder(t *testing.T, stdoutTTY, stderrTTY bool, args ...string) str
 	t.Setenv("LD_ACCESS_TOKEN", "")
 	t.Setenv("LD_OUTPUT", "")
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	require.NoError(t, signupcmd.SavePendingMarker("api-pending", "2026-12-22T10:00:00Z"))
+	require.NoError(t, signupcmd.SavePendingMarker("api-pending", "2026-12-22T10:00:00Z", ""))
 
 	rootCmd, err := cmd.NewRootCommand(
 		config.NewService(&resources.MockClient{}),
@@ -107,7 +107,7 @@ func runWithConfigFile(t *testing.T, args ...string) (stderr string, dir string)
 	t.Setenv("XDG_CONFIG_HOME", dir)
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "ldcli"), 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "ldcli", "config.yml"), []byte("access-token: api-pending\n"), 0o600))
-	require.NoError(t, signupcmd.SavePendingMarker("api-pending", "2026-12-22T10:00:00Z"))
+	require.NoError(t, signupcmd.SavePendingMarker("api-pending", "2026-12-22T10:00:00Z", ""))
 
 	rootCmd, err := cmd.NewRootCommand(
 		config.NewService(&resources.MockClient{}),

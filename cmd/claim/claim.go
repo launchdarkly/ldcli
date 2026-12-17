@@ -3,7 +3,9 @@
 package claim
 
 import (
+	stderrors "errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 
@@ -21,6 +23,7 @@ import (
 const (
 	emailFlag = "email"
 	codeFlag  = "code"
+	linkFlag  = "link"
 )
 
 const long = `Claim the pending account that ldcli signup created.
@@ -43,8 +46,12 @@ If stdin is a terminal, step 1 asks for the code and then does step 2.
 If the email address already has a LaunchDarkly account, step 1 sends a
 sign-in email and no code. Then claim the account in your browser.
 
+With --link, the command makes a new claim link for the pending account.
+The old claim link stops working. A claim link expires after 24 hours, or
+at the expiry of the pending account if that is sooner.
+
 You can also claim the account in your browser with the claim link that
-ldcli signup showed. Then run ldcli login to get a new token. LaunchDarkly
+ldcli signup or ldcli claim --link showed. Then run ldcli login to get a new token. LaunchDarkly
 rejects the old token after the claim, so ldcli login replaces it.`
 
 func NewClaimCmd(analyticsTrackerFn analytics.TrackerFn, client signup.Client) *cobra.Command {
@@ -65,12 +72,13 @@ func newClaimCmd(d signupcmd.Deps) *cobra.Command {
 		Short: "Claim a pending LaunchDarkly account",
 		Use:   "claim",
 		Example: `  ldcli claim --email dev@example.com
-  ldcli claim --email dev@example.com --code 123456`,
+  ldcli claim --email dev@example.com --code 123456
+  ldcli claim --link`,
 	}
 
 	cmd.Flags().String(emailFlag, "", "Your email address. LaunchDarkly sends a six-digit code to it.")
 	cmd.Flags().String(codeFlag, "", "The six-digit code from the email.")
-	_ = cmd.MarkFlagRequired(emailFlag)
+	cmd.Flags().Bool(linkFlag, false, "Make a new claim link. The old claim link stops working.")
 
 	return cmd
 }
@@ -81,17 +89,24 @@ func run(d signupcmd.Deps) func(*cobra.Command, []string) error {
 		code, _ := cmd.Flags().GetString(codeFlag)
 		email = strings.TrimSpace(email)
 		code = strings.TrimSpace(code)
+		link, _ := cmd.Flags().GetBool(linkFlag)
 		outputKind := cliflags.GetOutputKind(cmd)
 		baseURI := viper.GetString(cliflags.BaseURIFlag)
 
-		if email == "" {
-			return errors.NewError("--email needs a value.")
+		if link && (email != "" || code != "") {
+			return errors.NewError("--link does not use --email or --code.")
+		}
+		if !link && email == "" {
+			return errors.NewError("--email needs a value. To make a new claim link, run `ldcli claim --link`.")
 		}
 		token := viper.GetString(cliflags.AccessTokenFlag)
 		if token == "" {
 			return signupcmd.NewError(outputKind, "no_access_token",
 				"No access token is set. Run `ldcli signup` to create a pending account, or open the claim link that `ldcli signup` showed.",
 				nil)
+		}
+		if link {
+			return newClaimLink(cmd, d, baseURI, token, outputKind)
 		}
 
 		if code == "" {
@@ -146,4 +161,65 @@ func writeCodeSent(cmd *cobra.Command, email, outputKind string) error {
 	fmt.Fprintln(cmd.OutOrStdout(), signupcmd.NoCodeNote)
 
 	return nil
+}
+
+// newClaimLink makes a new claim link and shows it with both expiries. It
+// also keeps the new expiry for the reminder that other commands show.
+func newClaimLink(cmd *cobra.Command, d signupcmd.Deps, baseURI, token, outputKind string) error {
+	res, err := d.Client.NewClaimLink(baseURI, token)
+	if err != nil {
+		return claimLinkError(outputKind, err)
+	}
+	if d.SavePending != nil {
+		// If the record is not written, only the reminder shows the old expiry.
+		_ = d.SavePending(token, res.AccountExpiresAt, res.ClaimLinkExpiresAt)
+	}
+
+	if outputKind == "json" {
+		signupcmd.WriteJSON(cmd, map[string]interface{}{
+			"status":             "claim_link_created",
+			"claimUrl":           res.ClaimURL,
+			"claimLinkExpiresAt": res.ClaimLinkExpiresAt,
+			"accountExpiresAt":   res.AccountExpiresAt,
+			"nextCommand":        "ldcli claim --email <address>",
+		})
+		return nil
+	}
+
+	w := cmd.OutOrStdout()
+	fmt.Fprintln(w, "LaunchDarkly made a new claim link. The old claim link does not work now.")
+	fmt.Fprintf(w, "Claim link: %s\n", res.ClaimURL)
+	if line := signupcmd.ClaimLinkExpiryLine(res.ClaimLinkExpiresAt); line != "" {
+		fmt.Fprintln(w, line)
+	}
+	if res.AccountExpiresAt != "" {
+		fmt.Fprintf(w, "Account expires: %s\n", signupcmd.FormatExpiry(res.AccountExpiresAt))
+	}
+	fmt.Fprintln(w, "To claim the account, open the claim link or run: ldcli claim --email <address>")
+
+	return nil
+}
+
+// claimLinkError gives the next step for an error of the claim-link route.
+// It has no email address, so its 429 and 404 messages differ from the claim messages.
+func claimLinkError(outputKind string, err error) error {
+	if stderrors.Is(err, signup.ErrNotAvailable) {
+		return signupcmd.NewError(outputKind, "not_available",
+			"This server cannot make a new claim link. Open the claim link that `ldcli signup` showed.",
+			nil)
+	}
+	var apiErr *signup.APIError
+	if stderrors.As(err, &apiErr) && apiErr.StatusCode == http.StatusTooManyRequests {
+		message := "LaunchDarkly got too many requests for claim links for this account."
+		extra := map[string]interface{}{"statusCode": apiErr.StatusCode}
+		if apiErr.RetryAfter != "" {
+			message += fmt.Sprintf(" Try again in %s seconds.", apiErr.RetryAfter)
+			extra["retryAfter"] = apiErr.RetryAfter
+		} else {
+			message += " Try again later."
+		}
+		return signupcmd.NewError(outputKind, signup.CodeRateLimited, message, extra)
+	}
+
+	return signupcmd.ClaimError(outputKind, err, "")
 }

@@ -38,3 +38,9 @@ func (c *MockClient) ClaimVerify(baseURI, accessToken string, input ClaimVerifyI
 
 	return args.Get(0).(Account), args.Error(1)
 }
+
+func (c *MockClient) NewClaimLink(baseURI, accessToken string) (ClaimLink, error) {
+	args := c.Called(baseURI, accessToken)
+
+	return args.Get(0).(ClaimLink), args.Error(1)
+}

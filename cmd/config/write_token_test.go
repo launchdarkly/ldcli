@@ -66,7 +66,7 @@ func TestWriteAccessToken(t *testing.T) {
 				require.NoError(t, viper.ReadInConfig())
 			}
 			viper.Set(cliflags.BaseURIFlag, tt.baseURI)
-			require.NoError(t, pendingaccount.Save("api-old", "2026-12-22T10:00:00Z"))
+			require.NoError(t, pendingaccount.Save("api-old", "2026-12-22T10:00:00Z", ""))
 
 			require.NoError(t, WriteAccessToken("api-new"))
 

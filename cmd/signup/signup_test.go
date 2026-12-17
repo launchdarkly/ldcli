@@ -71,8 +71,11 @@ func (h *harness) run(t *testing.T, args ...string) result {
 		StdoutIsTerminal: func() bool { return h.stdoutTerminal },
 		DeviceName:       func() string { return "laptop" },
 		WriteToken:       func(token string) error { h.token = token; return nil },
-		SavePending:      func(token, expiresAt string) error { h.saved = append(h.saved, token+" "+expiresAt); return nil },
-		ClearPending:     func() { h.cleared++ },
+		SavePending: func(token, expiresAt, claimLinkExpiresAt string) error {
+			h.saved = append(h.saved, strings.TrimSpace(token+" "+expiresAt+" "+claimLinkExpiresAt))
+			return nil
+		},
+		ClearPending: func() { h.cleared++ },
 	})
 	var stdout, stderr bytes.Buffer
 	cmd.SetOut(&stdout)
@@ -155,7 +158,7 @@ func TestSignupPending(t *testing.T) {
 		assert.Contains(t, r.stdout, "Environments: test, production")
 		assert.Contains(t, r.stdout, "SDK key (test environment): sdk-123")
 		assert.Contains(t, r.stdout, "Claim link: https://app.example.com/claim/tok")
-		assert.Contains(t, r.stdout, "Expires: 2026-12-22 10:00 UTC")
+		assert.Contains(t, r.stdout, "Account expires: 2026-12-22 10:00 UTC")
 		assert.Contains(t, r.stdout, "LaunchDarkly deletes this account on 2026-12-22 10:00 UTC unless somebody claims it.")
 		assert.Contains(t, r.stdout, "default values in your code")
 		assert.Contains(t, r.stdout, "ldcli claim --email <address>")
@@ -197,7 +200,7 @@ func TestSignupPending(t *testing.T) {
 		r := h.run(t)
 
 		require.NoError(t, r.err)
-		assert.Contains(t, r.stdout, "Expires: in 7 days")
+		assert.Contains(t, r.stdout, "Account expires: in 7 days")
 	})
 
 	t.Run("opens the browser when the server returns 404", func(t *testing.T) {
@@ -891,4 +894,74 @@ func TestReadLineDoesNotReadPastTheLine(t *testing.T) {
 
 	assert.Equal(t, "first", first)
 	assert.Equal(t, "second", second)
+}
+
+func TestSignupPendingClaimLinkExpiry(t *testing.T) {
+	withLink := pendingAccount
+	withLink.ClaimLinkExpiresAt = "2026-12-18T10:00:00Z"
+
+	t.Run("shows both expiries if the server sends the claim link expiry", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("CreatePending", baseURI, mock.Anything).Return(withLink, nil).Once()
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stdout, "The claim link expires 2026-12-18 10:00 UTC. Run `ldcli claim --link` for a new one.")
+		assert.Contains(t, r.stdout, "Account expires: 2026-12-22 10:00 UTC")
+		assert.Equal(t, []string{"api-pending 2026-12-22T10:00:00Z 2026-12-18T10:00:00Z"}, h.saved)
+	})
+
+	t.Run("writes the claim link expiry in JSON", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("CreatePending", baseURI, mock.Anything).Return(withLink, nil).Once()
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(r.stdout), &out))
+		assert.Equal(t, "2026-12-18T10:00:00Z", out["claimLinkExpiresAt"])
+		assert.Equal(t, "2026-12-22T10:00:00Z", out["expiresAt"])
+		assert.Equal(t, "ldcli claim --link", out["newClaimLinkCommand"])
+	})
+
+	t.Run("an older server sends no claim link expiry", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("CreatePending", baseURI, mock.Anything).Return(pendingAccount, nil).Once()
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(r.stdout), &out))
+		assert.NotContains(t, out, "claimLinkExpiresAt")
+		assert.NotContains(t, out, "newClaimLinkCommand")
+	})
+
+	t.Run("an older server: no claim link line in plaintext", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("CreatePending", baseURI, mock.Anything).Return(pendingAccount, nil).Once()
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		assert.NotContains(t, r.stdout, "The claim link expires")
+		assert.Contains(t, r.stdout, "Account expires: 2026-12-22 10:00 UTC")
+	})
+
+	t.Run("Enter at the prompt shows the claim link expiry again", func(t *testing.T) {
+		h := newHarness(t)
+		h.terminal = true
+		h.stdoutTerminal = true
+		h.stdin = "\n"
+		h.client.On("CreatePending", baseURI, mock.Anything).Return(withLink, nil).Once()
+
+		r := h.run(t)
+
+		require.NoError(t, r.err)
+		assert.Equal(t, 2, strings.Count(r.stdout, "The claim link expires 2026-12-18 10:00 UTC."))
+	})
 }

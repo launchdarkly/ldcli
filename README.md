@@ -143,6 +143,10 @@ While the access token is the token of a pending account, other commands show `r
 
 LaunchDarkly deletes a pending account at the expiry date, 7 days after creation, unless somebody claims it. Then the SDK key stops working, and your app gets the default values in your code.
 
+The claim link expires after 24 hours, or at the expiry date of the account if that is sooner. If the server sends the claim link expiry, `signup` shows it: "The claim link expires <time>. Run `ldcli claim --link` for a new one." To get a new claim link, run `ldcli claim --link`. The old claim link stops working. The reminder on stderr also shows the claim link expiry when the CLI knows it.
+
+The access token of a pending account works only for the flags, environments, segments and SDK keys of the default project. `ldcli setup` uses these. Other requests, for example new tokens, members, webhooks, integrations and account settings, get HTTP 403 with the code `pending_account_restricted`. The command then shows the message of the server and a suggestion to run `ldcli claim`, and exits with a non-zero status. To use these features, claim the account.
+
 To claim a pending account from the terminal, run these steps. The command uses the access token of the pending account.
 
 ```sh-session

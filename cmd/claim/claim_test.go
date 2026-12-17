@@ -31,6 +31,7 @@ type harness struct {
 	terminal bool
 	output   string
 	setToken string
+	saved    []string
 }
 
 type result struct {
@@ -68,6 +69,10 @@ func (h *harness) run(t *testing.T, args ...string) result {
 		StdinIsTerminal: func() bool { return h.terminal },
 		DeviceName:      func() string { return "laptop" },
 		WriteToken:      func(token string) error { h.token = token; return nil },
+		SavePending: func(token, expiresAt, claimLinkExpiresAt string) error {
+			h.saved = append(h.saved, token+" "+expiresAt+" "+claimLinkExpiresAt)
+			return nil
+		},
 	})
 	var stdout, stderr bytes.Buffer
 	cmd.SetOut(&stdout)
@@ -129,7 +134,7 @@ func TestClaimNeedsEmail(t *testing.T) {
 
 	r := h.run(t)
 
-	assert.ErrorContains(t, r.err, `required flag(s) "email" not set`)
+	assert.EqualError(t, r.err, "--email needs a value. To make a new claim link, run `ldcli claim --link`.")
 }
 
 func TestClaimNeedsToken(t *testing.T) {
@@ -401,4 +406,100 @@ func TestClaimServerShapes(t *testing.T) {
 		assert.Contains(t, out["message"], "ldcli config --unset access-token")
 		assert.Contains(t, out["message"], "ldcli login")
 	})
+}
+
+var newLink = signup.ClaimLink{
+	ClaimURL:           "https://app.example.com/claim/new",
+	ClaimLinkExpiresAt: "2026-12-18T10:00:00Z",
+	AccountExpiresAt:   "2026-12-22T10:00:00Z",
+}
+
+func TestClaimLink(t *testing.T) {
+	t.Run("shows the new claim link and both expiries", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("NewClaimLink", baseURI, pendingToken).Return(newLink, nil).Once()
+
+		r := h.run(t, "--link")
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stdout, "LaunchDarkly made a new claim link. The old claim link does not work now.")
+		assert.Contains(t, r.stdout, "Claim link: https://app.example.com/claim/new")
+		assert.Contains(t, r.stdout, "The claim link expires 2026-12-18 10:00 UTC. Run `ldcli claim --link` for a new one.")
+		assert.Contains(t, r.stdout, "Account expires: 2026-12-22 10:00 UTC")
+		assert.Equal(t, []string{"api-pending 2026-12-22T10:00:00Z 2026-12-18T10:00:00Z"}, h.saved)
+		h.client.AssertNotCalled(t, "ClaimStart", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("writes JSON", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("NewClaimLink", baseURI, pendingToken).Return(newLink, nil).Once()
+
+		r := h.run(t, "--link")
+
+		require.NoError(t, r.err)
+		assert.JSONEq(t, `{"status":"claim_link_created","claimUrl":"https://app.example.com/claim/new",
+			"claimLinkExpiresAt":"2026-12-18T10:00:00Z","accountExpiresAt":"2026-12-22T10:00:00Z",
+			"nextCommand":"ldcli claim --email <address>"}`, r.stdout)
+	})
+
+	t.Run("does not take --email or --code", func(t *testing.T) {
+		h := newHarness(t)
+
+		r := h.run(t, "--link", "--email", email)
+
+		assert.EqualError(t, r.err, "--link does not use --email or --code.")
+	})
+
+	t.Run("needs a token", func(t *testing.T) {
+		h := newHarness(t)
+		h.setToken = ""
+
+		r := h.run(t, "--link")
+
+		assert.ErrorContains(t, r.err, "No access token is set.")
+	})
+
+	errorTests := map[string]struct {
+		err      error
+		code     string
+		contains string
+	}{
+		"401": {
+			err:  &signup.APIError{StatusCode: 401, Code: "unauthorized", Message: "Invalid token"},
+			code: signup.CodeUnauthorized, contains: "LaunchDarkly did not accept the access token.",
+		},
+		"409 already_claimed": {
+			err:  &signup.APIError{StatusCode: 409, Code: signup.CodeAlreadyClaimed, Message: "Already claimed"},
+			code: signup.CodeAlreadyClaimed, contains: "Somebody claimed this account already.",
+		},
+		"410 expired": {
+			err:  &signup.APIError{StatusCode: 410, Code: signup.CodeExpired, Message: "Expired"},
+			code: signup.CodePendingExpired, contains: "The pending account expired.",
+		},
+		"429 with Retry-After": {
+			err:  &signup.APIError{StatusCode: 429, Code: signup.CodeRateLimited, RetryAfter: "30"},
+			code: signup.CodeRateLimited, contains: "LaunchDarkly got too many requests for claim links for this account. Try again in 30 seconds.",
+		},
+		"404 from an older server": {
+			err:  signup.ErrNotAvailable,
+			code: "not_available", contains: "This server cannot make a new claim link.",
+		},
+	}
+	for name, tt := range errorTests {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.output = "json"
+			h.client.On("NewClaimLink", baseURI, pendingToken).Return(signup.ClaimLink{}, tt.err).Once()
+
+			r := h.run(t, "--link")
+
+			require.Error(t, r.err)
+			var out map[string]interface{}
+			require.NoError(t, json.Unmarshal([]byte(r.err.Error()), &out))
+			assert.Equal(t, tt.code, out["code"])
+			assert.Contains(t, out["message"], tt.contains)
+			assert.Empty(t, h.saved)
+		})
+	}
 }

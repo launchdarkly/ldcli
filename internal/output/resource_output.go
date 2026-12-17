@@ -197,6 +197,10 @@ func CmdOutputError(outputKind string, err error) string {
 
 	var r resource
 	_ = json.Unmarshal([]byte(output), &r)
+	if r != nil && r["code"] == errs.CodePendingAccountRestricted {
+		// The generic 403 next step does not apply to a pending account.
+		r["suggestion"] = errs.PendingAccountRestrictedSuggestion
+	}
 
 	if outputKind == "json" {
 		// convert to a well-formatted output

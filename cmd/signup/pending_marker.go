@@ -1,10 +1,15 @@
 package signup
 
-import "github.com/launchdarkly/ldcli/internal/pendingaccount"
+import (
+	"strings"
+
+	"github.com/launchdarkly/ldcli/internal/pendingaccount"
+)
 
 // SavePendingMarker records that token is the token of a pending account.
-func SavePendingMarker(token, expiresAt string) error {
-	return pendingaccount.Save(token, expiresAt)
+// claimLinkExpiresAt can be empty.
+func SavePendingMarker(token, expiresAt, claimLinkExpiresAt string) error {
+	return pendingaccount.Save(token, expiresAt, claimLinkExpiresAt)
 }
 
 // ClearPendingMarker removes the record of a pending account, if there is one.
@@ -20,8 +25,15 @@ func PendingNudge(token string) string {
 		return ""
 	}
 	line := "run ldcli claim to keep this account"
+	var details []string
 	if marker.ExpiresAt != "" {
-		line += " (LaunchDarkly deletes it on " + formatExpiry(marker.ExpiresAt) + ")"
+		details = append(details, "LaunchDarkly deletes it on "+formatExpiry(marker.ExpiresAt))
+	}
+	if marker.ClaimLinkExpiresAt != "" {
+		details = append(details, "the claim link expires "+formatExpiry(marker.ClaimLinkExpiresAt))
+	}
+	if len(details) > 0 {
+		line += " (" + strings.Join(details, ", and ") + ")"
 	}
 
 	return line

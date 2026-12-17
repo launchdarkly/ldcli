@@ -25,6 +25,8 @@ const pendingMarkerFile = "pending-account.yml"
 type Marker struct {
 	TokenSHA256 string `yaml:"token-sha256"`
 	ExpiresAt   string `yaml:"expires-at,omitempty"`
+	// ClaimLinkExpiresAt is the expiry of the newest claim link, if the server sent it.
+	ClaimLinkExpiresAt string `yaml:"claim-link-expires-at,omitempty"`
 }
 
 func pendingMarkerPath() string {
@@ -42,8 +44,13 @@ func tokenFingerprint(token string) string {
 }
 
 // Save records that token is the token of a pending account.
-func Save(token, expiresAt string) error {
-	data, err := yaml.Marshal(Marker{TokenSHA256: tokenFingerprint(token), ExpiresAt: expiresAt})
+// claimLinkExpiresAt can be empty.
+func Save(token, expiresAt, claimLinkExpiresAt string) error {
+	data, err := yaml.Marshal(Marker{
+		TokenSHA256:        tokenFingerprint(token),
+		ExpiresAt:          expiresAt,
+		ClaimLinkExpiresAt: claimLinkExpiresAt,
+	})
 	if err != nil {
 		return err
 	}

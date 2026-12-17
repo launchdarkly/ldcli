@@ -393,3 +393,63 @@ func TestIsTrialLimit(t *testing.T) {
 	assert.False(t, signup.IsTrialLimit("forbidden"))
 	assert.False(t, signup.IsTrialLimit(""))
 }
+
+func TestNewClaimLink(t *testing.T) {
+	t.Run("returns the new claim link and both expiries", func(t *testing.T) {
+		server, got := newServer(t, http.StatusOK, `{"claimUrl":"https://app.example.com/claim/new","claimLinkExpiresAt":"2026-12-18T10:00:00Z","accountExpiresAt":"2026-12-22T10:00:00Z"}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		res, err := c.NewClaimLink(server.URL, "api-pending")
+
+		require.NoError(t, err)
+		assert.Equal(t, "/internal/account/cli-pending/claim-link", got.path)
+		assert.Equal(t, "api-pending", got.auth)
+		assert.Equal(t, signup.ClaimLink{ClaimURL: "https://app.example.com/claim/new", ClaimLinkExpiresAt: "2026-12-18T10:00:00Z", AccountExpiresAt: "2026-12-22T10:00:00Z"}, res)
+	})
+
+	t.Run("returns the APIError of the server", func(t *testing.T) {
+		tests := map[string]struct {
+			status int
+			body   string
+			code   string
+		}{
+			"401":            {http.StatusUnauthorized, `{"code":"unauthorized","message":"Invalid token"}`, "unauthorized"},
+			"409 claimed":    {http.StatusConflict, `{"code":"already_claimed","message":"Already claimed"}`, signup.CodeAlreadyClaimed},
+			"410 expired":    {http.StatusGone, `{"code":"expired","message":"Expired"}`, signup.CodeExpired},
+			"429 rate limit": {http.StatusTooManyRequests, `{"code":"rate_limited","message":"Too many requests"}`, signup.CodeRateLimited},
+		}
+		for name, tt := range tests {
+			t.Run(name, func(t *testing.T) {
+				server, _ := newServer(t, tt.status, tt.body)
+				c := signup.NewClient(resources.NewClient("test"))
+
+				_, err := c.NewClaimLink(server.URL, "api-pending")
+
+				var apiErr *signup.APIError
+				require.ErrorAs(t, err, &apiErr)
+				assert.Equal(t, tt.status, apiErr.StatusCode)
+				assert.Equal(t, tt.code, apiErr.Code)
+			})
+		}
+	})
+
+	t.Run("returns ErrNotAvailable for a 404 from an older server", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusNotFound, ``)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		_, err := c.NewClaimLink(server.URL, "api-pending")
+
+		assert.ErrorIs(t, err, signup.ErrNotAvailable)
+	})
+}
+
+func TestCreatePendingReadsTheClaimLinkExpiry(t *testing.T) {
+	server, _ := newServer(t, http.StatusCreated, `{"accessToken":"api-pending","claimUrl":"https://app.example.com/claim/tok","expiresAt":"2026-12-22T10:00:00Z","claimLinkExpiresAt":"2026-12-18T10:00:00Z"}`)
+	c := signup.NewClient(resources.NewClient("test"))
+
+	res, err := c.CreatePending(server.URL, signup.PendingInput{DeviceName: "laptop"})
+
+	require.NoError(t, err)
+	assert.Equal(t, "2026-12-18T10:00:00Z", res.ClaimLinkExpiresAt)
+	assert.Equal(t, "2026-12-22T10:00:00Z", res.ExpiresAt)
+}

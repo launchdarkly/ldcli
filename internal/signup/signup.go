@@ -23,6 +23,8 @@ const (
 	PendingPath     = "/internal/account/cli-pending"
 	ClaimStartPath  = "/internal/account/cli-claim"
 	ClaimVerifyPath = "/internal/account/cli-claim/verify"
+	// ClaimLinkPath makes a new claim link for a pending account (decision 13).
+	ClaimLinkPath = "/internal/account/cli-pending/claim-link"
 )
 
 // Values of the outcome field in a 2xx response of the verify route.
@@ -57,6 +59,9 @@ const (
 	CodeRateLimited = "rate_limited"
 	// CodeAlreadyClaimed means that somebody claimed the pending account already.
 	CodeAlreadyClaimed = "already_claimed"
+	// CodeExpired (410) is the code of the claim-link route for an expired
+	// pending account. The claim routes send CodePendingExpired.
+	CodeExpired = "expired"
 	// CodePendingExpired (410) means that the pending account expired.
 	CodePendingExpired = "pending_account_expired"
 	// CodeUnauthorized (401) means that the token is not the token of a pending account.
@@ -129,10 +134,21 @@ type PendingAccount struct {
 	SDKKey   string `json:"sdkKey"`
 	ClaimURL string `json:"claimUrl"`
 	// ExpiresAt is an RFC 3339 time. LaunchDarkly deletes the account then unless somebody claims it.
-	ExpiresAt    string        `json:"expiresAt"`
-	AccountID    string        `json:"accountId"`
-	ProjectKey   string        `json:"projectKey"`
-	Environments []Environment `json:"environments"`
+	ExpiresAt string `json:"expiresAt"`
+	// ClaimLinkExpiresAt is an RFC 3339 time. The claim link stops working
+	// then. Older servers do not send it, and then it is empty.
+	ClaimLinkExpiresAt string        `json:"claimLinkExpiresAt,omitempty"`
+	AccountID          string        `json:"accountId"`
+	ProjectKey         string        `json:"projectKey"`
+	Environments       []Environment `json:"environments"`
+}
+
+// ClaimLink is a new claim link for a pending account.
+type ClaimLink struct {
+	ClaimURL string `json:"claimUrl"`
+	// ClaimLinkExpiresAt and AccountExpiresAt are RFC 3339 times.
+	ClaimLinkExpiresAt string `json:"claimLinkExpiresAt"`
+	AccountExpiresAt   string `json:"accountExpiresAt"`
 }
 
 // ClaimStartInput is the body of the claim start request.
@@ -185,6 +201,9 @@ type Client interface {
 	// ClaimVerify sends the code. If the code is correct, the person with the
 	// email address owns the account, and the server returns a new access token.
 	ClaimVerify(baseURI, accessToken string, input ClaimVerifyInput) (Account, error)
+	// NewClaimLink makes a new claim link for the pending account of the
+	// access token. The server stops the old claim link.
+	NewClaimLink(baseURI, accessToken string) (ClaimLink, error)
 }
 
 type client struct {
@@ -310,6 +329,23 @@ func (c client) postWithToken(baseURI, path, accessToken string, input interface
 	}
 
 	return body, nil
+}
+
+func (c client) NewClaimLink(baseURI, accessToken string) (ClaimLink, error) {
+	body, err := c.postWithToken(baseURI, ClaimLinkPath, accessToken, struct{}{})
+	if err != nil {
+		return ClaimLink{}, err
+	}
+
+	var res ClaimLink
+	if err := json.Unmarshal(body, &res); err != nil {
+		return ClaimLink{}, fmt.Errorf("could not read the claim link response: %w", err)
+	}
+	if res.ClaimURL == "" {
+		return ClaimLink{}, stderrors.New("the claim link response has no claim URL")
+	}
+
+	return res, nil
 }
 
 // toAPIError reads the JSON error that resources.ResourcesClient returns for a

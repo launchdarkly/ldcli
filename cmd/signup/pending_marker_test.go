@@ -18,7 +18,7 @@ func TestPendingMarker(t *testing.T) {
 
 	assert.Empty(t, PendingNudge("api-pending"))
 
-	require.NoError(t, SavePendingMarker("api-pending", "2026-12-22T10:00:00Z"))
+	require.NoError(t, SavePendingMarker("api-pending", "2026-12-22T10:00:00Z", ""))
 
 	data, err := os.ReadFile(filepath.Join(dir, "ldcli", "pending-account.yml"))
 	require.NoError(t, err)
@@ -33,4 +33,16 @@ func TestPendingMarker(t *testing.T) {
 
 	ClearPendingMarker()
 	assert.Empty(t, PendingNudge("api-pending"))
+}
+
+func TestPendingNudgeShowsTheClaimLinkExpiry(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	require.NoError(t, SavePendingMarker("api-pending", "2026-12-22T10:00:00Z", "2026-12-18T10:00:00Z"))
+
+	assert.Equal(t,
+		"run ldcli claim to keep this account (LaunchDarkly deletes it on 2026-12-22 10:00 UTC, and the claim link expires 2026-12-18 10:00 UTC)",
+		PendingNudge("api-pending"))
 }

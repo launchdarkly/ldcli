@@ -122,6 +122,12 @@ func checkStoredToken(cmd *cobra.Command, client resources.Client) error {
 		return tokenSetError(cmd, "Your access token is already set, and LaunchDarkly accepts it. "+
 			"To replace it, run `ldcli config --unset access-token`, then run `ldcli login`.")
 	}
+	if errorCode(err) == errors.CodePendingAccountRestricted {
+		// The restricted token of a pending account still works.
+		return tokenSetError(cmd, "Your access token is the token of a pending account, and LaunchDarkly accepts it. "+
+			"To claim the account, run `ldcli claim --email <address>`. "+
+			"To use another account, run `ldcli config --unset access-token`, then run `ldcli login`.")
+	}
 	if statusCode(err) != http.StatusUnauthorized {
 		return tokenSetError(cmd, "Your access token is already set, and login cannot find if LaunchDarkly accepts it. "+
 			"To replace it, run `ldcli config --unset access-token`, then run `ldcli login`.")
@@ -145,6 +151,18 @@ func tokenSetError(cmd *cobra.Command, message string) error {
 	})
 
 	return errors.NewError(string(out))
+}
+
+// errorCode returns the code of an error from resources.Client, or "".
+func errorCode(err error) string {
+	var body struct {
+		Code string `json:"code"`
+	}
+	if json.Unmarshal([]byte(err.Error()), &body) != nil {
+		return ""
+	}
+
+	return body.Code
 }
 
 // statusCode returns the HTTP status of an error from resources.Client, or 0.

@@ -133,6 +133,12 @@ func TestLoginWithStoredToken(t *testing.T) {
 			checkErr:  errors.New(`{"code":"unauthorized","message":"Invalid key","statusCode":401}`),
 			wantLogin: true,
 		},
+		"the token is the restricted token of a pending account": {
+			checkErr: errors.New(`{"code":"pending_account_restricted","message":"Claim this account to use this feature: run ldcli claim.","statusCode":403}`),
+			wantErr: "Your access token is the token of a pending account, and LaunchDarkly accepts it. " +
+				"To claim the account, run `ldcli claim --email <address>`. " +
+				"To use another account, run `ldcli config --unset access-token`, then run `ldcli login`.",
+		},
 		"the check fails for another reason": {
 			checkErr: errors.New(`{"code":"internal_server_error","message":"Internal Server Error","statusCode":500}`),
 			wantErr: "Your access token is already set, and login cannot find if LaunchDarkly accepts it. " +

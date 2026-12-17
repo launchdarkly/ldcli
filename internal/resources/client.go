@@ -128,7 +128,8 @@ func (c ResourcesClient) MakeRequestWithHeaders(
 				errMap["statusCode"] = res.StatusCode
 			}
 		}
-		if suggestion := errors.SuggestionForStatus(res.StatusCode, baseURI); suggestion != "" {
+		code, _ := errMap["code"].(string)
+		if suggestion := errors.SuggestionForError(res.StatusCode, code, baseURI); suggestion != "" {
 			errMap["suggestion"] = suggestion
 		}
 		addRetryAfter(errMap, res)

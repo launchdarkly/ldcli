@@ -15,6 +15,27 @@ var suggestions = map[int]string{
 		"rate limit allocation.",
 }
 
+// CodePendingAccountRestricted is the 403 code for a request that the access
+// token of a pending account cannot make. The token works only for the
+// default project until somebody claims the account.
+const CodePendingAccountRestricted = "pending_account_restricted"
+
+// PendingAccountRestrictedSuggestion is the next step for CodePendingAccountRestricted.
+const PendingAccountRestrictedSuggestion = "This is the access token of a pending account. " +
+	"It works only for the flags, environments, segments and SDK keys of the default project. " +
+	"To use this feature, claim the account: run `ldcli claim --email <address>`. " +
+	"For a new claim link, run `ldcli claim --link`."
+
+// SuggestionForError returns the next step for an error response. A known
+// error code has its own next step. Other errors get the next step for the status.
+func SuggestionForError(statusCode int, code, baseURI string) string {
+	if code == CodePendingAccountRestricted {
+		return PendingAccountRestrictedSuggestion
+	}
+
+	return SuggestionForStatus(statusCode, baseURI)
+}
+
 func SuggestionForStatus(statusCode int, baseURI string) string {
 	s, ok := suggestions[statusCode]
 	if !ok {

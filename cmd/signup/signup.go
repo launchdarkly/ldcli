@@ -32,10 +32,16 @@ const long = `Create a new LaunchDarkly account.
 
 With no flags, the command creates a pending account with no email address.
 It writes an access token to the configuration file and shows an SDK key,
-a claim link and an expiry date. LaunchDarkly deletes a pending account at
+a claim link and an expiry date. If the server sends it, the command also
+shows when the claim link expires, which is sooner. Run ldcli claim --link
+for a new claim link. LaunchDarkly deletes a pending account at
 the expiry date unless somebody claims it. Then the SDK key stops working
 and your app gets the default values in your code. To claim the account,
 open the claim link or run ldcli claim --email <address>.
+
+The access token of a pending account works only for the flags,
+environments, segments and SDK keys of the default project. Other requests
+get an error that tells you to claim the account.
 
 If stdin and stdout are terminals and the output is not JSON, the command
 then asks for an email address to claim the account now. It asks for the
@@ -160,7 +166,7 @@ func createPending(cmd *cobra.Command, d Deps, outputKind string) error {
 			"LaunchDarkly created a pending account, but the command could not write the access token: %v. To claim the account, open %s",
 			err, pending.ClaimURL))
 	}
-	d.savePending(pending.AccessToken, pending.ExpiresAt)
+	d.savePending(pending.AccessToken, pending.ExpiresAt, pending.ClaimLinkExpiresAt)
 	SendEvent(d, pending.AccessToken, func(t analytics.Tracker) { t.SendSignupStartedEvent(methodPending) })
 
 	writePending(cmd, pending, outputKind)
@@ -189,6 +195,9 @@ func offerClaim(cmd *cobra.Command, d Deps, pending signup.PendingAccount) error
 		fmt.Fprintf(cmd.OutOrStdout(),
 			"You did not claim the account, so it stays pending until %s.\nTo claim it, open %s or run: %s\n",
 			expires, pending.ClaimURL, claimCommand)
+		if line := ClaimLinkExpiryLine(pending.ClaimLinkExpiresAt); line != "" {
+			fmt.Fprintln(cmd.OutOrStdout(), line)
+		}
 		return nil
 	}
 
@@ -317,6 +326,19 @@ func writeCodeSent(cmd *cobra.Command, email, outputKind string) error {
 
 const claimCommand = "ldcli claim --email <address>"
 
+// NewClaimLinkCommand makes a new claim link for the pending account.
+const NewClaimLinkCommand = "ldcli claim --link"
+
+// ClaimLinkExpiryLine tells when the claim link expires, and how to get a new
+// one. It returns "" if the server did not send the expiry.
+func ClaimLinkExpiryLine(claimLinkExpiresAt string) string {
+	if claimLinkExpiresAt == "" {
+		return ""
+	}
+
+	return fmt.Sprintf("The claim link expires %s. Run `%s` for a new one.", formatExpiry(claimLinkExpiresAt), NewClaimLinkCommand)
+}
+
 func writePending(cmd *cobra.Command, pending signup.PendingAccount, outputKind string) {
 	expires := formatExpiry(pending.ExpiresAt)
 	warning := fmt.Sprintf(
@@ -325,7 +347,7 @@ func writePending(cmd *cobra.Command, pending signup.PendingAccount, outputKind 
 		expires)
 
 	if outputKind == "json" {
-		WriteJSON(cmd, map[string]interface{}{
+		out := map[string]interface{}{
 			"status":       "pending",
 			"accountId":    pending.AccountID,
 			"projectKey":   pending.ProjectKey,
@@ -336,7 +358,12 @@ func writePending(cmd *cobra.Command, pending signup.PendingAccount, outputKind 
 			"tokenWritten": true,
 			"warning":      warning,
 			"nextCommand":  claimCommand,
-		})
+		}
+		if pending.ClaimLinkExpiresAt != "" {
+			out["claimLinkExpiresAt"] = pending.ClaimLinkExpiresAt
+			out["newClaimLinkCommand"] = NewClaimLinkCommand
+		}
+		WriteJSON(cmd, out)
 		return
 	}
 
@@ -351,7 +378,10 @@ func writePending(cmd *cobra.Command, pending signup.PendingAccount, outputKind 
 	fmt.Fprintf(w, "Environments: %s\n", strings.Join(envKeys, ", "))
 	fmt.Fprintf(w, "SDK key (test environment): %s\n", pending.SDKKey)
 	fmt.Fprintf(w, "Claim link: %s\n", pending.ClaimURL)
-	fmt.Fprintf(w, "Expires: %s\n", expires)
+	if line := ClaimLinkExpiryLine(pending.ClaimLinkExpiresAt); line != "" {
+		fmt.Fprintln(w, line)
+	}
+	fmt.Fprintf(w, "Account expires: %s\n", expires)
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "Warning: %s\n", warning)
 	fmt.Fprintf(w, "To claim the account, open the claim link or run: %s\n", claimCommand)
@@ -380,6 +410,11 @@ func pendingError(outputKind string, err error) error {
 	}
 
 	return ClientError(outputKind, err, "")
+}
+
+// FormatExpiry shows an RFC 3339 time in UTC, as the signup output does.
+func FormatExpiry(expiresAt string) string {
+	return formatExpiry(expiresAt)
 }
 
 // formatExpiry shows an RFC 3339 time in UTC. If the time is not RFC 3339, it shows the value as it is.

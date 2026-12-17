@@ -37,7 +37,7 @@ type Deps struct {
 	WriteToken       func(string) error
 	// SavePending and ClearPending are optional. They keep the record that
 	// the stored token is the token of a pending account.
-	SavePending  func(token, expiresAt string) error
+	SavePending  func(token, expiresAt, claimLinkExpiresAt string) error
 	ClearPending func()
 }
 
@@ -45,10 +45,10 @@ func (d Deps) stdoutIsTerminal() bool {
 	return d.StdoutIsTerminal != nil && d.StdoutIsTerminal()
 }
 
-func (d Deps) savePending(token, expiresAt string) {
+func (d Deps) savePending(token, expiresAt, claimLinkExpiresAt string) {
 	if d.SavePending != nil {
 		// If the record is not written, only the reminder to claim is lost.
-		_ = d.SavePending(token, expiresAt)
+		_ = d.SavePending(token, expiresAt, claimLinkExpiresAt)
 	}
 }
 
