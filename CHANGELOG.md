@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.0.1](https://github.com/launchdarkly/ldcli/compare/v4.0.0...v4.0.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **sync:** build the sync package for Windows ([#1110](https://github.com/launchdarkly/ldcli/issues/1110)) ([a7ceb34](https://github.com/launchdarkly/ldcli/commit/a7ceb34987e36b222fb251a0c4bec783e9bf9f83))
+* **sync:** drop the draft-API note from the link runtime hint ([#1112](https://github.com/launchdarkly/ldcli/issues/1112)) ([f440ef9](https://github.com/launchdarkly/ldcli/commit/f440ef9aa816c32be3910d7ee4c27442439cd6e9))
+
 ## [4.0.0](https://github.com/launchdarkly/ldcli/compare/v3.16.0...v4.0.0) (2026-12-15)
 
 
