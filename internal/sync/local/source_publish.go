@@ -902,7 +902,11 @@ func (store Store) stageSourceDocument(names []string, original, updated []byte)
 	if err != nil {
 		return stagedFile{}, fmt.Errorf("inspect source file %q: %w", file, err)
 	}
-	if hasMultipleHardLinks(path, info) {
+	multipleLinks, err := hasMultipleHardLinks(path, info)
+	if err != nil {
+		return stagedFile{}, fmt.Errorf("inspect source file links %q: %w", file, err)
+	}
+	if multipleLinks {
 		return stagedFile{}, publicationProblem(file, "source has multiple hard links", "Use a file with one link.", nil)
 	}
 	// A link can point into a vendored or minified tree, so the resolved
