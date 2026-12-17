@@ -68,7 +68,6 @@ func TestRuntimeHintNamesTheResolveCallOfTheLanguage(t *testing.T) {
 			assert.Equal(t, []string{
 				"Note: Your app must call the AI SDK at runtime to use targeting, rollouts, and monitoring for this prompt:",
 				"  " + test.want,
-				"This call matches the code-defined prompts API of the AI SDK. That API is a draft, and the names can change.",
 			}, runtimeHint(id, test.reference, test.call))
 		})
 	}
