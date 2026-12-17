@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.0.2](https://github.com/launchdarkly/ldcli/compare/v4.0.1...v4.0.2) (2026-12-17)
+
+
+### Bug Fixes
+
+* **release:** build single-platform Docker images so the manifest step works ([#1114](https://github.com/launchdarkly/ldcli/issues/1114)) ([1782f59](https://github.com/launchdarkly/ldcli/commit/1782f5931afaef92e99a0ae0b97ff27c8a1ac0db))
+
 ## [4.0.1](https://github.com/launchdarkly/ldcli/compare/v4.0.0...v4.0.1) (2026-12-17)
 
 
