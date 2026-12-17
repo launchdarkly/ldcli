@@ -22,6 +22,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       build: ${{ steps.filter.outputs.build }}
+      matrix: ${{ steps.targets.outputs.matrix }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -38,12 +39,42 @@ jobs:
         fi
 
         changed_files="$RUNNER_TEMP/changed-files"
-        git diff --name-only "origin/${{ github.base_ref }}...HEAD" > "$changed_files"
-        if grep -Eq '\.go$|^go\.mod$|^go\.sum$|^\.goreleaser\.yaml$|^\.github/workflows/cross-build\.yml$' "$changed_files"; then
+        git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD" > "$changed_files"
+        if grep -Eq '\.go$|^go\.mod$|^go\.sum$|^\.goreleaser\.yaml$|^\.github/workflows/cross-build\.yml$|^scripts/check-go-toolchain\.sh$' "$changed_files"; then
           echo "build=true" >> "$GITHUB_OUTPUT"
         else
           echo "build=false" >> "$GITHUB_OUTPUT"
         fi
+
+    - name: Read release targets
+      id: targets
+      shell: bash
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC2016
+        matrix="$(
+          yq -o=json -I=0 '
+            [
+              .builds[] as $build
+              | $build.goos[] as $goos
+              | $build.goarch[] as $goarch
+              | {
+                  "goos": $goos,
+                  "goarch": ($goarch | tostring),
+                  "ignored": ([
+                    $build.ignore[]?
+                    | select((.goos // $goos) == $goos and (.goarch // $goarch) == $goarch)
+                  ] | length)
+                }
+              | select(.ignored == 0)
+              | del(.ignored)
+            ]
+            | group_by(.goos)
+            | map({"goos": .[0].goos, "goarchs": (map(.goarch) | join(" "))})
+            | {"include": .}
+          ' .goreleaser.yaml
+        )"
+        echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
     needs: changes
@@ -52,14 +83,7 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix:
-        include:
-        - goos: darwin
-          goarchs: amd64 arm64
-        - goos: linux
-          goarchs: "386 amd64 arm64"
-        - goos: windows
-          goarchs: "386 amd64 arm64"
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
     steps:
     - uses: actions/checkout@v4
 
@@ -77,6 +101,8 @@ jobs:
       shell: bash
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GOOS: ${{ matrix.goos }}
+        GOARCHS: ${{ matrix.goarchs }}
       run: |
         set -euo pipefail
         # Same image the release uses. The release image is a private org
@@ -98,7 +124,7 @@ jobs:
           echo "Could not pull the release image. Using the public image."
           image="$PUBLIC_IMAGE"
           docker pull -q "$image"
-          if [ "${{ matrix.goos }}" = "linux" ]; then
+          if [ "$GOOS" = "linux" ]; then
             musl_dir="$RUNNER_TEMP/musl"
             rm -rf "$musl_dir"
             mkdir -p "$musl_dir"
@@ -113,12 +139,12 @@ jobs:
         fi
 
         extra=()
-        if [ "$image" = "$PUBLIC_IMAGE" ] && [ "${{ matrix.goos }}" = "linux" ]; then
+        if [ "$image" = "$PUBLIC_IMAGE" ] && [ "$GOOS" = "linux" ]; then
           extra=(-v "$RUNNER_TEMP/musl:/musl:ro")
         fi
 
         mkdir -p "$RUNNER_TEMP/go-build" "$RUNNER_TEMP/go-mod"
-        for goarch in ${{ matrix.goarchs }}; do
+        for goarch in $GOARCHS; do
           docker run --rm \
             -v "$PWD:$PWD" \
             -v "$RUNNER_TEMP/go-build:/root/.cache/go-build" \
@@ -128,7 +154,7 @@ jobs:
             --env GOTOOLCHAIN=auto \
             --env GOCACHE=/root/.cache/go-build \
             --env GOMODCACHE=/go/pkg/mod \
-            --env GOOS=${{ matrix.goos }} \
+            --env GOOS="$GOOS" \
             --env GOARCH="$goarch" \
             --entrypoint bash "$image" -c \
             "git config --global --add safe.directory '*' && goreleaser build --snapshot --clean --single-target --config .goreleaser.yaml"
