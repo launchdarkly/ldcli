@@ -2,6 +2,7 @@ package setup_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -561,4 +562,78 @@ func TestSetupYes_Plaintext_MasksKey(t *testing.T) {
 	assert.Contains(t, string(stdout), "SDK key: LAUNCHDARKLY_SDK_KEY=sdk-****-key in "+filepath.Join(dir, ".env"))
 	assert.NotContains(t, string(stdout), yesSDKKey)
 	assert.NotContains(t, string(stderr), yesSDKKey)
+}
+
+const claimedBody = `{"code":"pending_account_claimed","message":"This account was claimed. Run ` + "`ldcli login`" + `."}`
+
+// claimedProjectsAPI answers the project list as the server answers the old
+// pending token of a claimed account: 401 with the code pending_account_claimed.
+func claimedProjectsAPI() yesAPI {
+	api := newYesAPI()
+	api.projects = &projects.MockClient{}
+	api.projects.On("List", yesToken, yesBaseURI, int64(100), int64(0)).
+		Return([]byte(nil), errors.NewLDAPIError(errors.NewAPIError([]byte(claimedBody), fmt.Errorf("401 Unauthorized"), nil)))
+	return api
+}
+
+func TestSetupYes_ClaimedPendingToken_JSON(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{"go.mod": "module example.com/app\n"})
+
+	_, out, err := runYes(t, claimedProjectsAPI().clients(&recordingInstaller{}), "--path", dir)
+
+	require.Error(t, err, "the command exits with a non-zero status")
+	assert.Empty(t, out)
+	var body map[string]interface{}
+	require.NoError(t, json.Unmarshal([]byte(err.Error()), &body), err.Error())
+	assert.Equal(t, "pending_account_claimed", body["code"])
+	assert.Equal(t, "This account was claimed. Run `ldcli login`.", body["message"])
+	assert.Equal(t, "cannot list projects", body["step"])
+}
+
+func TestSetupYes_ClaimedPendingToken_Plaintext(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{"go.mod": "module example.com/app\n"})
+
+	_, _, err := runYes(t, claimedProjectsAPI().clients(&recordingInstaller{}), "--path", dir, "--output", "plaintext")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot list projects: This account was claimed. Run `ldcli login`.")
+	assert.NotContains(t, err.Error(), "unauthorized")
+}
+
+func TestSetupYes_PendingQuota_JSON(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{"go.mod": "module example.com/app\n"})
+	message := "Pending accounts are limited to 1 flags. Claim this account to remove the limit: run `ldcli claim`."
+	api := newYesAPI()
+	api.flags = &flags.MockClient{}
+	api.flags.On("Create", yesToken, yesBaseURI, "My New Flag", "my-new-flag", "default").
+		Return([]byte(nil), errors.NewError(`{"code":"pending_account_quota_exceeded","message":"`+message+`","limit":"maxFlags","max":1}`))
+
+	_, out, err := runYes(t, api.clients(&recordingInstaller{}), "--path", dir)
+
+	require.Error(t, err, "the command exits with a non-zero status")
+	assert.Empty(t, out)
+	var body map[string]interface{}
+	require.NoError(t, json.Unmarshal([]byte(err.Error()), &body), err.Error())
+	assert.Equal(t, "pending_account_quota_exceeded", body["code"])
+	assert.Equal(t, message, body["message"])
+	assert.Equal(t, "maxFlags", body["limit"])
+	assert.Equal(t, float64(1), body["max"])
+	assert.Equal(t, `cannot create flag "my-new-flag" in project "default"`, body["step"])
+}
+
+func TestSetupYes_PendingQuota_Plaintext(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{"go.mod": "module example.com/app\n"})
+	api := newYesAPI()
+	api.flags = &flags.MockClient{}
+	api.flags.On("Create", yesToken, yesBaseURI, "My New Flag", "my-new-flag", "default").
+		Return([]byte(nil), errors.NewError(`{"code":"pending_account_quota_exceeded","message":"Pending accounts are limited to 1 flags.","limit":"maxFlags","max":1}`))
+
+	_, _, err := runYes(t, api.clients(&recordingInstaller{}), "--path", dir, "--output", "plaintext")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `cannot create flag "my-new-flag" in project "default": Pending accounts are limited to 1 flags. (code: pending_account_quota_exceeded)`)
 }

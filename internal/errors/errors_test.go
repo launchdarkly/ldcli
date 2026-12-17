@@ -42,6 +42,19 @@ func TestAPIError(t *testing.T) {
 		assert.JSONEq(t, `{"code": "unauthorized", "message": "You do not have access to perform this action"}`, err.Error())
 	})
 
+	t.Run("a 401 body with its own code keeps the code and the message", func(t *testing.T) {
+		underlying := errs.NewAPIError(
+			[]byte(`{"code":"pending_account_claimed","message":"This account was claimed. Run `+"`ldcli login`"+`."}`),
+			errors.New("401 Unauthorized"),
+			[]string{},
+		)
+
+		err := errs.NewLDAPIError(underlying)
+
+		require.Error(t, err)
+		assert.JSONEq(t, `{"code":"pending_account_claimed","message":"This account was claimed. Run `+"`ldcli login`"+`."}`, err.Error())
+	})
+
 	t.Run("with a 403 error has a JSON response", func(t *testing.T) {
 		underlying := errs.NewAPIError(
 			[]byte(`{"code": "forbidden", "message": "an error"}`),

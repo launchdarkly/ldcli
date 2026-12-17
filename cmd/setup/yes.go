@@ -2,6 +2,7 @@ package setup
 
 import (
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/launchdarkly/ldcli/cmd/cliflags"
 	"github.com/launchdarkly/ldcli/internal/errors"
+	"github.com/launchdarkly/ldcli/internal/output"
 	"github.com/launchdarkly/ldcli/internal/setup"
 )
 
@@ -110,6 +112,10 @@ func readPins(cmd *cobra.Command) (yesPins, error) {
 // the initialization code. It does the work of the hidden detect, install, and
 // init subcommands, through the same service.
 func runSetupYes(cmd *cobra.Command, svc setup.Service) error {
+	return formatStepError(cliflags.GetOutputKind(cmd), runSetupYesSteps(cmd, svc))
+}
+
+func runSetupYesSteps(cmd *cobra.Command, svc setup.Service) error {
 	pins, err := readPins(cmd)
 	if err != nil {
 		return err
@@ -136,9 +142,7 @@ func runSetupYes(cmd *cobra.Command, svc setup.Service) error {
 	}
 	keys, err := svc.EnvKeys(auth, project, env)
 	if err != nil {
-		return errors.NewErrorWrapped(
-			fmt.Sprintf("cannot read the SDK keys of environment %q in project %q: %s", env, project, err),
-			err)
+		return apiStepError(fmt.Sprintf("cannot read the SDK keys of environment %q in project %q", env, project), err)
 	}
 	keySource := "api"
 	if fromEnv := strings.TrimSpace(os.Getenv(setup.SDKKeyEnvVar)); fromEnv != "" {
@@ -198,7 +202,7 @@ func runSetupYes(cmd *cobra.Command, svc setup.Service) error {
 	// CreateFlag counts a 409 as success, so a second run does not fail here.
 	flagKey, err := svc.CreateFlag(auth, project, setupFlagKey, setupFlagName)
 	if err != nil {
-		return errors.NewErrorWrapped(fmt.Sprintf("cannot create flag %q in project %q: %s", setupFlagKey, project, err), err)
+		return apiStepError(fmt.Sprintf("cannot create flag %q in project %q", setupFlagKey, project), err)
 	}
 	res.FlagKey = flagKey
 
@@ -322,7 +326,7 @@ func chooseProject(svc setup.Service, auth setup.Auth, pinned string) (string, e
 	}
 	projects, err := svc.ListProjects(auth)
 	if err != nil {
-		return "", errors.NewErrorWrapped(fmt.Sprintf("cannot list projects: %s", err), err)
+		return "", apiStepError("cannot list projects", err)
 	}
 	keys := make([]string, len(projects))
 	for i, p := range projects {
@@ -339,7 +343,7 @@ func chooseEnvironment(svc setup.Service, auth setup.Auth, project, pinned strin
 	}
 	envs, err := svc.ListEnvironments(auth, project)
 	if err != nil {
-		return "", errors.NewErrorWrapped(fmt.Sprintf("cannot list the environments of project %q: %s", project, err), err)
+		return "", apiStepError(fmt.Sprintf("cannot list the environments of project %q", project), err)
 	}
 	keys := make([]string, len(envs))
 	for i, e := range envs {
@@ -423,4 +427,50 @@ func writeYesPlaintext(out io.Writer, res YesResult) {
 			fmt.Fprintf(out, "%d. %s\n", i+1, s)
 		}
 	}
+}
+
+// stepError is an API error of one setup step. formatStepError formats it.
+type stepError struct {
+	step string
+	err  error
+}
+
+func (e stepError) Error() string {
+	return fmt.Sprintf("%s: %s", e.step, e.err)
+}
+
+func (e stepError) Unwrap() error {
+	return e.err
+}
+
+func apiStepError(step string, err error) error {
+	return stepError{step: step, err: err}
+}
+
+// formatStepError formats an API error as every other command does, so the
+// error keeps the code, the message, and the other fields of the server, for
+// example limit and max. For JSON output the error is a JSON object with the
+// step. An error that is not an API error keeps its text.
+func formatStepError(outputKind string, err error) error {
+	var se stepError
+	if !stderrors.As(err, &se) {
+		return err
+	}
+	var body map[string]interface{}
+	if json.Unmarshal([]byte(se.err.Error()), &body) != nil || (body["code"] == nil && body["message"] == nil) {
+		return errors.NewErrorWrapped(se.Error(), se.err)
+	}
+
+	formatted := output.CmdOutputError(outputKind, errors.NewError(se.err.Error()))
+	if outputKind != "json" {
+		return errors.NewErrorWrapped(se.step+": "+formatted, se.err)
+	}
+	var out map[string]interface{}
+	if json.Unmarshal([]byte(formatted), &out) != nil {
+		return errors.NewErrorWrapped(formatted, se.err)
+	}
+	out["step"] = se.step
+	data, _ := json.Marshal(out)
+
+	return errors.NewErrorWrapped(string(data), se.err)
 }
