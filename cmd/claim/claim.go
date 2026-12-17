@@ -37,15 +37,19 @@ The command uses the access token of the pending account. It claims the
 account in two steps:
 
   1. ldcli claim --email <address>
-     LaunchDarkly sends a six-digit code to the email address.
+     LaunchDarkly sends a six-digit code to the email address. This step
+     makes a new claim link, and the old claim link stops working.
   2. ldcli claim --email <address> --code <code>
      You become the Owner of the account. The command replaces the access
-     token in the configuration file with a new token.
+     token in the configuration file with a new token. It shows the keys
+     that LaunchDarkly made while the account was pending, and the commands
+     that rotate them.
 
 If stdin is a terminal, step 1 asks for the code and then does step 2.
 
 If the email address already has a LaunchDarkly account, step 1 sends a
-sign-in email and no code. Then claim the account in your browser.
+sign-in email and no code. Then open the link in that email, or run
+ldcli claim --link for a new claim link, and claim the account in your browser.
 
 With --link, the command makes a new claim link for the pending account.
 The old claim link stops working. By default, a claim link expires after
@@ -55,7 +59,9 @@ A claim link gives the account to the person who opens it, so do not share it.
 
 With --status, the command shows the state of the pending account:
 pending (with both expiry times), claimed, or expired. The command exits
-with 0 for pending and claimed, and with 1 for expired.
+with 0 for pending and claimed, and with 1 for expired. After a claim from
+the terminal, the access token belongs to the claimed account, and the
+state is claimed.
 
 You can also claim the account in your browser with the claim link that
 ldcli signup or ldcli claim --link showed. Then run ldcli login to get a new token. LaunchDarkly
@@ -126,13 +132,16 @@ func run(d signupcmd.Deps) func(*cobra.Command, []string) error {
 		}
 
 		if code == "" {
-			if err := signupcmd.StartClaim(d, baseURI, token, email, outputKind); err != nil {
+			res, err := signupcmd.StartClaim(d, baseURI, token, email, outputKind)
+			if err != nil {
 				return err
 			}
 			if !d.StdinIsTerminal() {
-				return writeCodeSent(cmd, email, outputKind)
+				return writeCodeSent(cmd, email, outputKind, res)
 			}
-			var err error
+			for _, line := range signupcmd.NewClaimLinkLines(res) {
+				fmt.Fprintln(cmd.ErrOrStderr(), line)
+			}
 			code, err = signupcmd.PromptForCode(cmd, d.Stdin, email, signupcmd.NoCodeNote)
 			if err != nil {
 				return err
@@ -165,14 +174,19 @@ func tokenOverride(cmd *cobra.Command) string {
 	return ""
 }
 
-func writeCodeSent(cmd *cobra.Command, email, outputKind string) error {
+func writeCodeSent(cmd *cobra.Command, email, outputKind string, res signup.ClaimStartResult) error {
 	next := fmt.Sprintf("ldcli claim --email %s --code <code>", email)
 	if outputKind == "json" {
-		signupcmd.WriteJSON(cmd, map[string]interface{}{"status": "code_sent", "email": email, "nextCommand": next, "note": signupcmd.NoCodeNote})
+		out := map[string]interface{}{"status": "code_sent", "email": email, "nextCommand": next, "note": signupcmd.NoCodeNote}
+		signupcmd.AddNewClaimLink(out, res)
+		signupcmd.WriteJSON(cmd, out)
 		return nil
 	}
 
 	fmt.Fprintf(cmd.OutOrStdout(), "Code sent. LaunchDarkly sent a six-digit code to %s.\n", email)
+	for _, line := range signupcmd.NewClaimLinkLines(res) {
+		fmt.Fprintln(cmd.OutOrStdout(), line)
+	}
 	fmt.Fprintf(cmd.OutOrStdout(), "To claim the account, run: %s\n", next)
 	fmt.Fprintln(cmd.OutOrStdout(), signupcmd.NoCodeNote)
 
@@ -246,9 +260,15 @@ func claimLinkError(outputKind string, err error) error {
 // account is an error, so a script can stop.
 func claimStatus(cmd *cobra.Command, d signupcmd.Deps, baseURI, token, outputKind string) error {
 	res, err := d.Client.ClaimStatus(baseURI, token)
+	// tokenWorks is false only for the old pending token of a claimed account.
+	tokenWorks := true
 	var apiErr *signup.APIError
 	switch {
 	case stderrors.As(err, &apiErr) && apiErr.Code == signup.CodePendingClaimed:
+		res = signup.ClaimStatus{State: signup.StateClaimed}
+		tokenWorks = false
+	case stderrors.As(err, &apiErr) && (apiErr.Code == signup.CodeAlreadyClaimed || apiErr.StatusCode == http.StatusConflict):
+		// An older server gives 409 to the token of a claimed account. The token works.
 		res = signup.ClaimStatus{State: signup.StateClaimed}
 	case stderrors.As(err, &apiErr) && apiErr.StatusCode == http.StatusGone:
 		res = signup.ClaimStatus{State: signup.StateExpired}
@@ -265,12 +285,7 @@ func claimStatus(cmd *cobra.Command, d signupcmd.Deps, baseURI, token, outputKin
 		if d.ClearPendingFor != nil {
 			d.ClearPendingFor(token)
 		}
-		if outputKind == "json" {
-			signupcmd.WriteJSON(cmd, map[string]interface{}{"state": signup.StateClaimed, "nextCommand": "ldcli login"})
-			return nil
-		}
-		fmt.Fprintln(cmd.OutOrStdout(), errors.PendingAccountClaimedMessage)
-		return nil
+		return writeClaimed(cmd, res, tokenWorks, outputKind)
 
 	case signup.StateExpired:
 		if d.ClearPendingFor != nil {
@@ -309,6 +324,36 @@ func claimStatus(cmd *cobra.Command, d signupcmd.Deps, baseURI, token, outputKin
 		fmt.Fprintf(w, "Claim link expires: %s\n", signupcmd.FormatExpiry(res.ClaimLinkExpiresAt))
 	}
 	fmt.Fprintln(w, "To claim the account, run: ldcli claim --email <address>")
+
+	return nil
+}
+
+// writeClaimed shows a claimed account. If the token works, it is the token
+// of the claimed account, and there is nothing to do. Otherwise it is the old
+// pending token, and ldcli login replaces it.
+func writeClaimed(cmd *cobra.Command, res signup.ClaimStatus, tokenWorks bool, outputKind string) error {
+	if outputKind == "json" {
+		out := map[string]interface{}{"state": signup.StateClaimed, "tokenWorks": tokenWorks}
+		if res.ClaimedAt != "" {
+			out["claimedAt"] = res.ClaimedAt
+		}
+		if !tokenWorks {
+			out["nextCommand"] = "ldcli login"
+		}
+		signupcmd.WriteJSON(cmd, out)
+		return nil
+	}
+
+	w := cmd.OutOrStdout()
+	if !tokenWorks {
+		fmt.Fprintln(w, errors.PendingAccountClaimedMessage)
+		return nil
+	}
+	fmt.Fprintln(w, "State: claimed")
+	if res.ClaimedAt != "" {
+		fmt.Fprintf(w, "Claimed: %s\n", signupcmd.FormatExpiry(res.ClaimedAt))
+	}
+	fmt.Fprintln(w, "The access token belongs to the claimed account. You do not need to do anything.")
 
 	return nil
 }

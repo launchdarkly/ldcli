@@ -125,6 +125,32 @@ type Account struct {
 	ProjectKey       string        `json:"projectKey"`
 	Environments     []Environment `json:"environments"`
 	PasswordResetURL string        `json:"passwordResetUrl,omitempty"`
+	// Credentials and Cleanup come only from claim verify. Credentials are the
+	// keys of the default project, and Cleanup is what the claim removed.
+	Credentials []Credential `json:"credentials,omitempty"`
+	Cleanup     *Cleanup     `json:"cleanup,omitempty"`
+}
+
+// Credential tells which keys an environment has. It never has a key.
+type Credential struct {
+	ProjectKey          string `json:"projectKey"`
+	EnvironmentKey      string `json:"environmentKey"`
+	EnvironmentName     string `json:"environmentName,omitempty"`
+	ClientSideID        string `json:"clientSideId,omitempty"`
+	HasSDKKey           bool   `json:"hasSdkKey"`
+	HasMobileKey        bool   `json:"hasMobileKey"`
+	RotateSDKKeyPath    string `json:"rotateSdkKeyPath,omitempty"`
+	RotateMobileKeyPath string `json:"rotateMobileKeyPath,omitempty"`
+	// CreatedWhilePending is true if the keys existed before the claim, so
+	// the agent that created the pending account can have them.
+	CreatedWhilePending bool `json:"createdWhilePending"`
+}
+
+// Cleanup counts what a claim removed from the account.
+type Cleanup struct {
+	AccessTokensRevoked int `json:"accessTokensRevoked"`
+	MembersRemoved      int `json:"membersRemoved"`
+	WebhooksRemoved     int `json:"webhooksRemoved"`
 }
 
 // VerifyResult is the result of a verify request. Exactly one of Account and
@@ -169,6 +195,17 @@ type ClaimStatus struct {
 	// AccountExpiresAt and ClaimLinkExpiresAt are RFC 3339 times, for the pending state.
 	AccountExpiresAt   string `json:"accountExpiresAt,omitempty"`
 	ClaimLinkExpiresAt string `json:"claimLinkExpiresAt,omitempty"`
+	// ClaimedAt is an RFC 3339 time, for the claimed state.
+	ClaimedAt string `json:"claimedAt,omitempty"`
+}
+
+// ClaimStartResult is the result of a claim start request. A claim start
+// makes a new claim link and stops the old one. The server can send the new
+// claim link and its expiry. An older server sends neither.
+type ClaimStartResult struct {
+	ClaimURL           string `json:"claimUrl,omitempty"`
+	ClaimLinkExpiresAt string `json:"claimLinkExpiresAt,omitempty"`
+	AccountExpiresAt   string `json:"accountExpiresAt,omitempty"`
 }
 
 // ClaimStartInput is the body of the claim start request.
@@ -217,7 +254,7 @@ type Client interface {
 	CreatePending(baseURI string, input PendingInput) (PendingAccount, error)
 	// ClaimStart asks the server to send a six-digit code to the email address.
 	// The access token is the token of the pending account.
-	ClaimStart(baseURI, accessToken string, input ClaimStartInput) error
+	ClaimStart(baseURI, accessToken string, input ClaimStartInput) (ClaimStartResult, error)
 	// ClaimVerify sends the code. If the code is correct, the person with the
 	// email address owns the account, and the server returns a new access token.
 	ClaimVerify(baseURI, accessToken string, input ClaimVerifyInput) (Account, error)
@@ -225,8 +262,10 @@ type Client interface {
 	// access token. The server stops the old claim link.
 	NewClaimLink(baseURI, accessToken string) (ClaimLink, error)
 	// ClaimStatus tells if the pending account of the access token is still pending.
-	// A claimed account gives an APIError with CodePendingClaimed, and an
-	// expired account gives an APIError with status 410.
+	// The token of a claimed account gets the state claimed. The old pending
+	// token of a claimed account gives an APIError with CodePendingClaimed. An
+	// older server gives CodeAlreadyClaimed (409) to the token of a claimed
+	// account. An expired account gives an APIError with status 410.
 	ClaimStatus(baseURI, accessToken string) (ClaimStatus, error)
 }
 
@@ -309,9 +348,20 @@ func (c client) CreatePending(baseURI string, input PendingInput) (PendingAccoun
 	return res, nil
 }
 
-func (c client) ClaimStart(baseURI, accessToken string, input ClaimStartInput) error {
-	_, err := c.postWithToken(baseURI, ClaimStartPath, accessToken, input)
-	return err
+func (c client) ClaimStart(baseURI, accessToken string, input ClaimStartInput) (ClaimStartResult, error) {
+	body, err := c.postWithToken(baseURI, ClaimStartPath, accessToken, input)
+	if err != nil {
+		return ClaimStartResult{}, err
+	}
+
+	// The claim start already worked, so a body that is not JSON is not an error.
+	var res ClaimStartResult
+	_ = json.Unmarshal(body, &res)
+	if res.ClaimURL != "" {
+		res.ClaimURL = absoluteURL(baseURI, res.ClaimURL)
+	}
+
+	return res, nil
 }
 
 func (c client) ClaimVerify(baseURI, accessToken string, input ClaimVerifyInput) (Account, error) {

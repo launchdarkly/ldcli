@@ -17,9 +17,15 @@ import (
 
 // NoCodeNote explains the email that a person with an existing account gets.
 // The server answers the same for that person, but it sends no code.
+// The claim start stops the claim link that ldcli showed before, so the note
+// does not send the person to that link.
 const NoCodeNote = "If you do not get a code, this email address already has a LaunchDarkly account, " +
-	"and LaunchDarkly sent a sign-in email instead. Then open the claim link that `ldcli signup` showed, " +
-	"and sign in to claim the account in your browser."
+	"and LaunchDarkly sent a sign-in email instead. Then open the link in that email, " +
+	"or run `ldcli claim --link` for a new claim link, and sign in to claim the account in your browser."
+
+// AlreadyClaimedMessage is for the token of an account that somebody claimed.
+// That token works, so there is nothing to do.
+const AlreadyClaimedMessage = "This account is claimed already, and the access token belongs to the claimed account. You do not need to claim it again."
 
 // UnsetTokenStep is the step before `ldcli signup` or `ldcli login`, which refuse while a token is set.
 const UnsetTokenStep = "remove the old token with `ldcli config --unset access-token`"
@@ -29,14 +35,54 @@ func ClaimNewCodeCommand(email string) string {
 	return fmt.Sprintf("ldcli claim --email %s", email)
 }
 
-// StartClaim asks LaunchDarkly to send a claim code to email.
-func StartClaim(d Deps, baseURI, token, email, outputKind string) error {
-	err := d.Client.ClaimStart(baseURI, token, signup.ClaimStartInput{Email: email, DeviceName: d.DeviceName()})
+// StartClaim asks LaunchDarkly to send a claim code to email. The claim start
+// also makes a new claim link and stops the old one. StartClaim keeps the new
+// claim link expiry, or forgets the old one if the server does not send it.
+func StartClaim(d Deps, baseURI, token, email, outputKind string) (signup.ClaimStartResult, error) {
+	res, err := d.Client.ClaimStart(baseURI, token, signup.ClaimStartInput{Email: email, DeviceName: d.DeviceName()})
 	if err != nil {
-		return ClaimError(outputKind, err, "")
+		return res, ClaimError(outputKind, err, "")
+	}
+	expiresAt := res.AccountExpiresAt
+	if expiresAt == "" && d.PendingExpiresAt != nil {
+		expiresAt = d.PendingExpiresAt(token)
+	}
+	d.savePending(token, expiresAt, res.ClaimLinkExpiresAt)
+
+	return res, nil
+}
+
+// NewClaimLinkLines tell that the claim start stopped the old claim link, and
+// show the new claim link if the server sent it.
+func NewClaimLinkLines(res signup.ClaimStartResult) []string {
+	if res.ClaimURL == "" {
+		return []string{"The claim link that ldcli showed before does not work now. To get a new one, run `" + NewClaimLinkCommand + "`."}
+	}
+	lines := []string{
+		"LaunchDarkly made a new claim link. The claim link that ldcli showed before does not work now.",
+		fmt.Sprintf("Claim link: %s %s", res.ClaimURL, DoNotShareLink),
+	}
+	if line := ClaimLinkExpiryLine(res.ClaimLinkExpiresAt); line != "" {
+		lines = append(lines, line)
 	}
 
-	return nil
+	return lines
+}
+
+// AddNewClaimLink adds the new claim link of a claim start to JSON output.
+func AddNewClaimLink(out map[string]interface{}, res signup.ClaimStartResult) {
+	out["oldClaimLinkWorks"] = false
+	if res.ClaimURL != "" {
+		out["claimUrl"] = res.ClaimURL
+		out["claimUrlWarning"] = DoNotShareLink
+	}
+	if res.ClaimLinkExpiresAt != "" {
+		out["claimLinkExpiresAt"] = res.ClaimLinkExpiresAt
+	}
+	if res.AccountExpiresAt != "" {
+		out["accountExpiresAt"] = res.AccountExpiresAt
+	}
+	out["newClaimLinkCommand"] = NewClaimLinkCommand
 }
 
 // FinishClaim verifies the claim code. If the claim succeeds, it replaces the
@@ -80,8 +126,11 @@ func ClaimError(outputKind string, err error, newCodeCommand string) error {
 		case apiErr.Code == signup.CodePendingClaimed:
 			return ClientError(outputKind, err, "")
 		case apiErr.Code == signup.CodeAlreadyClaimed || (apiErr.StatusCode == http.StatusConflict && apiErr.Code == ""):
+			// Only the token of the claimed account gets this code. A revoked
+			// pending token gets 401 pending_account_claimed. So the token
+			// works, and the message does not tell you to remove it.
 			return NewError(outputKind, signup.CodeAlreadyClaimed,
-				"Somebody claimed this account already. If it was you, "+UnsetTokenStep+", then run `ldcli login`.",
+				AlreadyClaimedMessage,
 				extra)
 		case apiErr.Code == signup.CodePendingExpired || apiErr.StatusCode == http.StatusGone:
 			return NewError(outputKind, signup.CodePendingExpired,
@@ -106,7 +155,7 @@ func ClaimError(outputKind string, err error, newCodeCommand string) error {
 			return NewError(outputKind, apiErr.Code, message, extra)
 		case apiErr.Code == signup.CodeSSOEnforced:
 			return NewError(outputKind, apiErr.Code,
-				"Your team uses single sign-on (SSO). Open the claim link that `ldcli signup` showed, and sign in with SSO to claim the account.",
+				"Your team uses single sign-on (SSO). Run `"+NewClaimLinkCommand+"` for a new claim link. Then open it, and sign in with SSO to claim the account.",
 				extra)
 		case apiErr.StatusCode == http.StatusForbidden:
 			// Not a signup, so the signup message for a 403 does not apply.

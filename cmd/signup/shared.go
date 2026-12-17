@@ -43,6 +43,9 @@ type Deps struct {
 	// ClearPendingFor is optional. It removes the record only if it is the
 	// record of the token, for example after the server rejects that token.
 	ClearPendingFor func(token string)
+	// PendingExpiresAt is optional. It returns the account expiry that the
+	// record of the token has, or "".
+	PendingExpiresAt func(token string) string
 }
 
 func (d Deps) stdoutIsTerminal() bool {
@@ -76,6 +79,10 @@ func DefaultDeps(trackerFn analytics.TrackerFn, client signup.Client) Deps {
 		SavePending:      SavePendingMarker,
 		ClearPending:     ClearPendingMarker,
 		ClearPendingFor:  pendingaccount.ClearFor,
+		PendingExpiresAt: func(token string) string {
+			marker, _ := pendingaccount.For(token)
+			return marker.ExpiresAt
+		},
 	}
 }
 
@@ -131,6 +138,7 @@ func WriteAccount(cmd *cobra.Command, account signup.Account, outputKind, status
 		if account.PasswordResetURL != "" {
 			out["passwordResetUrl"] = account.PasswordResetURL
 		}
+		addCredentialsJSON(out, account)
 		WriteJSON(cmd, out)
 		return
 	}
@@ -147,6 +155,7 @@ func WriteAccount(cmd *cobra.Command, account signup.Account, outputKind, status
 	if account.PasswordResetURL != "" {
 		fmt.Fprintf(w, "To set a password for the LaunchDarkly web app, open %s\n", account.PasswordResetURL)
 	}
+	writeCredentials(w, account)
 }
 
 // WriteTokenError is the error when the server returned a token but the command could not write it.

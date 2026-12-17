@@ -27,10 +27,14 @@ func (c *MockClient) CreatePending(baseURI string, input PendingInput) (PendingA
 	return args.Get(0).(PendingAccount), args.Error(1)
 }
 
-func (c *MockClient) ClaimStart(baseURI, accessToken string, input ClaimStartInput) error {
+// ClaimStart takes Return(err) or Return(ClaimStartResult, err).
+func (c *MockClient) ClaimStart(baseURI, accessToken string, input ClaimStartInput) (ClaimStartResult, error) {
 	args := c.Called(baseURI, accessToken, input)
+	if len(args) == 1 {
+		return ClaimStartResult{}, args.Error(0)
+	}
 
-	return args.Error(0)
+	return args.Get(0).(ClaimStartResult), args.Error(1)
 }
 
 func (c *MockClient) ClaimVerify(baseURI, accessToken string, input ClaimVerifyInput) (Account, error) {

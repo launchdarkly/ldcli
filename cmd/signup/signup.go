@@ -221,8 +221,12 @@ func offerClaim(cmd *cobra.Command, d Deps, pending signup.PendingAccount) error
 // claimInline claims the pending account with the claim steps of ldcli claim.
 func claimInline(cmd *cobra.Command, d Deps, token, email string) error {
 	baseURI := viper.GetString(cliflags.BaseURIFlag)
-	if err := StartClaim(d, baseURI, token, email, "plaintext"); err != nil {
+	res, err := StartClaim(d, baseURI, token, email, "plaintext")
+	if err != nil {
 		return err
+	}
+	for _, line := range NewClaimLinkLines(res) {
+		fmt.Fprintln(cmd.ErrOrStderr(), line)
 	}
 	code, err := PromptForCode(cmd, d.Stdin, email, NoCodeNote)
 	if err != nil {
@@ -336,7 +340,7 @@ const NewClaimLinkCommand = "ldcli claim --link"
 
 // DoNotShareLink follows each claim link that ldcli shows. A claim link gives
 // the account to the person who opens it.
-const DoNotShareLink = "(don't share this link)"
+const DoNotShareLink = "(do not share this link)"
 
 // ClaimLinkExpiryLine tells when the claim link expires, and how to get a new
 // one. It returns "" if the server did not send the expiry.

@@ -177,7 +177,9 @@ func TestClaimStart(t *testing.T) {
 		assert.Contains(t, r.stdout, "Code sent.")
 		assert.Contains(t, r.stdout, "ldcli claim --email dev@example.com --code <code>")
 		assert.Contains(t, r.stdout, "If you do not get a code, this email address already has a LaunchDarkly account")
-		assert.Contains(t, r.stdout, "open the claim link")
+		assert.Contains(t, r.stdout, "The claim link that ldcli showed before does not work now. To get a new one, run `ldcli claim --link`.")
+		assert.Contains(t, r.stdout, "open the link in that email, or run `ldcli claim --link` for a new claim link")
+		assert.NotContains(t, r.stdout, "that `ldcli signup` showed")
 		assert.Empty(t, h.token)
 		h.client.AssertNotCalled(t, "ClaimVerify", mock.Anything, mock.Anything, mock.Anything)
 	})
@@ -284,7 +286,7 @@ func TestClaimVerify(t *testing.T) {
 		assert.Contains(t, r.stderr, "Warning: LD_ACCESS_TOKEN sets the old access token")
 	})
 
-	t.Run("points to login when somebody claimed the account already", func(t *testing.T) {
+	t.Run("a 409 tells you that the token works, and never to remove it", func(t *testing.T) {
 		h := newHarness(t)
 		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("123456")).
 			Return(signup.Account{}, &signup.APIError{StatusCode: 409, Code: signup.CodeAlreadyClaimed}).Once()
@@ -292,8 +294,8 @@ func TestClaimVerify(t *testing.T) {
 		r := h.run(t, "--email", email, "--code", "123456")
 
 		require.Error(t, r.err)
-		assert.Contains(t, r.err.Error(), "Somebody claimed this account already.")
-		assert.Contains(t, r.err.Error(), "ldcli login")
+		assert.Equal(t, signupcmd.AlreadyClaimedMessage, r.err.Error())
+		assert.NotContains(t, r.err.Error(), "unset")
 		assert.Empty(t, h.token)
 	})
 
@@ -408,7 +410,7 @@ func TestClaimServerShapes(t *testing.T) {
 		assert.NotContains(t, r.err.Error(), "did not create an account")
 	})
 
-	t.Run("points to login after a claim in the browser", func(t *testing.T) {
+	t.Run("a 409 in JSON does not tell you to remove the token", func(t *testing.T) {
 		h := newHarness(t)
 		h.output = "json"
 		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("123456")).
@@ -420,8 +422,7 @@ func TestClaimServerShapes(t *testing.T) {
 		var out map[string]interface{}
 		require.NoError(t, json.Unmarshal([]byte(r.err.Error()), &out))
 		assert.Equal(t, "already_claimed", out["code"])
-		assert.Contains(t, out["message"], "ldcli config --unset access-token")
-		assert.Contains(t, out["message"], "ldcli login")
+		assert.Equal(t, signupcmd.AlreadyClaimedMessage, out["message"])
 	})
 }
 
@@ -455,7 +456,7 @@ func TestClaimLink(t *testing.T) {
 		r := h.run(t, "--link")
 
 		require.NoError(t, r.err)
-		assert.JSONEq(t, `{"status":"claim_link_created","claimUrl":"https://app.example.com/claim/new","claimUrlWarning":"(don't share this link)",
+		assert.JSONEq(t, `{"status":"claim_link_created","claimUrl":"https://app.example.com/claim/new","claimUrlWarning":"(do not share this link)",
 			"claimLinkExpiresAt":"2026-12-18T10:00:00Z","accountExpiresAt":"2026-12-22T10:00:00Z",
 			"nextCommand":"ldcli claim --email <address>"}`, r.stdout)
 	})
@@ -488,7 +489,7 @@ func TestClaimLink(t *testing.T) {
 		},
 		"409 already_claimed": {
 			err:  &signup.APIError{StatusCode: 409, Code: signup.CodeAlreadyClaimed, Message: "Already claimed"},
-			code: signup.CodeAlreadyClaimed, contains: "Somebody claimed this account already.",
+			code: signup.CodeAlreadyClaimed, contains: "This account is claimed already",
 		},
 		"410 expired": {
 			err:  &signup.APIError{StatusCode: 410, Code: signup.CodeExpired, Message: "Expired"},
@@ -556,7 +557,7 @@ func TestClaimStatus(t *testing.T) {
 			"claimLinkExpiresAt":"2026-12-17T11:00:00Z","nextCommand":"ldcli claim --email <address>"}`, r.stdout)
 	})
 
-	t.Run("a claimed account exits 0, names ldcli login, and clears the record", func(t *testing.T) {
+	t.Run("the old pending token of a claimed account exits 0, names ldcli login, and clears the record", func(t *testing.T) {
 		h := newHarness(t)
 		h.client.On("ClaimStatus", baseURI, pendingToken).Return(signup.ClaimStatus{}, claimedErr).Once()
 
@@ -567,16 +568,42 @@ func TestClaimStatus(t *testing.T) {
 		assert.Equal(t, 1, h.cleared)
 	})
 
-	t.Run("a claimed state in the body is the same as the 401", func(t *testing.T) {
+	t.Run("the token of a claimed account gets 200 claimed and exits 0", func(t *testing.T) {
 		h := newHarness(t)
 		h.output = "json"
-		h.client.On("ClaimStatus", baseURI, pendingToken).Return(signup.ClaimStatus{State: signup.StateClaimed}, nil).Once()
+		h.client.On("ClaimStatus", baseURI, pendingToken).
+			Return(signup.ClaimStatus{State: signup.StateClaimed, ClaimedAt: "2026-12-17T09:30:00Z"}, nil).Once()
 
 		r := h.run(t, "--status")
 
 		require.NoError(t, r.err)
-		assert.JSONEq(t, `{"state":"claimed","nextCommand":"ldcli login"}`, r.stdout)
+		assert.JSONEq(t, `{"state":"claimed","tokenWorks":true,"claimedAt":"2026-12-17T09:30:00Z"}`, r.stdout)
 		assert.Equal(t, 1, h.cleared)
+	})
+
+	t.Run("plaintext for the token of a claimed account says that nothing is to do", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimStatus", baseURI, pendingToken).
+			Return(signup.ClaimStatus{State: signup.StateClaimed, ClaimedAt: "2026-12-17T09:30:00Z"}, nil).Once()
+
+		r := h.run(t, "--status")
+
+		require.NoError(t, r.err)
+		assert.Equal(t, "State: claimed\nClaimed: 2026-12-17 09:30 UTC\n"+
+			"The access token belongs to the claimed account. You do not need to do anything.\n", r.stdout)
+	})
+
+	t.Run("an older server's 409 already_claimed is the claimed state, and the token is not removed", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimStatus", baseURI, pendingToken).
+			Return(signup.ClaimStatus{}, &signup.APIError{StatusCode: 409, Code: signup.CodeAlreadyClaimed, Message: "This account has already been claimed."}).Once()
+
+		r := h.run(t, "--status")
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stdout, "State: claimed")
+		assert.NotContains(t, r.stdout, "unset")
+		assert.NotContains(t, r.stdout, "ldcli login")
 	})
 
 	t.Run("an expired account is an error and clears the record", func(t *testing.T) {
@@ -600,5 +627,122 @@ func TestClaimStatus(t *testing.T) {
 		require.Error(t, r.err)
 		assert.Contains(t, r.err.Error(), "--status does not use")
 		h.client.AssertNotCalled(t, "ClaimStatus", mock.Anything, mock.Anything)
+	})
+}
+
+func TestClaimStartNewClaimLink(t *testing.T) {
+	newStart := signup.ClaimStartResult{
+		ClaimURL:           "https://app.example.com/claim/from-email",
+		ClaimLinkExpiresAt: "2026-12-17T11:00:00Z",
+		AccountExpiresAt:   "2026-12-20T10:00:00Z",
+	}
+
+	t.Run("shows the new claim link and keeps its expiry", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimStart", baseURI, pendingToken, startInput()).Return(newStart, nil).Once()
+
+		r := h.run(t, "--email", email)
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stdout, "LaunchDarkly made a new claim link. The claim link that ldcli showed before does not work now.\n"+
+			"Claim link: https://app.example.com/claim/from-email (do not share this link)\n"+
+			"The claim link expires 2026-12-17 11:00 UTC. Run `ldcli claim --link` for a new one.\n")
+		assert.Equal(t, []string{pendingToken + " 2026-12-20T10:00:00Z 2026-12-17T11:00:00Z"}, h.saved)
+	})
+
+	t.Run("JSON has the new claim link", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("ClaimStart", baseURI, pendingToken, startInput()).Return(newStart, nil).Once()
+
+		r := h.run(t, "--email", email)
+
+		require.NoError(t, r.err)
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(r.stdout), &out))
+		assert.Equal(t, "https://app.example.com/claim/from-email", out["claimUrl"])
+		assert.Equal(t, signupcmd.DoNotShareLink, out["claimUrlWarning"])
+		assert.Equal(t, "2026-12-17T11:00:00Z", out["claimLinkExpiresAt"])
+		assert.Equal(t, false, out["oldClaimLinkWorks"])
+	})
+
+	t.Run("at a terminal, shows the new claim link before the code prompt", func(t *testing.T) {
+		h := newHarness(t)
+		h.terminal = true
+		h.stdin = "123456\n"
+		h.client.On("ClaimStart", baseURI, pendingToken, startInput()).Return(newStart, nil).Once()
+		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("123456")).Return(claimedAccount, nil).Once()
+
+		r := h.run(t, "--email", email)
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stderr, "Claim link: https://app.example.com/claim/from-email (do not share this link)")
+	})
+}
+
+var claimedWithCredentials = signup.Account{
+	AccessToken:  "api-claimed",
+	AccountID:    "acct-1",
+	ProjectKey:   "default",
+	Environments: []signup.Environment{{Key: "test"}, {Key: "production"}},
+	Credentials: []signup.Credential{
+		{ProjectKey: "default", EnvironmentKey: "test", EnvironmentName: "Test", ClientSideID: "cs-test",
+			HasSDKKey: true, HasMobileKey: true, CreatedWhilePending: true},
+		{ProjectKey: "default", EnvironmentKey: "staging", EnvironmentName: "Staging", ClientSideID: "cs-staging",
+			HasSDKKey: true, HasMobileKey: false},
+	},
+	Cleanup: &signup.Cleanup{AccessTokensRevoked: 1, WebhooksRemoved: 2},
+}
+
+func TestClaimVerifyCredentials(t *testing.T) {
+	t.Run("shows the keys, the rotate commands and the cleanup", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("123456")).Return(claimedWithCredentials, nil).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		require.NoError(t, r.err)
+		assert.Contains(t, r.stdout, "Keys:\n"+
+			"  test (Test): client-side ID cs-test, SDK key: yes, mobile key: yes. Created while pending.\n"+
+			"  staging (Staging): client-side ID cs-staging, SDK key: yes, mobile key: no\n"+
+			signupcmd.RotateNote+" To rotate them, run:\n"+
+			"  ldcli environments reset-sdk-key --project-key default --environment-key test\n"+
+			"  ldcli environments reset-mobile-key --project-key default --environment-key test\n"+
+			"The claim removed: 1 access token, 2 webhooks.\n")
+		assert.NotContains(t, r.stdout, "environment-key staging", "keys made after the claim do not need a rotation")
+	})
+
+	t.Run("JSON has the credentials, the rotate commands and the cleanup", func(t *testing.T) {
+		h := newHarness(t)
+		h.output = "json"
+		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("123456")).Return(claimedWithCredentials, nil).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		require.NoError(t, r.err)
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(r.stdout), &out))
+		creds := out["credentials"].([]interface{})
+		require.Len(t, creds, 2)
+		first := creds[0].(map[string]interface{})
+		assert.Equal(t, true, first["createdWhilePending"])
+		assert.Equal(t, "cs-test", first["clientSideId"])
+		assert.Len(t, first["rotateCommands"], 2)
+		assert.NotContains(t, creds[1], "rotateCommands")
+		assert.Len(t, out["rotateCommands"], 2)
+		assert.Equal(t, signupcmd.RotateNote, out["rotateNote"])
+		assert.Equal(t, map[string]interface{}{"accessTokensRevoked": float64(1), "membersRemoved": float64(0), "webhooksRemoved": float64(2)}, out["cleanup"])
+		assert.NotContains(t, r.stdout, "api-claimed")
+	})
+
+	t.Run("an older server sends no credentials, and the output does not change", func(t *testing.T) {
+		h := newHarness(t)
+		h.client.On("ClaimVerify", baseURI, pendingToken, verifyInput("123456")).Return(claimedAccount, nil).Once()
+
+		r := h.run(t, "--email", email, "--code", "123456")
+
+		require.NoError(t, r.err)
+		assert.NotContains(t, r.stdout, "Keys:")
+		assert.NotContains(t, r.stdout, "The claim removed")
 	})
 }

@@ -768,7 +768,7 @@ func TestSignupPendingClaimPrompt(t *testing.T) {
 		assert.Contains(t, r.stderr, "Enter the code: ")
 		assert.Contains(t, r.stdout, "You claimed the account, and your trial started.")
 		assert.Equal(t, "api-claimed", h.token)
-		assert.Equal(t, []string{"api-pending 2026-12-22T10:00:00Z"}, h.saved)
+		assert.Equal(t, []string{"api-pending 2026-12-22T10:00:00Z", "api-pending"}, h.saved, "the claim start forgets the claim link expiry of the old link")
 		assert.Equal(t, 1, h.cleared)
 		assert.Equal(t, []string{"CLI Claim Completed"}, claimEvents(h))
 		assert.NotContains(t, r.stdout+r.stderr, "api-claimed")
@@ -782,7 +782,7 @@ func TestSignupPendingClaimPrompt(t *testing.T) {
 		require.NoError(t, r.err)
 		assert.Contains(t, r.stderr, "Claim this account now? Email: ")
 		assert.Contains(t, r.stdout, "You did not claim the account, so it stays pending until 2026-12-22 10:00 UTC.")
-		assert.Contains(t, r.stdout, "To claim it, open https://app.example.com/claim/tok (don't share this link) or run: ldcli claim --email <address>")
+		assert.Contains(t, r.stdout, "To claim it, open https://app.example.com/claim/tok (do not share this link) or run: ldcli claim --email <address>")
 		assert.Equal(t, "api-pending", h.token)
 		assert.Equal(t, 0, h.cleared)
 		assert.Empty(t, claimEvents(h))
@@ -965,4 +965,18 @@ func TestSignupPendingClaimLinkExpiry(t *testing.T) {
 		require.NoError(t, r.err)
 		assert.Equal(t, 2, strings.Count(r.stdout, "The claim link expires 2026-12-18 10:00 UTC."))
 	})
+}
+
+func TestSignupInlineClaimShowsTheNewClaimLink(t *testing.T) {
+	h := newTTYHarness(t, email+"\n123456\n")
+	h.client.On("ClaimStart", baseURI, "api-pending", claimStartInput()).
+		Return(signup.ClaimStartResult{ClaimURL: "https://app.example.com/claim/from-email"}, nil).Once()
+	h.client.On("ClaimVerify", baseURI, "api-pending", claimVerifyInput("123456")).Return(claimedAccount, nil).Once()
+
+	r := h.run(t)
+
+	require.NoError(t, r.err)
+	assert.Contains(t, r.stderr, "LaunchDarkly made a new claim link. The claim link that ldcli showed before does not work now.\n"+
+		"Claim link: https://app.example.com/claim/from-email (do not share this link)\n")
+	assert.Contains(t, r.stderr, "open the link in that email, or run `ldcli claim --link`")
 }

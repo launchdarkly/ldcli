@@ -270,9 +270,10 @@ func TestClaimStart(t *testing.T) {
 		server, got := newServer(t, http.StatusCreated, `{}`)
 		c := signup.NewClient(resources.NewClient("test"))
 
-		err := c.ClaimStart(server.URL, "api-pending", signup.ClaimStartInput{Email: "dev@example.com", DeviceName: "laptop"})
+		res, err := c.ClaimStart(server.URL, "api-pending", signup.ClaimStartInput{Email: "dev@example.com", DeviceName: "laptop"})
 
 		require.NoError(t, err)
+		assert.Equal(t, signup.ClaimStartResult{}, res, "an older server sends no claim link")
 		assert.Equal(t, "/internal/account/cli-claim", got.path)
 		assert.Equal(t, "api-pending", got.auth)
 		assert.JSONEq(t, `{"email":"dev@example.com","deviceName":"laptop"}`, got.body)
@@ -282,7 +283,7 @@ func TestClaimStart(t *testing.T) {
 		server, _ := newServer(t, http.StatusUnauthorized, `{"code":"unauthorized","message":"Invalid token"}`)
 		c := signup.NewClient(resources.NewClient("test"))
 
-		err := c.ClaimStart(server.URL, "api-old", signup.ClaimStartInput{Email: "dev@example.com"})
+		_, err := c.ClaimStart(server.URL, "api-old", signup.ClaimStartInput{Email: "dev@example.com"})
 
 		var apiErr *signup.APIError
 		require.ErrorAs(t, err, &apiErr)
@@ -489,4 +490,48 @@ func TestClaimStatus(t *testing.T) {
 		require.ErrorAs(t, err, &apiErr)
 		assert.Equal(t, 410, apiErr.StatusCode)
 	})
+}
+
+func TestClaimStartReadsTheNewClaimLink(t *testing.T) {
+	server, _ := newServer(t, http.StatusCreated, `{"email":"dev@example.com","outcome":"email_sent",
+		"claimUrl":"/claim/new","claimLinkExpiresAt":"2026-12-17T11:00:00Z","accountExpiresAt":"2026-12-20T10:00:00Z"}`)
+	c := signup.NewClient(resources.NewClient("test"))
+
+	res, err := c.ClaimStart(server.URL, "api-pending", signup.ClaimStartInput{Email: "dev@example.com"})
+
+	require.NoError(t, err)
+	assert.Equal(t, signup.ClaimStartResult{
+		ClaimURL:           server.URL + "/claim/new",
+		ClaimLinkExpiresAt: "2026-12-17T11:00:00Z",
+		AccountExpiresAt:   "2026-12-20T10:00:00Z",
+	}, res)
+}
+
+func TestClaimVerifyReadsCredentialsAndCleanup(t *testing.T) {
+	server, _ := newServer(t, http.StatusCreated, `{"outcome":"claimed","accessToken":"api-claimed","accountId":"acct-1",
+		"projectKey":"default","environments":[{"key":"test"}],
+		"credentials":[{"projectKey":"default","environmentKey":"test","environmentName":"Test","clientSideId":"cs-test",
+			"hasSdkKey":true,"hasMobileKey":false,"rotateSdkKeyPath":"/api/v2/projects/default/environments/test/apiKey",
+			"createdWhilePending":true}],
+		"cleanup":{"accessTokensRevoked":1,"membersRemoved":0,"webhooksRemoved":2}}`)
+	c := signup.NewClient(resources.NewClient("test"))
+
+	res, err := c.ClaimVerify(server.URL, "api-pending", signup.ClaimVerifyInput{Email: "dev@example.com", Code: "123456"})
+
+	require.NoError(t, err)
+	assert.Equal(t, []signup.Credential{{
+		ProjectKey: "default", EnvironmentKey: "test", EnvironmentName: "Test", ClientSideID: "cs-test",
+		HasSDKKey: true, RotateSDKKeyPath: "/api/v2/projects/default/environments/test/apiKey", CreatedWhilePending: true,
+	}}, res.Credentials)
+	assert.Equal(t, &signup.Cleanup{AccessTokensRevoked: 1, WebhooksRemoved: 2}, res.Cleanup)
+}
+
+func TestClaimStatusReadsClaimedAt(t *testing.T) {
+	server, _ := newServer(t, http.StatusOK, `{"state":"claimed","claimedAt":"2026-12-17T09:30:00Z"}`)
+	c := signup.NewClient(resources.NewClient("test"))
+
+	res, err := c.ClaimStatus(server.URL, "api-claimed")
+
+	require.NoError(t, err)
+	assert.Equal(t, signup.ClaimStatus{State: signup.StateClaimed, ClaimedAt: "2026-12-17T09:30:00Z"}, res)
 }
