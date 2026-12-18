@@ -107,6 +107,30 @@ LaunchDarkly CLI commands:
 - `setup` guides you through creating your first flag, connecting an SDK, and evaluating your flag in your Test environment
 - `dev-server` lets you start a local server and retrieve flag values from a LaunchDarkly source environment so you can test your code locally. For assistance starting with or running dev-server, refer to the [reference docs](https://launchdarkly.com/docs/guides/flags/ldcli-dev-server).
 
+### Signup Commands
+
+The `signup` command creates a new LaunchDarkly account. With no flags, it opens the signup page in your browser.
+
+To sign up from the terminal, give your email address. An agent can run these steps for you:
+
+```sh-session
+# Step 1: LaunchDarkly sends a six-digit code to the email address.
+ldcli signup --email dev@example.com
+
+# Step 2: Give the code. LaunchDarkly creates the account.
+ldcli signup --email dev@example.com --code 123456
+```
+
+Step 2 writes an access token with the Owner role to the configuration file. The output shows a link to set a password for the web app. The token has full control of the account, so keep the configuration file private.
+
+If you give a `--base-uri` that is not the default, step 2 also writes `base-uri` to the configuration file. Then later commands use the same LaunchDarkly instance. `ldcli login` does this too.
+
+If stdin is a terminal, step 1 asks for the code and then does step 2.
+
+If your email domain matches an existing account, step 2 creates nothing. It shows a link to join that account. To create a new account, run step 2 again with `--new-account`.
+
+If an access token is already set, `signup --email` stops and tells you to run `ldcli login`. If LaunchDarkly rejects the token in the configuration file (HTTP 401), `ldcli login` replaces it. For example, this occurs after the token expires. If the server does not support signup from the terminal, step 1 opens the signup page in your browser.
+
 ### Observability Commands
 
 The `observability` commands (alias `o11y`) query logs, traces, aggregations, and attribute keys from LaunchDarkly observability. They take the LaunchDarkly project key and your access token. You do not need the observability project ID.

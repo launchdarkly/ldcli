@@ -1,0 +1,231 @@
+package signup_test
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/launchdarkly/ldcli/internal/resources"
+	"github.com/launchdarkly/ldcli/internal/signup"
+)
+
+type request struct {
+	path string
+	body string
+}
+
+func newServer(t *testing.T, status int, body string) (*httptest.Server, *request) {
+	t.Helper()
+	got := &request{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got.path = r.URL.Path
+		got.body = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(server.Close)
+
+	return server, got
+}
+
+func TestStart(t *testing.T) {
+	t.Run("sends the email and the device name", func(t *testing.T) {
+		server, got := newServer(t, http.StatusCreated, `{"email":"dev@example.com","outcome":"email_sent"}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		err := c.Start(server.URL, signup.StartInput{Email: "dev@example.com", DeviceName: "laptop"})
+
+		require.NoError(t, err)
+		assert.Equal(t, "/internal/account/cli-signup", got.path)
+		assert.JSONEq(t, `{"email":"dev@example.com","deviceName":"laptop"}`, got.body)
+	})
+
+	t.Run("returns ErrNotAvailable for a 404", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusNotFound, ``)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		err := c.Start(server.URL, signup.StartInput{Email: "dev@example.com"})
+
+		assert.ErrorIs(t, err, signup.ErrNotAvailable)
+	})
+
+	t.Run("returns an APIError with the code and message", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusTooManyRequests, `{"code":"rate_limited","message":"Too many requests"}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		err := c.Start(server.URL, signup.StartInput{Email: "dev@example.com"})
+
+		var apiErr *signup.APIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
+		assert.Equal(t, "rate_limited", apiErr.Code)
+		assert.Equal(t, "Too many requests", apiErr.Error())
+	})
+}
+
+func TestVerify(t *testing.T) {
+	input := signup.VerifyInput{Email: "dev@example.com", Code: "123456", DeviceName: "laptop", NewAccount: true}
+
+	t.Run("returns the account", func(t *testing.T) {
+		server, got := newServer(t, http.StatusCreated, `{
+			"outcome": "account_created",
+			"accessToken": "api-123",
+			"accountId": "acct-1",
+			"projectKey": "default",
+			"environments": [{"key": "test", "name": "Test", "clientSideId": "cs-test"}, {"key": "production", "name": "Production", "clientSideId": "cs-prod"}],
+			"passwordResetUrl": "https://app.example.com/reset/abc"
+		}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		res, err := c.Verify(server.URL, input)
+
+		require.NoError(t, err)
+		assert.Equal(t, "/internal/account/cli-signup/verify", got.path)
+		assert.JSONEq(t, `{"email":"dev@example.com","code":"123456","deviceName":"laptop","newAccount":true}`, got.body)
+		require.NotNil(t, res.Account)
+		assert.Equal(t, "api-123", res.Account.AccessToken)
+		assert.Equal(t, "acct-1", res.Account.AccountID)
+		assert.Equal(t, "default", res.Account.ProjectKey)
+		assert.Equal(t, []signup.Environment{{Key: "test", Name: "Test", ClientSideID: "cs-test"}, {Key: "production", Name: "Production", ClientSideID: "cs-prod"}}, res.Account.Environments)
+		assert.Equal(t, "https://app.example.com/reset/abc", res.Account.PasswordResetURL)
+		assert.Empty(t, res.JoinURL)
+	})
+
+	t.Run("makes the join path of a domain match absolute", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusOK, `{"outcome":"domain_match","joinUrl":"/welcome/onboard-tok"}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		res, err := c.Verify(server.URL, input)
+
+		require.NoError(t, err)
+		assert.Nil(t, res.Account)
+		assert.Equal(t, server.URL+"/welcome/onboard-tok", res.JoinURL)
+	})
+
+	t.Run("keeps an absolute join URL", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusOK, `{"outcome":"domain_match","joinUrl":"https://app.example.com/welcome/xyz"}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		res, err := c.Verify(server.URL, input)
+
+		require.NoError(t, err)
+		assert.Equal(t, "https://app.example.com/welcome/xyz", res.JoinURL)
+	})
+
+	t.Run("returns an error for a domain match with no join URL", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusOK, `{"outcome":"domain_match"}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		_, err := c.Verify(server.URL, input)
+
+		assert.ErrorContains(t, err, "no join link")
+	})
+
+	t.Run("returns an APIError for the trial limit", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusForbidden, `{"code":"trial_limit_reached","message":"This email address is already in the most trial accounts allowed. Run ldcli login to use an existing account."}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		_, err := c.Verify(server.URL, input)
+
+		var apiErr *signup.APIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, signup.CodeTrialLimit, apiErr.Code)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+	})
+
+	t.Run("returns an APIError for an existing account", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusConflict, `{"code":"account_exists","message":"This email address already has a LaunchDarkly account. Run ldcli login to use it."}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		_, err := c.Verify(server.URL, input)
+
+		var apiErr *signup.APIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, signup.CodeAccountExists, apiErr.Code)
+		assert.Equal(t, http.StatusConflict, apiErr.StatusCode)
+	})
+
+	t.Run("returns the attempts left for a wrong code", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusBadRequest, `{"message":"Invalid verification code.","attemptsRemaining":3}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		_, err := c.Verify(server.URL, input)
+
+		var apiErr *signup.APIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+		assert.Empty(t, apiErr.Code)
+		assert.Equal(t, "Invalid verification code.", apiErr.Message)
+		require.NotNil(t, apiErr.AttemptsRemaining)
+		assert.Equal(t, 3, *apiErr.AttemptsRemaining)
+	})
+
+	t.Run("returns no attempts for an expired code", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusBadRequest, `{"message":"Verification code has expired. Please request a new code."}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		_, err := c.Verify(server.URL, input)
+
+		var apiErr *signup.APIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Nil(t, apiErr.AttemptsRemaining)
+	})
+
+	t.Run("returns Retry-After for the IP lockout", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"code":"rate_limited","message":"Too many requests, please try again later"}`))
+		}))
+		t.Cleanup(server.Close)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		_, err := c.Verify(server.URL, input)
+
+		var apiErr *signup.APIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, signup.CodeRateLimited, apiErr.Code)
+		assert.Equal(t, "60", apiErr.RetryAfter)
+	})
+
+	t.Run("returns ErrNotAvailable for a 404", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusNotFound, `{"code":"not_found","message":"Not found"}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		_, err := c.Verify(server.URL, input)
+
+		assert.ErrorIs(t, err, signup.ErrNotAvailable)
+	})
+
+	t.Run("returns an error for a response with no token and no join URL", func(t *testing.T) {
+		server, _ := newServer(t, http.StatusOK, `{}`)
+		c := signup.NewClient(resources.NewClient("test"))
+
+		_, err := c.Verify(server.URL, input)
+
+		assert.ErrorContains(t, err, "no access token")
+	})
+}
+
+func TestIsCodeError(t *testing.T) {
+	for _, code := range []string{"invalid_code", "code_expired", "max_attempts"} {
+		assert.True(t, signup.IsCodeError(code), code)
+	}
+	for _, code := range []string{"", "invalid_request", "rate_limited"} {
+		assert.False(t, signup.IsCodeError(code), code)
+	}
+}
+
+func TestIsTrialLimit(t *testing.T) {
+	assert.True(t, signup.IsTrialLimit("trial_limit_reached"))
+	assert.True(t, signup.IsTrialLimit("trial_account_limit"))
+	assert.False(t, signup.IsTrialLimit("forbidden"))
+	assert.False(t, signup.IsTrialLimit(""))
+}

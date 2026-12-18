@@ -175,6 +175,17 @@ func GetConfigFile() string {
 	return filepath.Join(configFilePath, "config.yml")
 }
 
+// StoredAccessToken returns the access token in the config file, or "" if the
+// file has no access token.
+func StoredAccessToken(filename string) (string, error) {
+	config, err := New(filename, os.ReadFile)
+	if err != nil {
+		return "", err
+	}
+
+	return config.AccessToken, nil
+}
+
 // CheckNoTokenExists checks if the config file already contains an access token and returns an error if it does.
 func CheckNoTokenExists(filename string) error {
 	config, err := New(filename, os.ReadFile)

@@ -182,6 +182,29 @@ func (c *Client) SendSetupFlagToggledEvent(on bool, count int, duration_ms int64
 	)
 }
 
+// SendSignupStartedEvent tracks a signup start. The method is "email_code" when
+// the server sent a code, or "browser" when the CLI opened the signup page.
+func (c *Client) SendSignupStartedEvent(method string) {
+	c.sendEvent(
+		"CLI Signup Started",
+		map[string]interface{}{
+			"method": method,
+		},
+		nil,
+	)
+}
+
+// SendSignupCompletedEvent tracks a signup that created an account.
+func (c *Client) SendSignupCompletedEvent(newAccount bool) {
+	c.sendEvent(
+		"CLI Signup Completed",
+		map[string]interface{}{
+			"newAccount": newAccount,
+		},
+		nil,
+	)
+}
+
 func (c *Client) SendDevServerUIEvent(name string, properties map[string]interface{}) {
 	if !c.reserveUIAnalyticsSlot() {
 		return
