@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/launchdarkly/ldcli/internal/dev_server/adapters/internal"
+	"github.com/launchdarkly/ldcli/internal/apiutil"
 	"github.com/pkg/errors"
 
 	ldapi "github.com/launchdarkly/api-client-go/v24"
@@ -68,9 +68,9 @@ const (
 	flagsConcurrency = 6
 )
 
-// getFlags pages the flags list concurrently (see internal.FetchPagesConcurrently).
+// getFlags pages the flags list concurrently (see apiutil.FetchPagesConcurrently).
 func (a apiClientApi) getFlags(ctx context.Context, projectKey string) ([]ldapi.FeatureFlag, error) {
-	return internal.FetchPagesConcurrently(flagsPageSize, flagsConcurrency, func(offset int64) ([]ldapi.FeatureFlag, error) {
+	return apiutil.FetchPagesConcurrently(flagsPageSize, flagsConcurrency, func(offset int64) ([]ldapi.FeatureFlag, error) {
 		return a.getFlagsPage(ctx, projectKey, offset)
 	})
 }
@@ -80,7 +80,7 @@ func (a apiClientApi) getFlagsPage(ctx context.Context, projectKey string, offse
 		Filter("purpose:all+!(holdout)").
 		Limit(flagsPageSize).
 		Offset(offset)
-	flags, err := internal.Retry429s(query.Execute)
+	flags, err := apiutil.Retry429s(query.Execute)
 	if err != nil {
 		return nil, err
 	}

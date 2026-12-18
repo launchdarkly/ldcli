@@ -120,6 +120,49 @@ ldcli observability keys --project default --product-type logs --key service_nam
 
 These commands print compact text by default, also when stdout is not a terminal. To get the full records as JSON, use `--json`. If `aggregate` shows a sample factor, the values are estimates. For exact counts, use a shorter time range.
 
+### Scan Command
+
+The `scan` command finds where flags are evaluated in your source code. It finds SDK calls, React hooks, and wrappers such as generated flag accessors. Without `--live`, the command reads code only. It does not call the LaunchDarkly API and does not need an access token. Each flag record has `projectKey` and `flagKey`, so you can give it to API commands or to the LaunchDarkly MCP server.
+
+```sh-session
+ldcli scan . --project default
+```
+
+Each flag record has the call sites and the accessor definitions. The scan supports TypeScript, TSX, JavaScript, and Go. If you scan a part of a repository, the scan also reads the wrapper definitions in the rest of that repository.
+
+To scan more than one repository together, give more than one directory. The calls of a repository resolve against its own accessor definitions first, then against those of the other repositories. Each record then has a `repo` field, with the name from the git origin URL.
+
+```sh-session
+ldcli scan ~/code/app ~/code/flag-definitions
+```
+
+The scan knows the names of the LaunchDarkly SDK methods and hooks. To find your own wrappers, put a `.ldcli-scan.yml` file in the root of the repository. The scan reads the nearest file, from the scanned directory up to the first directory that has a `.git` entry.
+
+```yaml
+# Go functions that create a flag accessor, with the type of the value.
+goWrapperFactories:
+  NewBool: bool
+  NewString: string
+# Go methods that evaluate a flag, with the position of the flag key and of the default value.
+goVariationMethods:
+  BoolVariationWithContext: {flagKeyArg: 1, defaultArg: 3}
+# TypeScript functions that create a flag accessor.
+tsWrapperFactories: [createFlag]
+# Where to find accessor definitions outside the scanned directory.
+# The marker defaults to go.mod for go and .git for typescript and tsx.
+definitionPatterns:
+  - {lang: go, contains: flags.New}
+  - {lang: typescript, contains: createFlag}
+```
+
+With `--live`, each flag record also gets its state from the LaunchDarkly API. If the project has no flag with that key, the status is `missing`. Code that evaluates a missing flag always gets its default value. The `defaultCheck` field is `differs-from-off` if a code default is not the off variation. The `defaultMismatchEnvs` field lists the environments where this happens. If part of the code uses another project, pass `--project <dir>=<key>` for that directory. To write an HTML page in place of JSON, pass `--html <file>` or `--open`.
+
+```sh-session
+ldcli scan . --project default --project apps/admin=admin --live --open
+```
+
+
+
 ### Resource Commands
 
 Resource commands mirror the LaunchDarkly API and make requests for a given resource. To see a full list of resources supported by the CLI, enter `ldcli --help` into your terminal.

@@ -1,4 +1,4 @@
-package internal
+package apiutil
 
 import (
 	"net/http"

@@ -26,6 +26,7 @@ import (
 	memberscmd "github.com/launchdarkly/ldcli/cmd/members"
 	observabilitycmd "github.com/launchdarkly/ldcli/cmd/observability"
 	resourcecmd "github.com/launchdarkly/ldcli/cmd/resources"
+	scancmd "github.com/launchdarkly/ldcli/cmd/scan"
 	sdkactivecmd "github.com/launchdarkly/ldcli/cmd/sdk_active"
 	setupcmd "github.com/launchdarkly/ldcli/cmd/setup"
 	signupcmd "github.com/launchdarkly/ldcli/cmd/signup"
@@ -133,9 +134,7 @@ var authExemptCommands = map[string]bool{
 func clearAccessTokenRequirement(cmd *cobra.Command) {
 	for c := cmd; c != nil; c = c.Parent() {
 		if authExemptCommands[c.Name()] {
-			if f := cmd.Flags().Lookup(cliflags.AccessTokenFlag); f != nil {
-				delete(f.Annotations, cobra.BashCompOneRequiredFlag)
-			}
+			cliflags.DropAccessTokenRequirement(cmd)
 			return
 		}
 	}
@@ -319,6 +318,7 @@ func NewRootCommand(
 		analyticsTrackerFn,
 	))
 	cmd.AddCommand(synccmd.NewSyncCmd(clients.ResourcesClient, analyticsTrackerFn))
+	cmd.AddCommand(scancmd.NewScanCmd(analyticsTrackerFn))
 	cmd.AddCommand(whoamicmd.NewWhoAmICmd(clients.ResourcesClient))
 	resourcecmd.AddAllResourceCmds(cmd, clients.ResourcesClient, analyticsTrackerFn)
 
