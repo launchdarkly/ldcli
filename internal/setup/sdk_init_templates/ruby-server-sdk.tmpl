@@ -1,6 +1,13 @@
 require 'ldclient-rb'
 # --- init ---
-ld_client = LaunchDarkly::LDClient.new("{{.SDKKey}}")
+# Read LAUNCHDARKLY_SDK_KEY from .env. A variable that is already set in the
+# environment wins. A missing .env file is not an error.
+require 'dotenv/load'
+ld_sdk_key = ENV["LAUNCHDARKLY_SDK_KEY"]
+if ld_sdk_key.nil? || ld_sdk_key.empty?
+  raise "LAUNCHDARKLY_SDK_KEY is not set. Add it to .env or set it in the environment."
+end
+ld_client = LaunchDarkly::LDClient.new(ld_sdk_key)
 
 context = LaunchDarkly::LDContext.create({
   key: "example-user-key",

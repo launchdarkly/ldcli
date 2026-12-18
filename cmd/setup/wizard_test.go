@@ -408,7 +408,8 @@ func TestWizard_SelectSDK_PlanUsesDetectedPackageManager(t *testing.T) {
 	next2, _ := next.(wizardModel).Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m3 := next2.(wizardModel)
 
-	assert.Equal(t, "bundle add launchdarkly-server-sdk", m3.planInstallCmd)
+	// The plan also adds the dotenv gem, which the init code uses to read .env.
+	assert.Equal(t, "bundle add launchdarkly-server-sdk && bundle add dotenv", m3.planInstallCmd)
 }
 
 // selectOtherSDK moves focus to the list of non-detected SDKs and highlights id.

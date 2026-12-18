@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -413,9 +414,9 @@ func TestInstall_Dotnet_SolutionLayout_TargetsTheProject(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "src/MyApp"), 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "src/MyApp/MyApp.csproj"), []byte("<Project/>"), 0600))
 
-	var got []string
+	var got [][]string
 	installer := PackageInstaller{run: func(_ string, args []string) ([]byte, error) {
-		got = args
+		got = append(got, args)
 		return nil, nil
 	}}
 
@@ -424,8 +425,12 @@ func TestInstall_Dotnet_SolutionLayout_TargetsTheProject(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, result.Success)
 	// A bare `dotnet add package` fails when the working directory holds no project.
-	assert.Equal(t, []string{"dotnet", "add", "package", "LaunchDarkly.ServerSdk",
-		"--project", filepath.Join("src", "MyApp", "MyApp.csproj")}, got)
+	// The .env library goes to the same project.
+	project := filepath.Join("src", "MyApp", "MyApp.csproj")
+	assert.Equal(t, [][]string{
+		{"dotnet", "add", "package", "LaunchDarkly.ServerSdk", "--project", project},
+		{"dotnet", "add", "package", "DotNetEnv", "--project", project},
+	}, got)
 }
 
 func TestInstall_Dotnet_SingleRootProject_RunsBareCommand(t *testing.T) {
@@ -433,16 +438,19 @@ func TestInstall_Dotnet_SingleRootProject_RunsBareCommand(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "MyApp.csproj"), []byte("<Project/>"), 0600))
 
-	var got []string
+	var got [][]string
 	installer := PackageInstaller{run: func(_ string, args []string) ([]byte, error) {
-		got = args
+		got = append(got, args)
 		return nil, nil
 	}}
 
 	_, err := installer.Install(dir, &DetectResult{SDKID: "dotnet-server-sdk", PackageManager: "dotnet"})
 
 	require.NoError(t, err)
-	assert.Equal(t, []string{"dotnet", "add", "package", "LaunchDarkly.ServerSdk"}, got)
+	assert.Equal(t, [][]string{
+		{"dotnet", "add", "package", "LaunchDarkly.ServerSdk"},
+		{"dotnet", "add", "package", "DotNetEnv"},
+	}, got)
 }
 
 // Adding the SDK to an arbitrary assembly is worse than saying which projects exist.
@@ -712,16 +720,16 @@ func TestInstall_VenvWithoutPip_LeavesUvAlone(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "bin"), 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "pyvenv.cfg"), []byte("home = /usr\n"), 0600))
 
-	var ran []string
+	var ran [][]string
 	installer := PackageInstaller{
-		run: func(_ string, args []string) ([]byte, error) { ran = args; return nil, nil },
+		run: func(_ string, args []string) ([]byte, error) { ran = append(ran, args); return nil, nil },
 	}
 
 	result, err := installer.Install(dir, &DetectResult{SDKID: "python-server-sdk", PackageManager: "uv"})
 
 	require.NoError(t, err)
 	assert.True(t, result.Success)
-	assert.Equal(t, []string{"uv", "add", "launchdarkly-server-sdk"}, ran)
+	assert.Equal(t, [][]string{{"uv", "add", "launchdarkly-server-sdk"}, {"uv", "add", "python-dotenv"}}, ran)
 }
 
 // The PEP 668 reason says not to run that pip, so the done screen must not offer it
@@ -808,7 +816,7 @@ func TestInstall_PipManifestAlreadyRecorded_NoWarning(t *testing.T) {
 	stubPath(t, "pip3")
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "requirements.txt"),
-		[]byte("flask\nlaunchdarkly-server-sdk\n"), 0600))
+		[]byte("flask\nlaunchdarkly-server-sdk\npython-dotenv\n"), 0600))
 	installer := PackageInstaller{run: func(string, []string) ([]byte, error) { return nil, nil }}
 
 	result, err := installer.Install(dir, &DetectResult{SDKID: "python-server-sdk"})
@@ -873,7 +881,7 @@ func TestInstall_PinnedSdkVersion_NoWarning(t *testing.T) {
 	stubPath(t, "pip3")
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "requirements.txt"),
-		[]byte("flask\nlaunchdarkly-server-sdk==9.16.1\n"), 0600))
+		[]byte("flask\nlaunchdarkly-server-sdk==9.16.1\npython-dotenv==1.0.1\n"), 0600))
 	installer := PackageInstaller{run: func(string, []string) ([]byte, error) { return nil, nil }}
 
 	result, err := installer.Install(dir, &DetectResult{SDKID: "python-server-sdk"})
@@ -938,4 +946,107 @@ func TestInstall_OtherEcosystemErrorsKeepTheirText(t *testing.T) {
 			assert.NotContains(t, err.Error(), "packageManager field")
 		})
 	}
+}
+
+// The init code reads .env with a small library, so Install adds it with the same
+// tool as the SDK.
+func TestInstall_AddsEnvLoader(t *testing.T) {
+	tests := []struct {
+		sdkID, pm, tool string
+		want            [][]string
+	}{
+		{"python-server-sdk", "poetry", "poetry", [][]string{{"poetry", "add", "launchdarkly-server-sdk"}, {"poetry", "add", "python-dotenv"}}},
+		{"go-server-sdk", "go", "go", [][]string{{"go", "get", "github.com/launchdarkly/go-server-sdk/v7"}, {"go", "get", "github.com/joho/godotenv"}}},
+		{"ruby-server-sdk", "bundle", "bundle", [][]string{{"bundle", "add", "launchdarkly-server-sdk"}, {"bundle", "add", "dotenv"}}},
+		{"node-server", "npm", "npm", [][]string{{"npm", "install", "@launchdarkly/node-server-sdk"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.sdkID, func(t *testing.T) {
+			stubVirtualEnv(t, "")
+			stubPath(t, tt.tool)
+			var ran [][]string
+			installer := PackageInstaller{run: func(_ string, args []string) ([]byte, error) {
+				ran = append(ran, args)
+				return nil, nil
+			}}
+
+			result, err := installer.Install(t.TempDir(), &DetectResult{SDKID: tt.sdkID, PackageManager: tt.pm})
+
+			require.NoError(t, err)
+			assert.True(t, result.Success)
+			assert.Equal(t, tt.want, ran)
+			if len(tt.want) == 2 {
+				assert.Equal(t, strings.Join(tt.want[1], " "), result.EnvLoaderCommand)
+				assert.NotEmpty(t, result.EnvLoaderPackage)
+			} else {
+				assert.Empty(t, result.EnvLoaderPackage, "Node.js needs no library")
+			}
+		})
+	}
+}
+
+// A project that already has the SDK still gets the .env library, and a project
+// that has both gets nothing.
+func TestInstall_EnvLoader_SkipsWhatTheProjectHas(t *testing.T) {
+	stubPath(t, "bundle")
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Gemfile"), []byte("gem \"launchdarkly-server-sdk\"\n"), 0600))
+	var ran [][]string
+	installer := PackageInstaller{run: func(_ string, args []string) ([]byte, error) {
+		ran = append(ran, args)
+		return nil, nil
+	}}
+
+	result, err := installer.Install(dir, &DetectResult{SDKID: "ruby-server-sdk", PackageManager: "bundle"})
+	require.NoError(t, err)
+	assert.True(t, result.AlreadyInstalled)
+	assert.Equal(t, [][]string{{"bundle", "add", "dotenv"}}, ran)
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Gemfile"),
+		[]byte("gem \"launchdarkly-server-sdk\"\ngem \"dotenv\"\n"), 0600))
+	ran = nil
+	result, err = installer.Install(dir, &DetectResult{SDKID: "ruby-server-sdk", PackageManager: "bundle"})
+	require.NoError(t, err)
+	assert.True(t, result.Success)
+	assert.Empty(t, ran)
+	assert.Empty(t, result.EnvLoaderCommand)
+}
+
+func TestInstall_EnvLoaderFailure_FailsTheInstall(t *testing.T) {
+	stubPath(t, "go")
+	installer := PackageInstaller{run: func(_ string, args []string) ([]byte, error) {
+		if args[len(args)-1] == "github.com/joho/godotenv" {
+			return []byte("no network"), errors.New("exit status 1")
+		}
+		return nil, nil
+	}}
+
+	result, err := installer.Install(t.TempDir(), &DetectResult{SDKID: "go-server-sdk", PackageManager: "go"})
+
+	require.NoError(t, err)
+	assert.False(t, result.Success)
+	assert.True(t, result.Failed)
+	assert.Equal(t, "go get github.com/joho/godotenv", result.Command)
+	assert.Contains(t, result.FailureReason, "no network")
+}
+
+func TestInstall_Java_NamesTheEnvLoader(t *testing.T) {
+	result, err := PackageInstaller{}.Install(t.TempDir(), &DetectResult{SDKID: "java-server-sdk"})
+	require.NoError(t, err)
+	assert.False(t, result.Success)
+	assert.Equal(t, "io.github.cdimascio:dotenv-java", result.EnvLoaderPackage)
+}
+
+func TestPlannedInstallCommand(t *testing.T) {
+	stubVirtualEnv(t, "")
+	assert.Equal(t, "go get github.com/launchdarkly/go-server-sdk/v7 && go get github.com/joho/godotenv",
+		PlannedInstallCommand("", "go-server-sdk", "go"))
+	assert.Equal(t, "npm install @launchdarkly/node-server-sdk", PlannedInstallCommand("", "node-server", "npm"))
+
+	// A project that has the SDK still needs the library, and then nothing.
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("require github.com/launchdarkly/go-server-sdk/v7 v7.0.0\n"), 0600))
+	assert.Equal(t, "go get github.com/joho/godotenv", PlannedInstallCommand(dir, "go-server-sdk", "go"))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("require (\n\tgithub.com/launchdarkly/go-server-sdk/v7 v7.0.0\n\tgithub.com/joho/godotenv v1.5.1\n)\n"), 0600))
+	assert.Equal(t, "", PlannedInstallCommand(dir, "go-server-sdk", "go"))
 }

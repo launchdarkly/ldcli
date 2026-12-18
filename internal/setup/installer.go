@@ -28,7 +28,66 @@ type InstallResult struct {
 	// Warning carries something the user has to act on even though the install
 	// worked, so success is not reported as though nothing were left to do.
 	Warning string `json:"warning,omitempty"`
-	Success bool   `json:"success"`
+	// EnvLoaderPackage is the library that the init code uses to read .env, for
+	// example python-dotenv. It is empty for an SDK that needs none.
+	EnvLoaderPackage string `json:"env_loader_package,omitempty"`
+	// EnvLoaderCommand is the command that installed EnvLoaderPackage. It is empty
+	// when the project already had the library or when the install is manual.
+	EnvLoaderCommand string `json:"env_loader_command,omitempty"`
+	Success          bool   `json:"success"`
+}
+
+// envLoaderPackages names, for each server-side SDK, the library that the init
+// code uses to read LAUNCHDARKLY_SDK_KEY from .env. Node.js needs none, because
+// process.loadEnvFile is part of Node.js 20.12 and later.
+var envLoaderPackages = map[string]string{
+	"python-server-sdk": "python-dotenv",
+	"go-server-sdk":     "github.com/joho/godotenv",
+	"ruby-server-sdk":   "dotenv",
+	"dotnet-server-sdk": "DotNetEnv",
+	"java-server-sdk":   "io.github.cdimascio:dotenv-java",
+}
+
+// EnvLoaderPackage returns the library that the init code for sdkID uses to read
+// .env, or an empty string when it needs none.
+func EnvLoaderPackage(sdkID string) string {
+	return envLoaderPackages[sdkID]
+}
+
+// envLoaderInstallArgs returns the command that installs the .env library for
+// sdkID with the same tool and options as the SDK. It returns nil when the SDK
+// needs no library or has no install command.
+func envLoaderInstallArgs(dir, sdkID, packageManager string) []string {
+	loader := EnvLoaderPackage(sdkID)
+	args, pkg := InstallArgs(dir, sdkID, packageManager)
+	if loader == "" || len(args) == 0 {
+		return nil
+	}
+	out := make([]string, len(args))
+	for i, a := range args {
+		if a == pkg {
+			a = loader
+		}
+		out[i] = a
+	}
+	return out
+}
+
+// PlannedInstallCommand returns the commands that Install will run in dir for the
+// SDK and its .env library, joined with "&&", for a plan or a dry run. It leaves
+// out a package that the project already lists, so an empty string means that
+// there is nothing to install. With an empty dir it returns every command.
+func PlannedInstallCommand(dir, sdkID, packageManager string) string {
+	var cmds []string
+	if args, pkg := InstallArgs(dir, sdkID, packageManager); len(args) > 0 &&
+		(dir == "" || !isPackageInstalled(dir, sdkID, pkg)) {
+		cmds = append(cmds, strings.Join(args, " "))
+	}
+	if loader := envLoaderInstallArgs(dir, sdkID, packageManager); loader != nil &&
+		(dir == "" || !isPackageInstalled(dir, sdkID, EnvLoaderPackage(sdkID))) {
+		cmds = append(cmds, strings.Join(loader, " "))
+	}
+	return strings.Join(cmds, " && ")
 }
 
 // RequiresManualInstall reports whether the SDK has no automated package-manager
@@ -72,11 +131,70 @@ var manualInstallSDKs = map[string]bool{
 	"ios-client-sdk":     true,
 }
 
-// Install runs the appropriate package manager command to add the SDK dependency.
+// Install runs the appropriate package manager command to add the SDK dependency,
+// then adds the library that the init code uses to read .env.
 // For SDKs that require manual installation (e.g. Java, Android, Swift), Install
 // returns a result with Success=false without returning an error. An unknown SDK
 // ID returns an error.
 func (p PackageInstaller) Install(dir string, detection *DetectResult) (*InstallResult, error) {
+	res, err := p.installSDK(dir, detection)
+	if err != nil {
+		return nil, err
+	}
+	res.EnvLoaderPackage = EnvLoaderPackage(detection.SDKID)
+	if res.EnvLoaderPackage == "" || !res.Success {
+		return res, nil
+	}
+	return p.installEnvLoader(dir, detection, res), nil
+}
+
+// installEnvLoader adds the .env library that the init code needs, with the same
+// tool as the SDK. If the project already lists the library, it does nothing. A
+// failure marks the result as failed, because the init code does not run without
+// the library.
+func (p PackageInstaller) installEnvLoader(dir string, detection *DetectResult, res *InstallResult) *InstallResult {
+	loader := res.EnvLoaderPackage
+	if isPackageInstalled(dir, detection.SDKID, loader) {
+		return res
+	}
+	args := envLoaderInstallArgs(dir, detection.SDKID, detection.PackageManager)
+	if detection.SDKID == "dotnet-server-sdk" {
+		target, reason := dotnetProjectArg(dir)
+		if reason != "" {
+			res.Success, res.Failed = false, true
+			res.FailureReason = strings.ReplaceAll(reason, res.Package, loader)
+			return res
+		}
+		args = append(args, target...)
+	}
+	if reason := missingToolReason(args[0]); reason != "" {
+		res.Success, res.Failed = false, true
+		res.FailureReason = reason
+		return res
+	}
+
+	runner := p.run
+	if runner == nil {
+		runner = execRun
+	}
+	command := strings.Join(args, " ")
+	res.EnvLoaderCommand = command
+	if out, err := runner(dir, args); err != nil {
+		res.Success, res.Failed = false, true
+		res.Command = command
+		res.FailureReason = fmt.Sprintf("%s: %s\n%s", command, err, strings.TrimSpace(string(out)))
+		return res
+	}
+	if w := unrecordedDependencyWarning(dir, loader, args); w != "" {
+		if res.Warning != "" {
+			res.Warning += " "
+		}
+		res.Warning += w
+	}
+	return res
+}
+
+func (p PackageInstaller) installSDK(dir string, detection *DetectResult) (*InstallResult, error) {
 	args, pkg := InstallArgs(dir, detection.SDKID, detection.PackageManager)
 	if len(args) == 0 {
 		if !manualInstallSDKs[detection.SDKID] {
@@ -552,6 +670,11 @@ func resolveNodePM(pm string) string {
 // and unknowns.
 func IsInstalled(dir, sdkID string) bool {
 	_, pkg := InstallArgs(dir, sdkID, "")
+	return isPackageInstalled(dir, sdkID, pkg)
+}
+
+// isPackageInstalled reports whether the manifests that sdkID uses list pkg.
+func isPackageInstalled(dir, sdkID, pkg string) bool {
 	if pkg == "" {
 		return false
 	}

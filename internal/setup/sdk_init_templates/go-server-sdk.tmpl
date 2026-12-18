@@ -1,12 +1,22 @@
 import (
 	"fmt"
+	"log"
+	"os"
 	"time"
 
+	"github.com/joho/godotenv"
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 	ld "github.com/launchdarkly/go-server-sdk/v7"
 )
 // --- init ---
-ldClient, _ := ld.MakeClient("{{.SDKKey}}", 5*time.Second)
+// Read LAUNCHDARKLY_SDK_KEY from .env. A variable that is already set in the
+// environment wins. A missing .env file is not an error.
+_ = godotenv.Load()
+ldSDKKey := os.Getenv("LAUNCHDARKLY_SDK_KEY")
+if ldSDKKey == "" {
+	log.Fatal("LAUNCHDARKLY_SDK_KEY is not set. Add it to .env or set it in the environment.")
+}
+ldClient, _ := ld.MakeClient(ldSDKKey, 5*time.Second)
 
 context := ldcontext.NewBuilder("example-user-key").
 	Name("Example User").

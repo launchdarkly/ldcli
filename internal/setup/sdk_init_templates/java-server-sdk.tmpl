@@ -1,7 +1,15 @@
 import com.launchdarkly.sdk.*;
 import com.launchdarkly.sdk.server.*;
+import io.github.cdimascio.dotenv.Dotenv;
 // --- init ---
-LDClient ldClient = new LDClient("{{.SDKKey}}");
+// Read LAUNCHDARKLY_SDK_KEY from .env. A variable that is already set in the
+// environment wins. A missing .env file is not an error.
+Dotenv dotenv = Dotenv.configure().ignoreIfMissing().load();
+String ldSdkKey = dotenv.get("LAUNCHDARKLY_SDK_KEY");
+if (ldSdkKey == null || ldSdkKey.isEmpty()) {
+    throw new IllegalStateException("LAUNCHDARKLY_SDK_KEY is not set. Add it to .env or set it in the environment.");
+}
+LDClient ldClient = new LDClient(ldSdkKey);
 
 LDContext context = LDContext.builder("example-user-key")
     .name("Example User")
