@@ -201,13 +201,14 @@ func getAllSourceMapFiles(path string) ([]SourceMapFile, error) {
 				return err
 			}
 
+			name := filepath.ToSlash(relPath)
 			files = append(files, SourceMapFile{
 				Path: filePath,
-				Name: relPath,
+				Name: name,
 			})
 
-			routeGroupRemovedPath := routeGroupPattern.ReplaceAllString(relPath, "")
-			if routeGroupRemovedPath != relPath {
+			routeGroupRemovedPath := routeGroupPattern.ReplaceAllString(name, "")
+			if routeGroupRemovedPath != name {
 				files = append(files, SourceMapFile{
 					Path: filePath,
 					Name: routeGroupRemovedPath,
