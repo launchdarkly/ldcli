@@ -34,7 +34,7 @@
     "@typescript-eslint/eslint-plugin": "8.73.0",
     "@typescript-eslint/parser": "8.73.0",
     "@vitejs/plugin-react": "4.5.0",
-    "eslint": "8.57.0",
+    "eslint": "9.0.0",
     "eslint-plugin-react": "7.37.4",
     "eslint-plugin-react-hooks": "4.6.2",
     "eslint-plugin-react-refresh": "0.4.7",
@@ -52,6 +52,13 @@
     "@remix-run/router": "1.23.3",
     "@typescript-eslint/typescript-estree": {
       "minimatch": "11.0.8"
+    },
+    "@launchpad-ui/markdown": {
+      "isomorphic-dompurify": "2.27.0"
+    },
+    "jsdom": {
+      ".": "27.0.1",
+      "parse5": "8.1.1"
     }
   }
 }
