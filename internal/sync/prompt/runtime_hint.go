@@ -13,8 +13,8 @@ import (
 )
 
 // The names in this file come from the code-defined prompts API of the AI
-// SDK. That API is a draft, so keep every name here, in one place, and
-// change them here when the SDK changes them.
+// SDK. Keep every name here, in one place, and change them here when the SDK
+// changes them.
 const (
 	pythonResolvePrompt          = "resolve_prompt"
 	pythonResolveOpenAIAgent     = "resolve_openai_agent"
@@ -46,7 +46,6 @@ const (
 
 const (
 	runtimeHintIntro = "Note: Your app must call the AI SDK at runtime to use targeting, rollouts, and monitoring for this prompt:"
-	runtimeHintDraft = "This call matches the code-defined prompts API of the AI SDK. That API is a draft, and the names can change."
 )
 
 // resolveCall is the resolve call of one framework, with the name of the
@@ -96,7 +95,7 @@ func runtimeHint(id ResourceID, reference syncdomain.Reference, call string) []s
 		line = fmt.Sprintf("Call %s (Python), %s (TypeScript), or %s (Go) with key %q and linked variation %q.",
 			pythonResolvePrompt, typeScriptResolvePrompt, goResolvePrompt, configKey, variationKey)
 	}
-	return []string{runtimeHintIntro, "  " + line, runtimeHintDraft}
+	return []string{runtimeHintIntro, "  " + line}
 }
 
 // linkedCall returns the framework call that defines the value a reference
