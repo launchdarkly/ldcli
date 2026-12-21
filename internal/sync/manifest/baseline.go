@@ -31,6 +31,37 @@ func (baseline Baseline) Stale(id syncdomain.ResourceID) bool {
 	return baseline.Lock.Resources[lockIndex].Fingerprint != baseline.remote.Resources[remoteIndex].Fingerprint
 }
 
+// AdoptRemote returns a baseline whose lock holds the remote entry of each
+// resource in ids. A save compares the lock with the new manifest and sends
+// only the entries that changed, so after a sync of a stale resource whose
+// entry did not change, nothing would reach the remote manifest, and the
+// resource would look stale forever. With the remote entry in the lock, the
+// save sends this working copy's entry and the two agree again.
+func (baseline Baseline) AdoptRemote(ids []syncdomain.ResourceID) Baseline {
+	lock := baseline.Lock.Clone()
+	for _, id := range ids {
+		if index := baseline.remote.index(id); index >= 0 {
+			lock.put(baseline.remote.Resources[index])
+		}
+	}
+	return Baseline{Lock: lock, remote: baseline.remote}
+}
+
+// SaveError is the error of a save that stopped part way. Written lists the
+// projects whose remote manifest holds the new entries: the save wrote them,
+// or they had no change. The save writes the projects in order and stops at
+// the first failure, so the remote manifest of every other project is as it
+// was. When Written holds every project, the write of the sync.lock file
+// failed.
+type SaveError struct {
+	Written []string
+	Err     error
+}
+
+func (err *SaveError) Error() string { return err.Err.Error() }
+
+func (err *SaveError) Unwrap() error { return err.Err }
+
 // Baselines loads and saves the baseline of a working copy. BaselineStore
 // implements it.
 type Baselines interface {
@@ -74,16 +105,18 @@ func (store BaselineStore) Load(projectKeys []string) (Baseline, error) {
 // Save records next as the new baseline. It sends the entries that changed
 // from current.Lock to next to the remote manifest, with the versions that
 // sync read, and then writes next to the sync.lock file. If the remote save
-// fails, the lock file does not change.
+// fails, the lock file does not change. A failure after the first write is a
+// SaveError, which lists the projects that the save wrote.
 func (store BaselineStore) Save(current Baseline, next Manifest) (Baseline, error) {
-	remote, err := store.remote.Update(current.remote, current.remote.WithChanges(current.Lock, next))
+	changed := current.remote.WithChanges(current.Lock, next)
+	remote, err := store.remote.Update(current.remote, changed)
 	if err != nil {
 		return Baseline{}, err
 	}
 	saved := Baseline{Lock: next.Clone(), remote: remote}
 	saved.Lock.Sort()
 	if err := WriteLock(store.lock, saved.Lock); err != nil {
-		return Baseline{}, err
+		return Baseline{}, &SaveError{Written: projectKeys(current.remote, changed), Err: err}
 	}
 	return saved, nil
 }

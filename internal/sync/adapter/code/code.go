@@ -146,6 +146,69 @@ func MessageList(collection *adapter.Node) *adapter.Node {
 	return result
 }
 
+// PlainStringFix tells the user what makes a computed string syncable. A
+// read-only reason for a construct that is a string for sure, such as an
+// f-string or a template literal, ends with it.
+const PlainStringFix = "Use a plain string literal, or a module constant that holds one."
+
+// DynamicReason names a value that the code computes at run time, by the
+// kind of its syntax node, and tells the user the fix. kind is the
+// tree-sitter kind, such as "binary_operator" or "conditional_expression".
+// The adapter does not know the type of the value, so the fix asks for a
+// plain literal of any kind.
+func DynamicReason(kind string) string {
+	name := strings.ReplaceAll(kind, "_", " ")
+	article := "a"
+	if strings.ContainsAny(name[:1], "aeiou") {
+		article = "an"
+	}
+	return fmt.Sprintf("%s %s is computed at run time. %s", article, name, PlainLiteralFix)
+}
+
+// CallReason names a call whose result the code uses as a value. The
+// adapter does not know what the call returns.
+func CallReason(callee string) string {
+	return fmt.Sprintf("the result of %s() is computed at run time. %s", callee, PlainLiteralFix)
+}
+
+// PlainLiteralFix tells the user what makes a computed value syncable when
+// the adapter does not know its type, such as the result of a call, an
+// identifier without a literal value, or a sum.
+const PlainLiteralFix = "Use a plain literal value, or a module constant that holds one."
+
+// AdditionReason names a value that + builds at run time. An addition with
+// a string literal operand joins strings. Any other addition can be a sum or
+// a joined list, so the fix asks for a plain literal of any kind.
+func AdditionReason(stringOperand bool) string {
+	if stringOperand {
+		return "a string built with + is computed at run time. " + PlainStringFix
+	}
+	return "a value built with + is computed at run time. " + PlainLiteralFix
+}
+
+// AddsStringLiteral reports whether an addition has a string literal as an
+// operand, at any depth of a chain such as "a" + b + "c". isString reports
+// whether a node is a string literal of the language.
+func AddsStringLiteral(node *sitter.Node, source []byte, isString func(*sitter.Node) bool) bool {
+	for _, field := range []string{"left", "right"} {
+		operand := node.ChildByFieldName(field)
+		if operand == nil {
+			continue
+		}
+		if isString(operand) {
+			return true
+		}
+		if operand.Kind() != node.Kind() {
+			continue
+		}
+		operator := operand.ChildByFieldName("operator")
+		if operator != nil && Text(operator, source) == "+" && AddsStringLiteral(operand, source, isString) {
+			return true
+		}
+	}
+	return false
+}
+
 // DecodePythonString decodes a Python string literal and returns its value
 // and its quote. Formatted, byte, and raw strings are read-only.
 func DecodePythonString(raw []byte) (string, string, error) {
@@ -155,8 +218,15 @@ func DecodePythonString(raw []byte) (string, string, error) {
 		return "", "", fmt.Errorf("unsupported Python string")
 	}
 	prefix := strings.ToLower(text[:quoteAt])
-	if strings.ContainsAny(prefix, "fbr") || strings.Trim(prefix, "u") != "" {
-		return "", "", fmt.Errorf("Python string prefix %q is read-only", prefix)
+	switch {
+	case strings.Contains(prefix, "f"):
+		return "", "", fmt.Errorf("an f-string is built at run time. %s", PlainStringFix)
+	case strings.Contains(prefix, "b"):
+		return "", "", fmt.Errorf("a bytes literal is not text. %s", PlainStringFix)
+	case strings.Contains(prefix, "r"):
+		return "", "", fmt.Errorf("a raw string keeps its backslashes, so sync cannot write it back. %s", PlainStringFix)
+	case strings.Trim(prefix, "u") != "":
+		return "", "", fmt.Errorf("Python string prefix %q is read-only. %s", prefix, PlainStringFix)
 	}
 	quote := text[quoteAt : quoteAt+1]
 	if strings.HasPrefix(text[quoteAt:], quote+quote+quote) {
@@ -187,10 +257,20 @@ func MatchLineEndings(encoded, previous []byte) []byte {
 }
 
 // EncodePythonString writes a value as a Python string with the given quote.
+// A value with a line break goes into a triple-quoted string of the same
+// quote character, so that each line stays a line in the source. Inside
+// triple quotes, only a run of three quotes and a quote right before the
+// closing quotes are escaped.
 func EncodePythonString(value, quote string) []byte {
-	body := encodeEscapes(value, quote[0], len(quote) == 3)
-	if len(quote) == 3 {
-		body = strings.ReplaceAll(body, quote, `\`+quote)
+	if len(quote) == 1 && strings.Contains(value, "\n") {
+		quote = strings.Repeat(quote, 3)
+	}
+	if len(quote) != 3 {
+		return []byte(quote + encodeEscapes(value, quote[0], false) + quote)
+	}
+	body := strings.ReplaceAll(encodeEscapes(value, 0, true), quote, `\`+quote)
+	if strings.HasSuffix(body, quote[:1]) && !strings.HasSuffix(body, `\`+quote[:1]) {
+		body = body[:len(body)-1] + `\` + quote[:1]
 	}
 	return []byte(quote + body + quote)
 }
@@ -207,7 +287,7 @@ func DecodeJSString(raw []byte) (string, byte, error) {
 	}
 	body := string(raw[1 : len(raw)-1])
 	if quote == '`' && strings.Contains(body, "${") {
-		return "", 0, fmt.Errorf("template interpolation is read-only")
+		return "", 0, fmt.Errorf("a template literal with ${} is built at run time. %s", PlainStringFix)
 	}
 	value, err := decodeEscapes(body, false)
 	return NormalizeLineEndings(value), quote, err
@@ -218,7 +298,8 @@ func DecodeJSString(raw []byte) (string, byte, error) {
 // prompt keeps its layout.
 func EncodeJSString(value string, quote byte) ([]byte, error) {
 	if quote == '`' && strings.Contains(value, "${") {
-		return nil, fmt.Errorf("template interpolation is read-only")
+		return nil, fmt.Errorf("the new text contains ${, which a template literal cannot store. " +
+			"Change the quote style of the source string, or remove the ${ from the text.")
 	}
 	return []byte(string(quote) + encodeEscapes(value, quote, quote == '`') + string(quote)), nil
 }
@@ -329,10 +410,12 @@ func encodeEscapes(value string, quote byte, multiline bool) string {
 			result.WriteString(`\r`)
 		case '\t':
 			result.WriteString(`\t`)
-		case rune(quote):
-			result.WriteByte('\\')
-			result.WriteRune(character)
 		default:
+			if quote != 0 && character == rune(quote) {
+				result.WriteByte('\\')
+				result.WriteRune(character)
+				continue
+			}
 			if character < 0x20 {
 				fmt.Fprintf(&result, `\u%04x`, character)
 			} else {
@@ -435,6 +518,17 @@ func Constant(id string, value *adapter.Node) *adapter.Node {
 	}
 }
 
+// ConstantAt returns a constant that records the byte span of its declaration
+// on its id field, so that a list of the file can name the line of the
+// declaration. The resource itself keeps the span of the value, because a
+// write replaces the value. An alias, `COPY = BASE`, binds the literal of
+// BASE, so only the id field knows where COPY is declared.
+func ConstantAt(id string, value *adapter.Node, start, end int) *adapter.Node {
+	resource := Constant(id, value)
+	resource.Fields["id"].Start, resource.Fields["id"].End = start, end
+	return resource
+}
+
 // Receiver finds the instance that a dotted callable is called on, and the
 // method after it. A receiver can be a name or an attribute chain, such as
 // self.client or this.client, so the longest prefix that names an instance
@@ -521,7 +615,10 @@ func (ids *FallbackIDs) Distinguish(resource *adapter.Node, fallback string) {
 	if count := ids.seen[fallback]; count > 1 {
 		id = fmt.Sprintf("%s#%d", fallback, count)
 	}
+	// The positional id keeps the declaration span of a constant.
+	previous := resource.Fields["id"]
 	resource.Fields["id"] = adapter.PositionalID(id)
+	resource.Fields["id"].Start, resource.Fields["id"].End = previous.Start, previous.End
 }
 
 // DistinguishDuplicates gives each of the resources that share an id an
@@ -735,4 +832,49 @@ func StaticString(node *adapter.Node) string {
 	}
 	value, _ := node.Value.(string)
 	return value
+}
+
+// Dedent removes the common leading whitespace of every line that has text,
+// as Python textwrap.dedent does, and turns a line of whitespace only into
+// an empty line. It returns the text and the margin that it removed.
+func Dedent(text string) (string, string) {
+	lines := strings.Split(text, "\n")
+	margin, found := "", false
+	for index, line := range lines {
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" {
+			lines[index] = ""
+			continue
+		}
+		indent := line[:len(line)-len(trimmed)]
+		switch {
+		case !found:
+			margin, found = indent, true
+		case strings.HasPrefix(indent, margin):
+		case strings.HasPrefix(margin, indent):
+			margin = indent
+		default:
+			common := 0
+			for common < len(margin) && common < len(indent) && margin[common] == indent[common] {
+				common++
+			}
+			margin = margin[:common]
+		}
+	}
+	for index, line := range lines {
+		lines[index] = strings.TrimPrefix(line, margin)
+	}
+	return strings.Join(lines, "\n"), margin
+}
+
+// Indent puts margin in front of every line of text that has text, which
+// reverses Dedent for a value that the user edited.
+func Indent(text, margin string) string {
+	lines := strings.Split(text, "\n")
+	for index, line := range lines {
+		if line != "" {
+			lines[index] = margin + line
+		}
+	}
+	return strings.Join(lines, "\n")
 }

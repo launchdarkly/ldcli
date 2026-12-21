@@ -180,7 +180,7 @@ func writeConflict(output io.Writer, group conflictGroup) error {
 		if len(group.resources) > 1 {
 			_ = console.Printf("\n  %s\n", resource.ID.Label())
 		}
-		rendered, err := renderVariationDiff(resource.Diff, outputPlaintext, width, diffPresentation(resource.Action))
+		rendered, err := renderVariationDiff(resource.Diff, resource.Files, outputPlaintext, width, diffPresentation(resource))
 		if err != nil {
 			return err
 		}
@@ -199,7 +199,9 @@ func groupConflicts(plan Plan) []conflictGroup {
 	var groups []conflictGroup
 	visited := make([]bool, len(plan.Resources))
 	for start, resource := range plan.Resources {
-		if visited[start] || resource.Action != ActionConflict {
+		// A conflict that LaunchDarkly has a newer version for is not a choice
+		// of sides. Only --force resolves it.
+		if visited[start] || resource.Action != ActionConflict || resource.serverNewer {
 			continue
 		}
 		visited[start] = true
@@ -210,7 +212,7 @@ func groupConflicts(plan Plan) []conflictGroup {
 				// A row that only conflicts need keeps its own action, unless
 				// it is a conflict itself. applyConflictResolutions decides it.
 				if visited[candidate] ||
-					row.Action == ActionError ||
+					row.Action == ActionError || row.serverNewer ||
 					(len(row.conflictUses) != 0 && row.Action != ActionConflict) ||
 					(row.ID.Kind != syncdomain.KindVariation && row.Action == ActionDeleteLocal) ||
 					!sharesChangedAttachment(plan.Resources[members[next]], row) {
@@ -240,11 +242,14 @@ func sharesChangedAttachment(left, right PlannedResource) bool {
 
 // promptConflictResolution asks the user which side wins one conflict.
 func promptConflictResolution(ctx context.Context, input io.Reader, output io.Writer) (conflictChoice, error) {
-	resolution, canceled, err := syncinteractive.SelectInline(
+	// No side is preselected: Enter on the first row asks for a choice, so
+	// that one key press cannot overwrite a file or LaunchDarkly by accident.
+	resolution, canceled, err := syncinteractive.SelectInlineWithPlaceholder(
 		ctx,
 		input,
 		output,
 		"Choose how to resolve this conflict",
+		"Choose a side with the arrow keys",
 		[]syncinteractive.Choice[ConflictResolution]{
 			{Title: "Use LaunchDarkly", Value: ConflictUseLaunchDarkly},
 			{Title: "Use local", Value: ConflictUseLocal},
@@ -341,7 +346,9 @@ func againstSetting(resource PlannedResource) string {
 	switch {
 	case resource.Direction == syncdomain.SyncDirectionServerCanonical && resource.Action.changesServer():
 		return "server-canonical resource cannot push; choose launchdarkly"
-	case resource.Direction == syncdomain.SyncDirectionCodeCanonical && resource.Action.changesLocal():
+	case resource.Direction == syncdomain.SyncDirectionCodeCanonical && resource.Action.changesLocal() && !resource.SyncedElsewhere:
+		// A row that another working copy synced holds that copy's change in
+		// LaunchDarkly, so a pull brings the newest code and is allowed.
 		return "code-canonical resource cannot pull; choose local"
 	}
 	return ""
@@ -387,4 +394,31 @@ func resolvedConflictAction(resource PlannedResource, resolution ConflictResolut
 	default:
 		return ActionConflict
 	}
+}
+
+// ignoredConflictChoices names each conflict flag that has no effect on a
+// row, because a LaunchDarkly sync setting decided the side of the row. A
+// --resolve for the row, or the --conflict default, is such a flag.
+func ignoredConflictChoices(policy ConflictPolicy, plan Plan) []string {
+	var notes []string
+	for _, resource := range plan.Resources {
+		if !resource.directionOverride {
+			continue
+		}
+		flag := ""
+		switch {
+		case policy.Overrides[resource.ID] != "":
+			flag = fmt.Sprintf("--resolve %s=%s", resource.ID.LookupKey, policy.Overrides[resource.ID])
+		case policy.Default != "":
+			flag = "--conflict=" + string(policy.Default)
+		default:
+			continue
+		}
+		reason := "the repository owns it, so sync pushes"
+		if resource.Direction == syncdomain.SyncDirectionServerCanonical {
+			reason = "a LaunchDarkly rule owns it, so sync pulls"
+		}
+		notes = append(notes, fmt.Sprintf("%s has no effect on %s: %s.", flag, resource.ID.Label(), reason))
+	}
+	return notes
 }

@@ -631,3 +631,25 @@ func TestSelectRequiredListsThePathsInThePythonFile(t *testing.T) {
 		"If the value is a string, --map is optional.", problem.Suggestion)
 	assert.Equal(t, "agent.py", problem.File)
 }
+
+// A value that textwrap.dedent cannot give back is refused, and the reason
+// reaches the user as the read-only reason of the field.
+func TestPythonDedentRefusalReachesTheUser(t *testing.T) {
+	source := []byte("import textwrap\nfrom agents import Agent\n\n" +
+		"support = Agent(name=\"support\", instructions=textwrap.dedent(\"\"\"\n    Help.\n    \"\"\"))\n")
+	id := syncdomain.VariationID("project", "support", "default")
+	reference := syncdomain.Reference{
+		File: "agents.py", Format: "python", Select: `agents[id="support"]`,
+		Map: map[string]string{"prompt": "instructions"},
+	}
+
+	next := "\n  Help.\n  More.\n"
+	result, err := adapter.UpdateSource(
+		adaptertest.Bundle(reference.File, source), id, reference,
+		syncdomain.VariationProjection{Mode: syncdomain.VariationModeAgent, Instructions: &next},
+	)
+	require.NoError(t, err)
+	update := result.Fields[syncdomain.FieldPrompt]
+	assert.Equal(t, adapter.CapabilityReadOnly, update.Capability)
+	assert.Equal(t, "every line of the value starts with spaces, which textwrap.dedent() removes, so sync cannot write the value back. "+code.PlainStringFix, update.Reason)
+}

@@ -14,16 +14,20 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
+	synclocal "github.com/launchdarkly/ldcli/internal/sync/local"
 	"github.com/pmezard/go-difflib/difflib"
 	"golang.org/x/term"
 )
 
-// renderedDiffSection is one titled block of a rendered diff.
+// renderedDiffSection is one titled block of a rendered diff. The labels
+// head the two sides of its unified diff.
 type renderedDiffSection struct {
-	title  string
-	change string
-	before string
-	after  string
+	title       string
+	change      string
+	before      string
+	after       string
+	beforeLabel string
+	afterLabel  string
 }
 
 const (
@@ -47,10 +51,17 @@ type diffBlock struct {
 }
 
 // diffBlocks builds the unified diff of each changed part, in the order that
-// the review shows them.
-func diffBlocks(fields variationDiffFields, presentation variationDiffPresentation) ([]diffBlock, error) {
-	var blocks []diffBlock
+// the review shows them. The text of each file that the sync writes comes
+// first, and it replaces the JSON of the variation content.
+func diffBlocks(fields variationDiffFields, files []synclocal.FilePreview, presentation variationDiffPresentation) ([]diffBlock, error) {
+	blocks, err := fileDiffBlocks(files)
+	if err != nil {
+		return nil, err
+	}
 	for _, key := range slices.Sorted(maps.Keys(fields)) {
+		if len(files) != 0 && (key == "variation" || key == "projection") {
+			continue
+		}
 		diff := fields[key]
 		if presentation.reverse {
 			diff.Before, diff.After = diff.After, diff.Before
@@ -60,7 +71,7 @@ func diffBlocks(fields variationDiffFields, presentation variationDiffPresentati
 			return nil, err
 		}
 		for _, section := range sections {
-			diffLines, err := unifiedDiffLines(section.before, section.after, presentation.beforeLabel, presentation.afterLabel)
+			diffLines, err := unifiedDiffLines(section.before, section.after, section.beforeLabel, section.afterLabel)
 			if err != nil {
 				return nil, err
 			}
@@ -75,10 +86,34 @@ func diffBlocks(fields variationDiffFields, presentation variationDiffPresentati
 	return blocks, nil
 }
 
+// fileDiffBlocks builds the unified diff of each file that the sync writes.
+// The title and the labels name the repository path of the file.
+func fileDiffBlocks(files []synclocal.FilePreview) ([]diffBlock, error) {
+	blocks := make([]diffBlock, 0, len(files))
+	for _, file := range files {
+		before, change := missingLocally, "added"
+		if file.Exists {
+			before, change = fileDiffText(file.Before), "changed"
+		}
+		diffLines, err := unifiedDiffLines(before, fileDiffText(file.After), file.Path+" (now)", file.Path+" (after sync)")
+		if err != nil {
+			return nil, err
+		}
+		blocks = append(blocks, diffBlock{title: fmt.Sprintf("%s (%s)", file.Path, change), lines: diffLines})
+	}
+	return blocks, nil
+}
+
+// fileDiffText returns the text of a file without its final line break, so
+// that the diff does not show an empty last line.
+func fileDiffText(content []byte) string {
+	return strings.TrimSuffix(string(content), "\n")
+}
+
 // diffSize counts the added and the removed lines of content that
 // renderVariationDiff shows for the same diff.
-func diffSize(fields variationDiffFields, presentation variationDiffPresentation) (added, removed int, err error) {
-	blocks, err := diffBlocks(fields, presentation)
+func diffSize(fields variationDiffFields, files []synclocal.FilePreview, presentation variationDiffPresentation) (added, removed int, err error) {
+	blocks, err := diffBlocks(fields, files, presentation)
 	for _, block := range blocks {
 		for _, line := range block.lines {
 			switch {
@@ -106,8 +141,10 @@ func isPlaceholderDiffLine(line string) bool {
 
 // renderVariationDiff formats structured field changes as terminal or Markdown
 // unified diffs, choosing side-by-side output when the terminal is wide enough.
-func renderVariationDiff(fields variationDiffFields, outputKind string, width int, presentation variationDiffPresentation) (string, error) {
-	blocks, err := diffBlocks(fields, presentation)
+func renderVariationDiff(
+	fields variationDiffFields, files []synclocal.FilePreview, outputKind string, width int, presentation variationDiffPresentation,
+) (string, error) {
+	blocks, err := diffBlocks(fields, files, presentation)
 	if err != nil {
 		return "", err
 	}
@@ -153,14 +190,19 @@ func markdownCodeFence(content string) string {
 func diffSections(field string, diff variationFieldDiff, presentation variationDiffPresentation) ([]renderedDiffSection, error) {
 	switch field {
 	case "tools":
-		return attachmentDiffSections[syncdomain.Tool]("Tool", diff, func(tool syncdomain.Tool) string { return tool.Key }, formatToolDetails)
+		return attachmentDiffSections[syncdomain.Tool](
+			"Tool", diff, func(tool syncdomain.Tool) string { return tool.Key }, formatToolDetails, presentation,
+		)
 	case "skills":
 		return attachmentDiffSections[syncdomain.Skill](
 			"Skill",
 			diff,
 			func(skill syncdomain.Skill) string { return skill.Key },
 			formatSkillDetails,
+			presentation,
 		)
+	case "projection":
+		return projectionDiffSections(diff, presentation)
 	}
 
 	before, err := formatDiffValue(diff.Before, presentation.beforeLabel)
@@ -174,7 +216,97 @@ func diffSections(field string, diff variationFieldDiff, presentation variationD
 	return []renderedDiffSection{{
 		title: diffFieldTitle(field), change: diffChangeKind(diff.Before, diff.After),
 		before: before, after: after,
+		beforeLabel: presentation.beforeLabel, afterLabel: presentation.afterLabel,
 	}}, nil
+}
+
+// projectionDiffSections shows each mapped field of a linked source that
+// differs, one section per field. A text field shows its text, not JSON.
+// The labels name the source file, because the row has no managed file.
+func projectionDiffSections(diff variationFieldDiff, presentation variationDiffPresentation) ([]renderedDiffSection, error) {
+	before, err := decodeProjectionFields(diff.Before)
+	if err != nil {
+		return nil, err
+	}
+	after, err := decodeProjectionFields(diff.After)
+	if err != nil {
+		return nil, err
+	}
+	beforeLabel, afterLabel := presentation.sourceLabels()
+	keys := slices.Collect(maps.Keys(before))
+	for key := range after {
+		if _, exists := before[key]; !exists {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+
+	var sections []renderedDiffSection
+	for _, key := range keys {
+		if bytes.Equal(before[key], after[key]) {
+			continue
+		}
+		beforeText, err := formatFieldText(before[key], beforeLabel)
+		if err != nil {
+			return nil, err
+		}
+		afterText, err := formatFieldText(after[key], afterLabel)
+		if err != nil {
+			return nil, err
+		}
+		sections = append(sections, renderedDiffSection{
+			title: key, change: diffChangeKind(before[key], after[key]),
+			before: beforeText, after: afterText,
+			beforeLabel: beforeLabel, afterLabel: afterLabel,
+		})
+	}
+	return sections, nil
+}
+
+// decodeProjectionFields returns the fields of one side of a projection
+// diff by name. A side that does not exist has no fields.
+func decodeProjectionFields(value json.RawMessage) (map[string]json.RawMessage, error) {
+	if len(value) == 0 || bytes.Equal(value, []byte("null")) {
+		return nil, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(value, &fields); err != nil {
+		return nil, fmt.Errorf("format projection diff: %w", err)
+	}
+	return fields, nil
+}
+
+// formatFieldText returns a JSON string as its text. formatDiffValue formats
+// any other value.
+func formatFieldText(value json.RawMessage, label string) (string, error) {
+	var text string
+	if len(value) != 0 && json.Unmarshal(value, &text) == nil {
+		return text, nil
+	}
+	return formatDiffValue(value, label)
+}
+
+// sourceLabels returns the labels of a mapped field of a linked source. The
+// label of the local side names the source file. The label of a push names
+// the source file as the origin of the LaunchDarkly change.
+func (presentation variationDiffPresentation) sourceLabels() (before, after string) {
+	if presentation.source == "" {
+		return presentation.beforeLabel, presentation.afterLabel
+	}
+	return presentation.sourceLabel(presentation.beforeLabel), presentation.sourceLabel(presentation.afterLabel)
+}
+
+func (presentation variationDiffPresentation) sourceLabel(label string) string {
+	switch label {
+	case "Local file now":
+		return presentation.source + " (now)"
+	case "Local file after sync":
+		return presentation.source + " (after sync)"
+	case "LaunchDarkly after sync":
+		return label + ", from " + presentation.source
+	default:
+		return label
+	}
 }
 
 func attachmentDiffSections[T any](
@@ -182,6 +314,7 @@ func attachmentDiffSections[T any](
 	diff variationFieldDiff,
 	key func(T) string,
 	format func(T) string,
+	presentation variationDiffPresentation,
 ) ([]renderedDiffSection, error) {
 	before, err := decodeAttachmentDiffItems[T](diff.Before)
 	if err != nil {
@@ -223,10 +356,12 @@ func attachmentDiffSections[T any](
 			afterValue = format(afterItem)
 		}
 		sections = append(sections, renderedDiffSection{
-			title:  fmt.Sprintf("%s %q", kind, itemKey),
-			change: attachmentChangeKind(beforeExists, afterExists),
-			before: beforeValue,
-			after:  afterValue,
+			title:       fmt.Sprintf("%s %q", kind, itemKey),
+			change:      attachmentChangeKind(beforeExists, afterExists),
+			before:      beforeValue,
+			after:       afterValue,
+			beforeLabel: presentation.beforeLabel,
+			afterLabel:  presentation.afterLabel,
 		})
 	}
 	return sections, nil

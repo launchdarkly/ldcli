@@ -1,0 +1,195 @@
+name: Cross-platform build
+
+# The Go workflow builds only for the host platform (linux/amd64), and the
+# release build is the first time most PRs are compiled for Windows and macOS.
+# This workflow runs the same goreleaser build as the release, for every
+# release target, with no publishing.
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read # Needed to pull the goreleaser-cross image
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.filter.outputs.build }}
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Check release inputs
+      id: filter
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "${{ github.event_name }}" != "pull_request" ]; then
+          echo "build=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        changed_files="$RUNNER_TEMP/changed-files"
+        git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD" > "$changed_files"
+        if grep -Eq '\.go$|^go\.mod$|^go\.sum$|^\.goreleaser\.yaml$|^\.github/workflows/cross-build\.yml$|^scripts/check-go-toolchain\.sh$' "$changed_files"; then
+          echo "build=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "build=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Read release targets
+      id: targets
+      shell: bash
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC2016
+        matrix="$(
+          yq -o=json -I=0 '
+            [
+              .builds[] as $build
+              | $build.goos[] as $goos
+              | $build.goarch[] as $goarch
+              | {
+                  "goos": $goos,
+                  "goarch": ($goarch | tostring),
+                  "ignored": ([
+                    $build.ignore[]?
+                    | select((.goos // $goos) == $goos and (.goarch // $goarch) == $goarch)
+                  ] | length)
+                }
+              | select(.ignored == 0)
+              | del(.ignored)
+            ]
+            | group_by(.goos)
+            | map({"goos": .[0].goos, "goarchs": (map(.goarch) | join(" "))})
+            | {"include": .}
+          ' .goreleaser.yaml
+        )"
+        echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: changes
+    if: ${{ needs.changes.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Restore Go caches
+      uses: actions/cache@v4
+      with:
+        path: |
+          ${{ runner.temp }}/go-build
+          ${{ runner.temp }}/go-mod
+        key: ${{ runner.os }}-goreleaser-${{ matrix.goos }}-${{ hashFiles('go.sum') }}
+        restore-keys: |
+          ${{ runner.os }}-goreleaser-${{ matrix.goos }}-
+
+    - name: Build release targets
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GOOS: ${{ matrix.goos }}
+        GOARCHS: ${{ matrix.goarchs }}
+      run: |
+        set -euo pipefail
+        # Same image the release uses. The release image is a private org
+        # package, so a pull from a fork PR can fail. In that case, use the
+        # public upstream image. Linux jobs also add the musl.cc toolchains
+        # that the release image provides under /musl.
+        RELEASE_IMAGE="ghcr.io/launchdarkly/goreleaser-cross@sha256:3406461901b9c5c6f1f7ef7715dd02b150909f2704ea3df6e05a1c9e102d98e0"
+        PUBLIC_IMAGE="goreleaser/goreleaser-cross@sha256:c4bfde12925cd9e23faae3e355ec7656119348ace0b9075ba7ba94e51229ab8f"
+        MUSL_TOOLCHAINS=(
+          "x86_64 c5d410d9f82a4f24c549fe5d24f988f85b2679b452413a9f7e5f7b956f2fe7ea"
+          "aarch64 c909817856d6ceda86aa510894fa3527eac7989f0ef6e87b5721c58737a06c38"
+          "i686 93bd5504d5d0349258c43d7a668b506acbd627d31c0843a96e4b4c47b27a0180"
+        )
+
+        echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin || true
+
+        image="$RELEASE_IMAGE"
+        if ! docker pull -q "$image"; then
+          echo "Could not pull the release image. Using the public image."
+          image="$PUBLIC_IMAGE"
+          docker pull -q "$image"
+          if [ "$GOOS" = "linux" ]; then
+            musl_dir="$RUNNER_TEMP/musl"
+            rm -rf "$musl_dir"
+            mkdir -p "$musl_dir"
+            for entry in "${MUSL_TOOLCHAINS[@]}"; do
+              read -r arch sum <<<"$entry"
+              tgz="$RUNNER_TEMP/$arch-linux-musl-cross.tgz"
+              curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 "https://musl.cc/$arch-linux-musl-cross.tgz" -o "$tgz"
+              echo "$sum  $tgz" | sha256sum -c --status
+              tar -xzf "$tgz" -C "$musl_dir" --strip-components=1
+            done
+          fi
+        fi
+
+        extra=()
+        if [ "$image" = "$PUBLIC_IMAGE" ] && [ "$GOOS" = "linux" ]; then
+          extra=(-v "$RUNNER_TEMP/musl:/musl:ro")
+        fi
+
+        mkdir -p "$RUNNER_TEMP/go-build" "$RUNNER_TEMP/go-mod"
+        for goarch in $GOARCHS; do
+          docker run --rm \
+            -v "$PWD:$PWD" \
+            -v "$RUNNER_TEMP/go-build:/root/.cache/go-build" \
+            -v "$RUNNER_TEMP/go-mod:/go/pkg/mod" \
+            "${extra[@]}" \
+            --workdir "$PWD" \
+            --env GOTOOLCHAIN=auto \
+            --env GOCACHE=/root/.cache/go-build \
+            --env GOMODCACHE=/go/pkg/mod \
+            --env GOOS="$GOOS" \
+            --env GOARCH="$goarch" \
+            --entrypoint bash "$image" -c \
+            "git config --global --add safe.directory '*' && goreleaser build --snapshot --clean --single-target --config .goreleaser.yaml"
+
+          shopt -s nullglob
+          for f in dist/*/ldcli*; do
+            printf '%s: ' "$f"
+            file -b "$f" | cut -d, -f1-2
+          done
+        done
+
+  goreleaser-snapshot:
+    needs: [changes, build]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - name: Report build result
+      shell: bash
+      env:
+        BUILD_RESULT: ${{ needs.build.result }}
+        CHANGES_RESULT: ${{ needs.changes.result }}
+        BUILD_NEEDED: ${{ needs.changes.outputs.build }}
+      run: |
+        set -euo pipefail
+        if [ "$CHANGES_RESULT" != "success" ]; then
+          echo "Could not check the changed files." >&2
+          exit 1
+        fi
+        if [ "$BUILD_RESULT" = "success" ]; then
+          exit 0
+        fi
+        if [ "$BUILD_RESULT" = "skipped" ] && [ "$BUILD_NEEDED" = "false" ]; then
+          echo "No release inputs changed. Build skipped."
+          exit 0
+        fi
+        echo "Cross-platform build did not pass: $BUILD_RESULT" >&2
+        exit 1

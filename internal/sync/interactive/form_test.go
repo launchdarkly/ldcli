@@ -2,6 +2,7 @@ package interactive
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -514,4 +515,18 @@ func TestMultiSelectHelpLineWhileTypingAFilter(t *testing.T) {
 
 	help := lineWith(t, model.View(), "set filter")
 	assert.Equal(t, "enter set filter • esc clear filter", help)
+}
+
+// A select with a placeholder starts on the placeholder, and Enter there
+// asks again. The first real choice needs one step down.
+func TestSelectInlineWithPlaceholderDoesNotPreselectAChoice(t *testing.T) {
+	choices := []Choice[string]{{Title: "Use LaunchDarkly", Value: "launchdarkly"}, {Title: "Use local", Value: "local"}}
+
+	value, canceled, err := SelectInlineWithPlaceholder(
+		context.Background(), strings.NewReader("\r\x1b[B\r"), &bytes.Buffer{}, "Choose", "Choose a side", choices,
+	)
+
+	require.NoError(t, err)
+	assert.False(t, canceled)
+	assert.Equal(t, "launchdarkly", value, "Enter on the placeholder does nothing, Down and Enter choose the first option")
 }
