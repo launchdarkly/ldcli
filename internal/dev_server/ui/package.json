@@ -49,6 +49,9 @@
   },
   "overrides": {
     "react-router-dom": "7.18.5",
-    "@remix-run/router": "1.23.3"
+    "@remix-run/router": "1.23.3",
+    "@vanilla-extract/css": {
+      "css-what": "8.1.0"
+    }
   }
 }
