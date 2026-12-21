@@ -72,6 +72,9 @@ func (store Store) Update(previous, next Manifest) (Manifest, error) {
 	}
 
 	result := New()
+	// written lists the projects whose remote manifest is current, so that a
+	// failure in a later project can report them.
+	var written []string
 	for _, projectKey := range projectKeys(previous, next) {
 		before := previous.project(projectKey)
 		after := next.project(projectKey)
@@ -79,16 +82,18 @@ func (store Store) Update(previous, next Manifest) (Manifest, error) {
 		if len(upserts) == 0 && len(deletions) == 0 {
 			unchanged := Manifest{Resources: after}.WithVersionsFrom(Manifest{Resources: before})
 			result.Resources = append(result.Resources, unchanged.Resources...)
+			written = append(written, projectKey)
 			continue
 		}
 
 		remote, err := store.patch(projectKey, upserts, deletions)
 		if err != nil {
-			return Manifest{}, err
+			return Manifest{}, &SaveError{Written: written, Err: err}
 		}
+		written = append(written, projectKey)
 		resources, err := store.resourcesFromRemote(projectKey, remote)
 		if err != nil {
-			return Manifest{}, err
+			return Manifest{}, &SaveError{Written: written, Err: err}
 		}
 		result.Resources = append(result.Resources, resources...)
 	}

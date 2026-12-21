@@ -2360,7 +2360,8 @@ def build(TEXT, items):
 	for _, id := range []string{"build.first", "build.second"} {
 		instructions := agents[id].Fields["instructions"]
 		assert.Equal(t, adapter.CapabilityReadOnly, instructions.Capability, id)
-		assert.Equal(t, "dynamic expression has no safe inverse", instructions.Reason, "a local is dynamic, not a name of the star import")
+		assert.Contains(t, instructions.Reason, "known at run time only", "a local is dynamic, not a name of the star import")
+		assert.Contains(t, instructions.Reason, code.PlainLiteralFix, id)
 		assert.Empty(t, instructions.Code, id)
 	}
 	assert.Contains(t, agents["build.third"].Fields["instructions"].Reason, "star import cannot resolve OTHER statically")
@@ -2691,4 +2692,459 @@ support = Agent(instructions=NAME)
 	assert.Equal(t, adapter.CapabilityDirect, constants["ITEMS"].Capability, "a walrus inside a list is a literal item")
 	assert.Equal(t, []any{"hello", "world"}, constants["ITEMS"].Value)
 	assert.Equal(t, "text", root.Fields["agents"].Items[0].Fields["instructions"].Value)
+}
+
+// A value that the code computes at run time names its construct and the
+// fix, so that the user knows what to change.
+func TestPythonDynamicValuesNameTheConstructAndTheFix(t *testing.T) {
+	root, err := parsePythonBundle(adapter.SourceBundle{
+		Primary: adapter.Document{Path: "agents.py", Data: []byte(`
+import textwrap
+from agents import Agent
+
+REGION = "EU"
+COUNT = 1
+formatted = Agent(instructions=f"Help in {REGION}.")
+joined = Agent(instructions="Help" + " in " + REGION)
+summed = Agent(instructions=COUNT + 1)
+called = Agent(instructions=load_prompt("help.txt"))
+chosen = Agent(instructions="Help" if REGION else "Hilfe")
+named = Agent(instructions=unknown_name)
+`)},
+	})
+	require.NoError(t, err)
+	reasons := map[string]string{}
+	for _, agent := range root.Fields["agents"].Items {
+		instructions := agent.Fields["instructions"]
+		assert.Equal(t, adapter.CapabilityReadOnly, instructions.Capability)
+		reasons[agent.Fields["id"].Value.(string)] = instructions.Reason
+	}
+
+	assert.Equal(t, "an f-string is built at run time. "+code.PlainStringFix, reasons["formatted"])
+	assert.Equal(t, "a string built with + is computed at run time. "+code.PlainStringFix, reasons["joined"])
+	assert.Equal(t, "a value built with + is computed at run time. "+code.PlainLiteralFix, reasons["summed"],
+		"an addition without a string literal operand is not called a string")
+	// The adapter does not know the type of a call result, a conditional
+	// expression, or a name without a literal value, so the fix does not
+	// ask for a string.
+	assert.Equal(t, "the result of load_prompt() is computed at run time. "+code.PlainLiteralFix, reasons["called"])
+	assert.Equal(t, "a conditional expression is computed at run time. "+code.PlainLiteralFix, reasons["chosen"])
+	assert.Equal(t, "an identifier is computed at run time. "+code.PlainLiteralFix, reasons["named"])
+}
+
+// A selector that misses in an empty framework collection says that the
+// file has no such resource that sync recognizes. A miss in the constants
+// lists the constants that the file has, because no framework call fills
+// them.
+func TestPythonSelectorMissNamesTheFrameworkOnlyForAFrameworkCollection(t *testing.T) {
+	root, err := parsePythonBundle(adapter.SourceBundle{
+		Primary: adapter.Document{Path: "prompts.py", Data: []byte(`
+from langchain.agents import create_agent
+
+PROMPT = "Help."
+agent = create_agent(model, prompt=PROMPT)
+`)},
+	})
+	require.NoError(t, err)
+
+	_, err = root.Resolve(`agents[id="agent"]`)
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, "The file has no agents that sync recognizes. "+
+		"Sync reads agents from the calls of the supported frameworks and skips other calls, so one from another framework is not in the list. "+
+		`To sync its text anyway, put the text in a string constant and select constants[id="NAME"].`, problem.Suggestion)
+
+	_, err = root.Resolve(`constants[id="OTHER"]`)
+	problem, ok = syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, `Update the selector or restore the source value. Paths at this level: constants[id="PROMPT"].`, problem.Suggestion)
+}
+
+// textwrap.dedent around a literal reads as the dedented text, which is what
+// the program sends, and a write puts the margin back and keeps the indent of
+// the closing quotes.
+func TestPythonDedentReadsAndWritesBack(t *testing.T) {
+	source := []byte(`import textwrap
+from agents import Agent
+
+policy = Agent(
+    instructions=textwrap.dedent(
+        """
+        You answer questions about returns.
+        Returns are accepted within 30 days.
+        """
+    ),
+)
+`)
+	root, err := parsePythonBundle(adapter.SourceBundle{Primary: adapter.Document{Path: "agents.py", Data: source}})
+	require.NoError(t, err)
+	instructions := root.Fields["agents"].Items[0].Fields["instructions"]
+
+	assert.Equal(t, adapter.CapabilityDirect, instructions.Capability)
+	assert.Equal(t, "\nYou answer questions about returns.\nReturns are accepted within 30 days.\n", instructions.Value)
+
+	encoded, err := instructions.Encode("\nYou answer questions about returns.\nRefunds go back to the card.\n")
+	require.NoError(t, err)
+	updated := string(source[:instructions.Start]) + string(encoded) + string(source[instructions.End:])
+	assert.Equal(t, `import textwrap
+from agents import Agent
+
+policy = Agent(
+    instructions=textwrap.dedent(
+        """
+        You answer questions about returns.
+        Refunds go back to the card.
+        """
+    ),
+)
+`, updated)
+}
+
+// Only a dedent that the imports of the file bind to textwrap reads as the
+// dedented literal. A function of the program with the same name can return
+// other text, so it stays a call that runs at run time.
+func TestPythonDedentFollowsTheImports(t *testing.T) {
+	for _, test := range []struct {
+		name, source string
+		reason       string
+	}{
+		{
+			name: "from textwrap import dedent",
+			source: "from textwrap import dedent\nfrom agents import Agent\n\n" +
+				"a = Agent(instructions=dedent(\"\"\"\n    Help.\n    \"\"\"))\n",
+		},
+		{
+			name: "from textwrap import dedent as dd",
+			source: "from textwrap import dedent as dd\nfrom agents import Agent\n\n" +
+				"a = Agent(instructions=dd(\"\"\"\n    Help.\n    \"\"\"))\n",
+		},
+		{
+			name: "import textwrap as tw",
+			source: "import textwrap as tw\nfrom agents import Agent\n\n" +
+				"a = Agent(instructions=tw.dedent(\"\"\"\n    Help.\n    \"\"\"))\n",
+		},
+		{
+			name: "local def dedent",
+			source: "from agents import Agent\n\ndef dedent(text):\n    return text.upper()\n\n" +
+				"a = Agent(instructions=dedent(\"\"\"\n    Help.\n    \"\"\"))\n",
+			reason: "the result of dedent() is computed at run time. " + code.PlainLiteralFix,
+		},
+		{
+			name: "textwrap.dedent without an import",
+			source: "from agents import Agent\n\n" +
+				"a = Agent(instructions=textwrap.dedent(\"\"\"\n    Help.\n    \"\"\"))\n",
+			reason: "the result of textwrap.dedent() is computed at run time. " + code.PlainLiteralFix,
+		},
+		{
+			name: "dedent of another module",
+			source: "from mytext import dedent\nfrom agents import Agent\n\n" +
+				"a = Agent(instructions=dedent(\"\"\"\n    Help.\n    \"\"\"))\n",
+			reason: "the result of dedent() is computed at run time. " + code.PlainLiteralFix,
+		},
+		{
+			name: "textwrap bound to another name",
+			source: "import textwrap as tw\nfrom agents import Agent\n\n" +
+				"a = Agent(instructions=textwrap.dedent(\"\"\"\n    Help.\n    \"\"\"))\n",
+			reason: "the result of textwrap.dedent() is computed at run time. " + code.PlainLiteralFix,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root, err := parsePythonBundle(adapter.SourceBundle{Primary: adapter.Document{Path: "agents.py", Data: []byte(test.source)}})
+			require.NoError(t, err)
+			instructions := root.Fields["agents"].Items[0].Fields["instructions"]
+			if test.reason != "" {
+				assert.Equal(t, adapter.CapabilityReadOnly, instructions.Capability)
+				assert.Equal(t, test.reason, instructions.Reason)
+				return
+			}
+			assert.Equal(t, adapter.CapabilityDirect, instructions.Capability)
+			assert.Equal(t, "\nHelp.\n", instructions.Value)
+		})
+	}
+}
+
+// A write through textwrap.dedent must read back as the same value. A line
+// of spaces only, and a value whose every line starts with spaces, do not,
+// so the write is refused with the reason.
+func TestPythonDedentRefusesValuesThatDoNotReadBack(t *testing.T) {
+	source := []byte("import textwrap\nfrom agents import Agent\n\n" +
+		"a = Agent(instructions=textwrap.dedent(\"\"\"\n    Help.\n    \"\"\"))\n")
+	root, err := parsePythonBundle(adapter.SourceBundle{Primary: adapter.Document{Path: "agents.py", Data: source}})
+	require.NoError(t, err)
+	instructions := root.Fields["agents"].Items[0].Fields["instructions"]
+	require.Equal(t, adapter.CapabilityDirect, instructions.Capability)
+
+	_, err = instructions.Encode("\nHelp.\n  \nMore.\n")
+	require.EqualError(t, err, "textwrap.dedent() turns line 3, which has only spaces, into an empty line, so sync cannot write the value back. Remove the spaces from that line, or use a plain string literal.")
+
+	_, err = instructions.Encode("\n  Help.\n  More.\n")
+	require.EqualError(t, err, "every line of the value starts with spaces, which textwrap.dedent() removes, so sync cannot write the value back. "+code.PlainStringFix)
+
+	// A value with one plain line and one indented line reads back.
+	encoded, err := instructions.Encode("\nHelp.\n  Indented.\n")
+	require.NoError(t, err)
+	assert.Equal(t, "textwrap.dedent(\"\"\"\n    Help.\n      Indented.\n    \"\"\")", string(encoded))
+	value, _ := code.Dedent("\n    Help.\n      Indented.\n    ")
+	assert.Equal(t, "\nHelp.\n  Indented.\n", value)
+}
+
+// A multi-line value pulled into a single-quoted string becomes a
+// triple-quoted string, so each line stays a line in the source.
+func TestPythonMultiLinePullWritesATripleQuotedString(t *testing.T) {
+	source := []byte("from agents import Agent\nsupport = Agent(instructions=\"Ask for an order ID.\")\n")
+	root, err := parsePythonBundle(adapter.SourceBundle{Primary: adapter.Document{Path: "agents.py", Data: source}})
+	require.NoError(t, err)
+	instructions := root.Fields["agents"].Items[0].Fields["instructions"]
+
+	encoded, err := instructions.Encode("Ask for an order ID.\nKeep answers under 80 words.\nNever promise a date.")
+
+	require.NoError(t, err)
+	updated := string(source[:instructions.Start]) + string(encoded) + string(source[instructions.End:])
+	assert.Equal(t, "from agents import Agent\nsupport = Agent(instructions=\"\"\"Ask for an order ID.\nKeep answers under 80 words.\nNever promise a date.\"\"\")\n", updated)
+}
+
+// A value that sync cannot read records the constants that it reads, by the
+// file and the span of their literals. An alias of an import and a constant
+// of the enclosing function resolve as a plain use of the name does. A name
+// inside a string literal is text, not a read.
+func TestPythonExpressionRecordsTheConstantsThatItReads(t *testing.T) {
+	bundle := adapter.SourceBundle{
+		Primary: adapter.Document{Path: "app/agents.py", Data: []byte(
+			"from agents import Agent\n" +
+				"from .prompts import TONE as T\n" +
+				"PROMPT = \"Sort the request.\"\n" +
+				"joined = Agent(name=\"A\", instructions=f\"{PROMPT} {T} Be brief.\")\n" +
+				"mention = Agent(name=\"B\", instructions=load(\"PROMPT\"))\n" +
+				"def build():\n" +
+				"    LOCAL = \"Local.\"\n" +
+				"    return Agent(name=\"C\", instructions=LOCAL + PROMPT)\n")},
+		Dependencies: map[string]adapter.Document{
+			"app/prompts.py": {Path: "app/prompts.py", Data: []byte("TONE = \"Kind.\"\n")},
+		},
+	}
+	root, err := adapter.Parse(bundle, "python")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	prompt := resolve(`constants[id="PROMPT"]`)
+	local := resolve(`constants[id="build.LOCAL"]`)
+
+	assert.Equal(t, []adapter.ConstantReference{
+		{Start: prompt.Start, End: prompt.End},
+		{File: "app/prompts.py", Start: 7, End: 14},
+	}, resolve(`agents[id="joined"].instructions`).References, "the f-string reads the module constant and the aliased import")
+	assert.Empty(t, resolve(`agents[id="mention"].instructions`).References, "a name inside a string literal is not a read")
+	assert.Equal(t, []adapter.ConstantReference{
+		{Start: local.Start, End: local.End},
+		{Start: prompt.Start, End: prompt.End},
+	}, resolve(`agents[name="C"].instructions`).References, "the sum reads the function constant and the module constant")
+}
+
+// An attribute chain in an expression reads a constant as a plain name
+// does: p.NAME reads a constant of a module that `import prompts as p`
+// binds, Prompts.SYSTEM reads a field of a class of the file, and
+// self.SYSTEM in a method reads a field of its class. A chain on another
+// object reads no constant.
+func TestPythonAttributeChainsRecordTheConstantsThatTheyRead(t *testing.T) {
+	bundle := adapter.SourceBundle{
+		Primary: adapter.Document{Path: "app/agents.py", Data: []byte(
+			"from agents import Agent\n" +
+				"import prompts as p\n" +
+				"class Prompts:\n" +
+				"    SYSTEM = \"System.\"\n" +
+				"    def make(self):\n" +
+				"        return Agent(name=\"S\", instructions=self.SYSTEM + \" Be brief.\")\n" +
+				"a = Agent(name=\"A\", instructions=f\"{p.TRIAGE_PROMPT} Be brief.\")\n" +
+				"b = Agent(name=\"B\", instructions=Prompts.SYSTEM + \" Be brief.\")\n" +
+				"c = Agent(name=\"C\", instructions=request.text + \" Be brief.\")\n")},
+		Dependencies: map[string]adapter.Document{
+			"prompts.py": {Path: "prompts.py", Data: []byte("TRIAGE_PROMPT = \"Sort.\"\n")},
+		},
+	}
+	dependencies, err := adapter.DependencyPaths("python", bundle.Primary)
+	require.NoError(t, err)
+	assert.Contains(t, dependencies, "prompts.py", "an import statement makes the module a dependency")
+	root, err := adapter.Parse(bundle, "python")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	system := resolve(`constants[id="Prompts.SYSTEM"]`)
+
+	assert.Equal(t, []adapter.ConstantReference{{File: "prompts.py", Start: 16, End: 23}},
+		resolve(`agents[id="a"].instructions`).References, "the chain reads the constant of the imported module")
+	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
+		resolve(`agents[id="b"].instructions`).References, "the chain reads the field of the class")
+	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
+		resolve(`agents[name="S"].instructions`).References, "self reads the field of its class")
+	assert.Empty(t, resolve(`agents[id="c"].instructions`).References, "a chain on another object reads no constant")
+}
+
+// A module that an import statement binds keeps its constants apart from a
+// local function or class of the same name, so prompts.NAME reads the
+// module constant and not the local NAME of a function named prompts. A
+// parameter or a local assignment of the first name of a chain hides the
+// module or the class, so the chain reads no constant.
+func TestPythonAttributeChainsRespectLocalNamesAndModuleBindings(t *testing.T) {
+	bundle := adapter.SourceBundle{
+		Primary: adapter.Document{Path: "app/agents.py", Data: []byte(
+			"from agents import Agent\n" +
+				"def prompts():\n" +
+				"    NAME = \"Local.\"\n" +
+				"    return NAME\n" +
+				"import prompts\n" +
+				"class Prompts:\n" +
+				"    SYSTEM = \"System.\"\n" +
+				"a = Agent(name=\"A\", instructions=f\"{prompts.NAME} Be brief.\")\n" +
+				"def make(prompts, Prompts):\n" +
+				"    return Agent(name=\"M\", instructions=f\"{prompts.NAME} {Prompts.SYSTEM}\")\n" +
+				"def build():\n" +
+				"    prompts = load()\n" +
+				"    return Agent(name=\"L\", instructions=f\"{prompts.NAME} Be brief.\")\n")},
+		Dependencies: map[string]adapter.Document{
+			"prompts.py": {Path: "prompts.py", Data: []byte("NAME = \"Sort.\"\n")},
+		},
+	}
+	root, err := adapter.Parse(bundle, "python")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	local := resolve(`constants[id="prompts.NAME"]`)
+	assert.Equal(t, "Local.", local.Value, "the function named prompts keeps its own constant")
+
+	assert.Equal(t, []adapter.ConstantReference{{File: "prompts.py", Start: 7, End: 14}},
+		resolve(`agents[id="a"].instructions`).References, "the chain reads the module constant, not the local one")
+	assert.Empty(t, resolve(`agents[name="M"].instructions`).References, "parameters hide the module and the class")
+	assert.Empty(t, resolve(`agents[name="L"].instructions`).References, "a local assignment hides the module")
+}
+
+// The class statement that owns a field binds its name in the enclosing
+// function. That binding does not hide the name, so a nested class reaches
+// its own field from the function that defines it and from its own
+// methods. A def binds a function, which has no field, so a chain on the
+// name of a nested def reads none of its local constants.
+func TestPythonAttributeChainsReachTheClassThatOwnsTheName(t *testing.T) {
+	document := adapter.Document{Path: "app/agents.py", Data: []byte(
+		"from agents import Agent\n" +
+			"def build():\n" +
+			"    class Prompts:\n" +
+			"        SYSTEM = \"System.\"\n" +
+			"        def make(self):\n" +
+			"            return Agent(name=\"M\", instructions=Prompts.SYSTEM + \" Be brief.\")\n" +
+			"    def prompts():\n" +
+			"        NAME = \"Local.\"\n" +
+			"        return NAME\n" +
+			"    a = Agent(name=\"A\", instructions=f\"{Prompts.SYSTEM} Be brief.\")\n" +
+			"    b = Agent(name=\"B\", instructions=f\"{prompts.NAME} Be brief.\")\n" +
+			"    return a, b\n")}
+	root, err := adapter.ParseDocument(document, "python")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	system := resolve(`constants[id="build.Prompts.SYSTEM"]`)
+	resolve(`constants[id="build.prompts.NAME"]`)
+
+	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
+		resolve(`agents[id="build.a"].instructions`).References, "the function that defines the class reads its field")
+	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
+		resolve(`agents[name="M"].instructions`).References, "a method of the class reads its field")
+	assert.Empty(t, resolve(`agents[id="build.b"].instructions`).References, "a function has no field, so its name reads no local constant")
+}
+
+// The binding of the first name of a chain that is in effect at the use
+// decides what the chain reads. An assignment after the use does not hide
+// the class or the module, an assignment before the use does, and a use
+// in a nested function sees the last binding of the enclosing scope.
+func TestPythonAttributeChainsFollowTheBindingInEffect(t *testing.T) {
+	bundle := adapter.SourceBundle{
+		Primary: adapter.Document{Path: "app/agents.py", Data: []byte(
+			"from agents import Agent\n" +
+				"import prompts\n" +
+				"x = Agent(name=\"X\", instructions=f\"{prompts.NAME} Be brief.\")\n" +
+				"prompts = load()\n" +
+				"y = Agent(name=\"Y\", instructions=f\"{prompts.NAME} Be brief.\")\n" +
+				"def build():\n" +
+				"    class Prompts:\n" +
+				"        SYSTEM = \"System.\"\n" +
+				"    def later():\n" +
+				"        return Agent(name=\"L\", instructions=f\"{Prompts.SYSTEM} Be brief.\")\n" +
+				"    a = Agent(name=\"A\", instructions=f\"{Prompts.SYSTEM} Be brief.\")\n" +
+				"    Prompts = load()\n" +
+				"    b = Agent(name=\"B\", instructions=f\"{Prompts.SYSTEM} Be brief.\")\n" +
+				"    return a, b, later\n")},
+		Dependencies: map[string]adapter.Document{
+			"prompts.py": {Path: "prompts.py", Data: []byte("NAME = \"Sort.\"\n")},
+		},
+	}
+	root, err := adapter.Parse(bundle, "python")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	system := resolve(`constants[id="build.Prompts.SYSTEM"]`)
+
+	assert.Equal(t, []adapter.ConstantReference{{File: "prompts.py", Start: 7, End: 14}},
+		resolve(`agents[id="x"].instructions`).References, "the import is in effect before the module is rebound")
+	assert.Empty(t, resolve(`agents[id="y"].instructions`).References, "the assignment is in effect after it rebinds the module")
+	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
+		resolve(`agents[id="build.a"].instructions`).References, "the class is in effect before it is rebound")
+	assert.Empty(t, resolve(`agents[id="build.b"].instructions`).References, "the assignment is in effect after it rebinds the class")
+	assert.Empty(t, resolve(`agents[name="L"].instructions`).References, "a nested function runs after the last binding of its scope")
+}
+
+// A binding that runs only on a condition cannot hide the import or the
+// class that an earlier statement bound, because the walk cannot tell
+// whether it ran, and a missed reference would let an unsafe pull through.
+// A conditional import is still the owner of its module constant. A nested
+// function that writes the name through a global statement does not hide
+// the owner either.
+func TestPythonAttributeChainsKeepAConstantUnderAConditionalRebinding(t *testing.T) {
+	bundle := adapter.SourceBundle{
+		Primary: adapter.Document{Path: "app/agents.py", Data: []byte(
+			"from agents import Agent\n" +
+				"try:\n" +
+				"    import prompts\n" +
+				"except ImportError:\n" +
+				"    prompts = fallback()\n" +
+				"x = Agent(name=\"X\", instructions=f\"{prompts.NAME} Be brief.\")\n" +
+				"class Prompts:\n" +
+				"    SYSTEM = \"System.\"\n" +
+				"if flag:\n" +
+				"    Prompts = Other\n" +
+				"y = Agent(name=\"Y\", instructions=f\"{Prompts.SYSTEM} Be brief.\")\n" +
+				"def rebind():\n" +
+				"    global prompts\n" +
+				"    prompts = load()\n" +
+				"z = Agent(name=\"Z\", instructions=f\"{prompts.NAME} Be brief.\")\n")},
+		Dependencies: map[string]adapter.Document{
+			"prompts.py": {Path: "prompts.py", Data: []byte("NAME = \"Sort.\"\n")},
+		},
+	}
+	root, err := adapter.Parse(bundle, "python")
+	require.NoError(t, err)
+	resolve := func(path string) *adapter.Node {
+		node, err := root.Resolve(path)
+		require.NoError(t, err, path)
+		return node
+	}
+	system := resolve(`constants[id="Prompts.SYSTEM"]`)
+	module := []adapter.ConstantReference{{File: "prompts.py", Start: 7, End: 14}}
+
+	assert.Equal(t, module, resolve(`agents[id="x"].instructions`).References, "a try import keeps its module constant under an except fallback")
+	assert.Equal(t, []adapter.ConstantReference{{Start: system.Start, End: system.End}},
+		resolve(`agents[id="y"].instructions`).References, "an if-guarded reassignment does not hide the class")
+	assert.Equal(t, module, resolve(`agents[id="z"].instructions`).References, "a nested global write does not hide the module")
 }

@@ -517,3 +517,47 @@ func TestCoreHelpersRejectUnknownKindsAndFailedEncoders(t *testing.T) {
 	)
 	assert.Equal(t, CapabilityReadOnly, update.Capability)
 }
+
+// A selector that matches nothing lists the ids that the collection has.
+// An empty framework collection says that the file has no such resource
+// that sync recognizes, and names the constant as the way out. An empty
+// constants collection and a value that is not a collection get the plain
+// advice, because no framework call fills them.
+func TestSelectorWithoutAMatchNamesTheIdsOrTheMissingKind(t *testing.T) {
+	root := &Node{Fields: map[string]*Node{
+		"agents": {Collection: true, Framework: true, Items: []*Node{
+			{Fields: map[string]*Node{"id": {Value: "support"}}},
+			{Fields: map[string]*Node{"id": {Value: "billing"}}},
+		}},
+		"tools":     {Collection: true, Framework: true},
+		"constants": {Collection: true},
+		"body":      {Value: "text"},
+	}}
+
+	_, err := root.Resolve(`agents[id="refunds"]`)
+	problem, ok := syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, syncdomain.ErrorPathNotFound, problem.Code)
+	assert.Equal(t, `selector id="refunds" matched no values`, problem.Message)
+	assert.Equal(t, `Update the selector or restore the source value. Paths at this level: agents[id="support"], agents[id="billing"].`, problem.Suggestion)
+
+	_, err = root.Resolve(`tools[id="search"]`)
+	problem, ok = syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, "The file has no tools that sync recognizes. "+
+		"Sync reads tools from the calls of the supported frameworks and skips other calls, so one from another framework is not in the list. "+
+		`To sync its text anyway, put the text in a string constant and select constants[id="NAME"].`, problem.Suggestion)
+
+	_, err = root.Resolve(`constants[id="PROMPT"]`)
+	problem, ok = syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, "Update the selector or restore the source value.", problem.Suggestion,
+		"constants come from assignments, so an empty collection gets no advice about frameworks")
+
+	_, err = root.Resolve(`body[id="intro"]`)
+	problem, ok = syncdomain.ProblemFrom(err)
+	require.True(t, ok)
+	assert.Equal(t, syncdomain.ErrorPathNotFound, problem.Code)
+	assert.Equal(t, "Update the selector or restore the source value. Paths at this level: body.", problem.Suggestion,
+		"a selector on a value that is not a collection gets the plain advice")
+}

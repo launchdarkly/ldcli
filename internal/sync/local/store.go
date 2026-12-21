@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 )
@@ -153,7 +152,7 @@ func (store Store) RemoveEmptyDirectories() error {
 	// its turn comes. A directory that still has files returns ENOTEMPTY.
 	for index := len(directories) - 1; index >= 0; index-- {
 		err := os.Remove(directories[index])
-		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) {
+		if err != nil && !errors.Is(err, os.ErrNotExist) && !isDirectoryNotEmpty(err) {
 			return fmt.Errorf("remove empty sync directory %s: %w", directories[index], err)
 		}
 	}

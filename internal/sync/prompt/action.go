@@ -57,6 +57,11 @@ type DetachAction struct {
 
 // SourceLinkAction creates a .ref.yaml descriptor and then syncs its resource.
 type SourceLinkAction struct {
+	// Kind is the kind of resource that the link names.
+	Kind syncdomain.Kind
+	// Target holds the target flags. When they name the resource in full, ID
+	// is set too. Otherwise the runner asks for the missing parts.
+	Target syncdomain.Filter
 	ID     syncdomain.ResourceID
 	File   string
 	Select string
@@ -70,6 +75,24 @@ type SourceLinkAction struct {
 	// Mode is the mode of a config that Upsert creates. Without it, the
 	// source decides: messages make a completion config, text an agent one.
 	Mode syncdomain.VariationMode
+	// DryRun shows the descriptor and the plan and writes nothing.
+	DryRun bool
+}
+
+// ListAction lists the values of a source file that a link of Kind can
+// select, with the link command of each one. It calls LaunchDarkly for
+// nothing.
+type ListAction struct {
+	Kind syncdomain.Kind
+	File string
+}
+
+// kind returns the kind of resource that the link names.
+func (action SourceLinkAction) kind() syncdomain.Kind {
+	if action.ID.Kind != "" {
+		return action.ID.Kind
+	}
+	return action.Kind
 }
 
 func (action SyncAction) validate(scope syncdomain.Scope) error {
@@ -111,26 +134,47 @@ func (action AttachAction) validate(syncdomain.Scope) error {
 	return validateProjectFlag(action.ProjectKey, action.Target)
 }
 
-func (action SourceLinkAction) validate(scope syncdomain.Scope) error {
+func (action ListAction) validate(scope syncdomain.Scope) error {
 	switch {
-	case !scope.Includes(action.ID.Kind):
-		return fmt.Errorf("%s cannot link %s", scope, action.ID.Label())
+	case !scope.Includes(action.Kind):
+		return fmt.Errorf("%s cannot list %ss", scope, action.Kind)
 	case action.File == "":
 		return errors.New("--file is required")
-	case syncdomain.ValidateKey(action.ID.ProjectKey) != nil:
-		return fmt.Errorf("invalid project key %q", action.ID.ProjectKey)
-	case syncdomain.ValidateKey(action.ID.LookupKey) != nil && action.ID.Kind != syncdomain.KindVariation:
-		return fmt.Errorf("invalid resource key %q", action.ID.LookupKey)
 	}
-	if action.ID.Kind == syncdomain.KindVariation {
-		if _, _, err := action.ID.VariationKeys(); err != nil {
+	return nil
+}
+
+func (action SourceLinkAction) validate(scope syncdomain.Scope) error {
+	kind := action.kind()
+	switch {
+	case !scope.Includes(kind):
+		return fmt.Errorf("%s cannot link a %s", scope, kind)
+	case action.File == "":
+		return errors.New("--file is required")
+	}
+	if action.ID == (syncdomain.ResourceID{}) {
+		// The runner asks for the parts of the target that the flags leave
+		// out, so only the flags that are set get checked here.
+		if err := action.Target.Validate(kind); err != nil {
 			return err
+		}
+	} else {
+		switch {
+		case syncdomain.ValidateKey(action.ID.ProjectKey) != nil:
+			return fmt.Errorf("invalid project key %q", action.ID.ProjectKey)
+		case syncdomain.ValidateKey(action.ID.LookupKey) != nil && kind != syncdomain.KindVariation:
+			return fmt.Errorf("invalid resource key %q", action.ID.LookupKey)
+		}
+		if kind == syncdomain.KindVariation {
+			if _, _, err := action.ID.VariationKeys(); err != nil {
+				return err
+			}
 		}
 	}
 	switch {
-	case action.ModelConfigKey != "" && action.ID.Kind != syncdomain.KindVariation:
+	case action.ModelConfigKey != "" && kind != syncdomain.KindVariation:
 		return errors.New("--model-config-key applies to a prompt variation")
-	case action.Mode != "" && action.ID.Kind != syncdomain.KindVariation:
+	case action.Mode != "" && kind != syncdomain.KindVariation:
 		return errors.New("--mode applies to a prompt variation")
 	case action.Mode != "" && !action.Mode.Valid():
 		return fmt.Errorf("--mode must be agent or completion, not %q", action.Mode)
@@ -139,7 +183,11 @@ func (action SourceLinkAction) validate(scope syncdomain.Scope) error {
 	case action.ModelConfigKey != "" && syncdomain.ValidateKey(action.ModelConfigKey) != nil:
 		return fmt.Errorf("invalid --model-config-key %q", action.ModelConfigKey)
 	}
-	_, err := syncadapter.NormalizeReference(action.ID, syncdomain.Reference{
+	id := action.ID
+	if id == (syncdomain.ResourceID{}) {
+		id = syncdomain.ResourceID{Kind: kind}
+	}
+	_, err := syncadapter.NormalizeReference(id, syncdomain.Reference{
 		File: action.File, Select: action.Select, Map: action.Map,
 	})
 	if problem, ok := syncdomain.ProblemFrom(err); ok && problem.Code == syncdomain.ErrorSelectRequired {
@@ -201,6 +249,10 @@ type Options struct {
 	// Action is the operation to run. A nil action is a SyncAction.
 	Action         CommandAction
 	ConflictPolicy ConflictPolicy
+	// Force pushes a resource that the repository owns even when
+	// LaunchDarkly changed after the last sync of this working copy. Without
+	// it, sync reports a conflict for that resource and writes nothing.
+	Force bool
 	// Yes applies the plan without a confirmation prompt.
 	Yes bool
 	// NoInput makes each prompt for missing input an error.
@@ -239,6 +291,8 @@ func (options Options) dryRun() bool {
 	case SyncAction:
 		return action.DryRun
 	case AddAction:
+		return action.DryRun
+	case SourceLinkAction:
 		return action.DryRun
 	default:
 		return false

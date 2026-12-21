@@ -271,6 +271,58 @@ func TestPromptPullStopsBeforeAnyWriteWhenTheManifestCheckIsForbidden(t *testing
 	assert.Contains(t, err.Error(), "Nothing was applied")
 }
 
+// A stale row whose file and LaunchDarkly still match sync.lock changes only
+// the remote manifest, so the access check must cover its project before
+// the first write, as it does for a push or a pull.
+func TestPromptStaleInSyncRowStopsWhenTheManifestCheckIsForbidden(t *testing.T) {
+	root := initRepository(t)
+	baseline := variation("Baseline")
+	writeVariation(t, root, baseline, false)
+	writeManifest(t, root, baseline)
+	api := &directAPI{variation: pointer(baseline)}
+	_, _, err := runPrompt(t, root, api, "--yes")
+	require.NoError(t, err)
+	other := variation("Other working copy")
+	writeRemoteManifest(t, root, other)
+	manifestsByRoot[root].Items[0].Version = 2
+	forbidden := errors.New(`{"code":"forbidden","message":"Access to the requested resource was denied","statusCode":403}`)
+	api.manifestPreflightErr = forbidden
+	api.manifestWriteErr = forbidden
+	api.requests = nil
+	lockPath := filepath.Join(root, syncdomain.RootDir, "sync.lock")
+	lockBefore, err := os.ReadFile(lockPath)
+	require.NoError(t, err)
+
+	_, _, err = runPrompt(t, root, api, "--yes", "--output=plaintext")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "production/support/default: your role cannot update the sync manifest")
+	assert.Contains(t, err.Error(), "Nothing was applied")
+	assert.Equal(t, 1, countRequests(api.requests, http.MethodPatch, "/configs/sync/manifests"), "one check, no write")
+	lockAfter, readErr := os.ReadFile(lockPath)
+	require.NoError(t, readErr)
+	assert.Equal(t, string(lockBefore), string(lockAfter), "sync.lock records nothing")
+	assertManifestFingerprint(t, root, other)
+}
+
+// A variation that LaunchDarkly manages pulls over a local edit while
+// LaunchDarkly still matches sync.lock. When another working copy synced it
+// too, the note must not say that LaunchDarkly holds the other copy's change.
+func TestPromptStaleManagedPullNamesTheRuleAndNotTheOtherCopy(t *testing.T) {
+	root, api := managedVariationWithLocalChange(t)
+	managedInLaunchDarkly(api)
+	writeRemoteManifest(t, root, variation("Other working copy"))
+	manifestsByRoot[root].Items[0].Version = 2
+
+	_, review, err := runPrompt(t, root, api, "--dry-run")
+
+	require.NoError(t, err)
+	assert.Contains(t, review, "Note: Another working copy synced variation production/support/default after your sync.lock. "+
+		"A LaunchDarkly sync rule or the managed setting owns the resource, so this sync pulls LaunchDarkly over your local edit. "+
+		"Run git pull afterwards, so that your sync.lock and theirs agree.\n")
+	assert.NotContains(t, review, "LaunchDarkly holds that change")
+}
+
 // A pull that repins stale tool pins writes the variation in LaunchDarkly, so
 // a role without updateSyncManifest must stop before the pull changes anything.
 func TestPromptPullWithStalePinsStopsBeforeAnyWriteWhenTheManifestCheckIsForbidden(t *testing.T) {

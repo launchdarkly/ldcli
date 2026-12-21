@@ -1,14 +1,17 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	lderrors "github.com/launchdarkly/ldcli/internal/errors"
 	"github.com/launchdarkly/ldcli/internal/resources"
 	syncdomain "github.com/launchdarkly/ldcli/internal/sync"
 )
@@ -686,4 +689,129 @@ func TestClientWithSourceFallsBackToAPlainTransport(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, inner.Requests, 1)
 	assert.Nil(t, inner.Requests[0].Headers)
+}
+
+// A rate limited request is sent again after the wait that LaunchDarkly asked
+// for, and the response of the retry is the result.
+func TestClientRetriesARateLimitedRequest(t *testing.T) {
+	limited := errors.New(`{"code":"rate_limited","message":"You've exceeded the API rate limit.","statusCode":429,"retryAfter":"2"}`)
+	transport := &recordingClient{
+		Errors:    []error{limited, limited, nil},
+		Responses: [][]byte{nil, nil, []byte(`{"key":"support"}`)},
+	}
+	client := NewClient(transport, "token", "https://example.test")
+	var waits []time.Duration
+	client.sleep = func(wait time.Duration) { waits = append(waits, wait) }
+
+	response, err := client.read("get config", "production", nil, "api/v2/projects/production/ai-configs/support")
+
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"key":"support"}`, string(response))
+	assert.Len(t, transport.Requests, 3)
+	assert.Equal(t, []time.Duration{2 * time.Second, 2 * time.Second}, waits)
+}
+
+// Without a Retry-After, the retries back off. When every retry is rate
+// limited, the error says so and names the next step.
+func TestClientReportsARateLimitThatStays(t *testing.T) {
+	limited := errors.New(`{"code":"rate_limited","message":"You've exceeded the API rate limit.","statusCode":429}`)
+	transport := &recordingClient{Err: limited}
+	client := NewClient(transport, "token", "https://example.test")
+	var waits []time.Duration
+	client.sleep = func(wait time.Duration) { waits = append(waits, wait) }
+
+	_, err := client.mutate(mutation{
+		method: http.MethodPost, action: "create", resource: "tool", key: "cancel", body: map[string]string{"key": "cancel"},
+	}, "api/v2/projects/production/ai-tools")
+
+	require.Error(t, err)
+	assert.Len(t, transport.Requests, 1+rateLimitRetries)
+	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}, waits)
+	assert.True(t, IsRateLimited(err))
+	code, message, suggestion, ok := ResponseDetails(err)
+	require.True(t, ok)
+	assert.Equal(t, "rate_limited", code)
+	assert.Equal(t, `create tool "cancel": LaunchDarkly rate limited the request, and the retries did not get through`, message)
+	assert.Equal(t, "Wait a moment and run the command again. Sync continues from where it stopped.", suggestion)
+	assert.False(t, MutationMayHaveSucceeded(err), "a 429 is a definite result")
+}
+
+func TestRetryAfterReadsSecondsAndDates(t *testing.T) {
+	wait, ok := RetryAfter(errors.New(`{"statusCode":429,"retryAfter":"5"}`))
+	assert.True(t, ok)
+	assert.Equal(t, 5*time.Second, wait)
+
+	_, ok = RetryAfter(errors.New(`{"statusCode":429}`))
+	assert.False(t, ok)
+
+	wait, ok = RetryAfter(errors.New(`{"statusCode":429,"retryAfter":"` + time.Now().Add(time.Minute).UTC().Format(http.TimeFormat) + `"}`))
+	assert.True(t, ok)
+	assert.Greater(t, wait, 50*time.Second)
+}
+
+// A Retry-After above the cap waits for the cap, so that one response cannot
+// stall the command.
+func TestClientCapsTheRateLimitWait(t *testing.T) {
+	limited := errors.New(`{"code":"rate_limited","message":"You've exceeded the API rate limit.","statusCode":429,"retryAfter":"600"}`)
+	transport := &recordingClient{
+		Errors:    []error{limited, nil},
+		Responses: [][]byte{nil, []byte(`{"key":"support"}`)},
+	}
+	client := NewClient(transport, "token", "https://example.test")
+	var waits []time.Duration
+	client.sleep = func(wait time.Duration) { waits = append(waits, wait) }
+
+	_, err := client.read("get config", "production", nil, "api/v2/projects/production/ai-configs/support")
+
+	require.NoError(t, err)
+	assert.Len(t, transport.Requests, 2)
+	assert.Equal(t, []time.Duration{maxRateLimitWait}, waits)
+}
+
+// When the context ends during the wait, the client sends no retry. The
+// error keeps the 429 response, so that the write counts as not applied, and
+// it matches the error of the context.
+func TestClientStopsTheRateLimitRetryWhenTheContextEnds(t *testing.T) {
+	limited := lderrors.NewError(`{"code":"rate_limited","message":"You've exceeded the API rate limit.","statusCode":429,"retryAfter":"2"}`)
+	transport := &recordingClient{Err: limited}
+	ctx, cancel := context.WithCancel(context.Background())
+	client := NewClient(transport, "token", "https://example.test").WithContext(ctx)
+	client.sleep = func(time.Duration) { cancel() }
+
+	_, err := client.mutate(mutation{
+		method: http.MethodPost, action: "create", resource: "tool", key: "cancel", body: map[string]string{"key": "cancel"},
+	}, "api/v2/projects/production/ai-tools")
+
+	require.Error(t, err)
+	assert.Len(t, transport.Requests, 1, "no retry after the context ended")
+	assert.ErrorIs(t, err, context.Canceled)
+	var apiErr lderrors.Error
+	assert.ErrorAs(t, err, &apiErr)
+	var stopped stoppedRetryError
+	assert.ErrorAs(t, err, &stopped)
+	assert.True(t, IsRateLimited(err), "the 429 response stays in the error")
+	assert.False(t, MutationMayHaveSucceeded(err), "a 429 means that the write was not applied")
+	code, message, suggestion, ok := ResponseDetails(err)
+	require.True(t, ok)
+	assert.Equal(t, "rate_limited", code)
+	assert.Equal(t, `create tool "cancel": LaunchDarkly rate limited the request, and the command stopped before the retry`, message)
+	assert.Equal(t, "Wait a moment and run the command again. Sync continues from where it stopped.", suggestion)
+}
+
+// The real wait ends with the context, before the Retry-After passes.
+func TestClientWaitEndsWithTheContext(t *testing.T) {
+	limited := errors.New(`{"code":"rate_limited","message":"You've exceeded the API rate limit.","statusCode":429,"retryAfter":"30"}`)
+	transport := &recordingClient{Err: limited}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	client := NewClient(transport, "token", "https://example.test").WithContext(ctx)
+
+	started := time.Now()
+	_, err := client.read("get config", "production", nil, "api/v2/projects/production/ai-configs/support")
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.True(t, IsRateLimited(err))
+	assert.Less(t, time.Since(started), 5*time.Second)
+	assert.Len(t, transport.Requests, 1)
 }
