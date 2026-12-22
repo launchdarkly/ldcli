@@ -3,6 +3,7 @@ package errors_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 
 	ldapi "github.com/launchdarkly/api-client-go/v24"
@@ -53,5 +54,34 @@ func TestAPIError(t *testing.T) {
 
 		require.Error(t, err)
 		assert.JSONEq(t, `{"code": "forbidden", "message": "an error"}`, err.Error())
+	})
+}
+
+func TestStatusError(t *testing.T) {
+	t.Run("keeps the message and the status code", func(t *testing.T) {
+		err := errs.NewStatusError(401, `{"code":"unauthorized"}`)
+
+		assert.EqualError(t, err, `{"code":"unauthorized"}`)
+		assert.True(t, errs.HasStatusCode(err, 401))
+		assert.False(t, errs.HasStatusCode(err, 403))
+	})
+
+	t.Run("is still an Error", func(t *testing.T) {
+		err := errs.NewStatusError(500, "boom")
+
+		assert.ErrorAs(t, err, &errs.Error{})
+		assert.ErrorIs(t, err, errs.Error{})
+	})
+
+	t.Run("finds the status code in a wrapped error", func(t *testing.T) {
+		err := fmt.Errorf("outer: %w", errs.NewStatusError(401, "boom"))
+
+		assert.True(t, errs.HasStatusCode(err, 401))
+	})
+
+	t.Run("has no status code for other errors", func(t *testing.T) {
+		assert.False(t, errs.HasStatusCode(errs.NewError("boom"), 401))
+		assert.False(t, errs.HasStatusCode(errors.New("boom"), 401))
+		assert.False(t, errs.HasStatusCode(nil, 401))
 	})
 }
