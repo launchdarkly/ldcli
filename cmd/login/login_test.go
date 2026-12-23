@@ -133,6 +133,11 @@ func TestLoginWithStoredToken(t *testing.T) {
 			checkErr:  errors.New(`{"code":"unauthorized","message":"Invalid key","statusCode":401}`),
 			wantLogin: true,
 		},
+		"LaunchDarkly forbids the check": {
+			checkErr: errors.New(`{"code":"forbidden","message":"Forbidden","statusCode":403}`),
+			wantErr: "Your access token is already set, and login cannot find if LaunchDarkly accepts it. " +
+				"To replace it, run `ldcli config --unset access-token`, then run `ldcli login`.",
+		},
 		"the check fails for another reason": {
 			checkErr: errors.New(`{"code":"internal_server_error","message":"Internal Server Error","statusCode":500}`),
 			wantErr: "Your access token is already set, and login cannot find if LaunchDarkly accepts it. " +

@@ -406,6 +406,32 @@ func TestRunWorkspaceSyncUsesLaunchDarklyForAttachmentConflict(t *testing.T) {
 	assert.Contains(t, output.String(), "Using LaunchDarkly.")
 }
 
+// A shared tool that changed on both sides is a conflict over the tool, also
+// when the repository owns the variation. The tool changes the version of the
+// variation in LaunchDarkly, but that is not a newer version that only
+// --force replaces, so the row stays a conflict that --conflict can resolve.
+func TestCodeOwnedAttachmentConflictIsAChoiceOfSides(t *testing.T) {
+	root := t.TempDir()
+	baseline, local, server := attachmentConflictVariations()
+	localStore, manifestStore := writeConflictWorkspace(t, root, baseline, local)
+	api := &conflictAPI{variation: &server, tool: server.Attachments[0], direction: "code_canonical"}
+	var output bytes.Buffer
+
+	err := NewRunner(api).runWorkspaceSync(
+		Options{
+			AccessToken: "token", BaseURI: "https://example.test", Yes: true, NoInput: true,
+			Output: &output, ErrorOutput: &output,
+		},
+		syncWorkspace{root: root, local: localStore, baselines: manifestStore},
+		nil,
+	)
+
+	require.Error(t, err)
+	assert.EqualError(t, err, "conflict resolution requires --conflict or --resolve without interactive input")
+	assert.NotContains(t, err.Error()+output.String(), string(syncdomain.ErrorLaunchDarklyNewer))
+	assert.NotContains(t, api.requests, "PATCH")
+}
+
 func attachmentConflictVariations() (syncdomain.Variation, syncdomain.Variation, syncdomain.Variation) {
 	description := "Baseline"
 	tool := syncdomain.Tool{
@@ -502,6 +528,8 @@ type conflictAPI struct {
 	// checks, which manifestChecks counts.
 	requests       []string
 	manifestChecks int
+	// direction is the sync setting of every resource. Empty is both.
+	direction string
 }
 
 func (api *conflictAPI) MakeRequest(
@@ -522,10 +550,14 @@ func (api *conflictAPI) MakeRequest(
 	api.requests = append(api.requests, method)
 	if strings.HasSuffix(path, "/configs/sync/settings") && method == "GET" {
 		// Every resource resolves to the default setting, with no rule.
+		direction := api.direction
+		if direction == "" {
+			direction = "both"
+		}
 		items := make([]map[string]any, 0, len(query["resources"]))
 		for _, resource := range query["resources"] {
 			kind, lookupKey, _ := strings.Cut(resource, ":")
-			items = append(items, map[string]any{"resourceKind": kind, "resourceLookupKey": lookupKey, "direction": "both"})
+			items = append(items, map[string]any{"resourceKind": kind, "resourceLookupKey": lookupKey, "direction": direction})
 		}
 		return json.Marshal(map[string]any{"items": items})
 	}

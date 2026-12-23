@@ -133,7 +133,7 @@ func (c ResourcesClient) MakeRequestWithHeaders(
 		}
 		addRetryAfter(errMap, res)
 		body, _ = json.Marshal(errMap)
-		return body, errors.NewError(string(body))
+		return body, errors.NewStatusError(res.StatusCode, string(body))
 	}
 
 	errMap := map[string]interface{}{
@@ -146,7 +146,7 @@ func (c ResourcesClient) MakeRequestWithHeaders(
 	}
 	addRetryAfter(errMap, res)
 	resp, _ := json.Marshal(errMap)
-	return body, errors.NewError(string(resp))
+	return body, errors.NewStatusError(res.StatusCode, string(resp))
 }
 
 // addRetryAfter keeps the Retry-After header of a rate limited response in

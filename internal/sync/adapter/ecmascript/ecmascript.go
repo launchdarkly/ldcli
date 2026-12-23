@@ -110,6 +110,8 @@ func parseTypeScript(document adapter.Document, typed bool, imported map[string]
 		for index, call := range calls {
 			fields := typeScriptPromptFields(call, imports, document.Data, constants)
 			resource := adapter.ResourceAt(id, fields, int(call.StartByte()), int(call.EndByte()))
+			// Only LangChain builds a prompt template in TypeScript.
+			resource.Call = "langchain-prompt"
 			if len(calls) > 1 {
 				// The ordinal is the position of the prompt in the chain.
 				resource.Fields["id"] = adapter.PositionalID(fmt.Sprintf("%s#%d", id, index+1))
@@ -167,6 +169,7 @@ func parseTypeScript(document adapter.Document, typed bool, imported map[string]
 			fields := typeScriptPromptFields(node, imports, document.Data, constants)
 			id := typeScriptQualifiedID(node, callable, document.Data)
 			resource := adapter.ResourceAt(id, fields, int(node.StartByte()), int(node.EndByte()))
+			resource.Call = "langchain-prompt"
 			fallbacks.Distinguish(resource, id)
 			collections["prompts"] = append(collections["prompts"], resource)
 		}
