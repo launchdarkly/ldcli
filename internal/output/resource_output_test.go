@@ -1162,3 +1162,50 @@ func TestCmdOutputErrorNotAffectedByFields(t *testing.T) {
 		assert.Equal(t, "an error (code: conflict)", result)
 	})
 }
+
+func TestCmdOutputErrorForARestrictedPendingToken(t *testing.T) {
+	body := `{"code":"pending_account_restricted","message":"Claim this account to use this feature: run ` + "`ldcli claim`" + `.","statusCode":403,` +
+		`"suggestion":"You don't have permission for this action."}`
+
+	t.Run("JSON has the server message, the code and the claim suggestion", func(t *testing.T) {
+		result := output.CmdOutputError("json", errors.NewError(body))
+
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(result), &out))
+		assert.Equal(t, "pending_account_restricted", out["code"])
+		assert.Equal(t, "Claim this account to use this feature: run `ldcli claim`.", out["message"])
+		assert.Equal(t, errors.PendingAccountRestrictedSuggestion, out["suggestion"])
+	})
+
+	t.Run("plaintext has the server message and the claim suggestion", func(t *testing.T) {
+		result := output.CmdOutputError("plaintext", errors.NewError(body))
+
+		assert.Equal(t, "Claim this account to use this feature: run `ldcli claim`. (code: pending_account_restricted)\n"+
+			"Suggestion: "+errors.PendingAccountRestrictedSuggestion, result)
+	})
+}
+
+func TestCmdOutputErrorForPendingAccountCodes(t *testing.T) {
+	t.Run("a quota error keeps limit and max and gets the claim suggestion", func(t *testing.T) {
+		body := `{"code":"pending_account_quota_exceeded","message":"Pending accounts are limited to 2 environments.","limit":"maxEnvironments","max":2,"statusCode":403}`
+
+		result := output.CmdOutputError("json", errors.NewError(body))
+
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(result), &out))
+		assert.Equal(t, "maxEnvironments", out["limit"])
+		assert.Equal(t, float64(2), out["max"])
+		assert.Equal(t, errors.PendingAccountQuotaSuggestion, out["suggestion"])
+	})
+
+	t.Run("a claimed error has the claimed message and no suggestion", func(t *testing.T) {
+		body := `{"code":"pending_account_claimed","message":"Unauthorized","statusCode":401,"suggestion":"Run ldcli login."}`
+
+		assert.Equal(t, errors.PendingAccountClaimedMessage, output.CmdOutputError("plaintext", errors.NewError(body)))
+
+		var out map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(output.CmdOutputError("json", errors.NewError(body))), &out))
+		assert.Equal(t, errors.PendingAccountClaimedMessage, out["message"])
+		assert.NotContains(t, out, "suggestion")
+	})
+}

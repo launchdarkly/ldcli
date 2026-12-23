@@ -19,6 +19,7 @@ import (
 	"github.com/launchdarkly/ldcli/internal/config"
 	errs "github.com/launchdarkly/ldcli/internal/errors"
 	"github.com/launchdarkly/ldcli/internal/output"
+	"github.com/launchdarkly/ldcli/internal/pendingaccount"
 )
 
 const (
@@ -141,6 +142,9 @@ func run(service config.Service) func(*cobra.Command, []string) error {
 			if err != nil {
 				return newErr(err.Error())
 			}
+			if isUpdatingAccessToken(updatedFields) {
+				pendingaccount.Clear()
+			}
 
 			output, err := outputSetAction(updatedFields)
 			if err != nil {
@@ -160,6 +164,9 @@ func run(service config.Service) func(*cobra.Command, []string) error {
 			err = Write(conf, UnsetKey)
 			if err != nil {
 				return newErr(err.Error())
+			}
+			if viper.GetString(UnsetFlag) == cliflags.AccessTokenFlag {
+				pendingaccount.Clear()
 			}
 
 			output, err := outputUnsetAction(viper.GetString(UnsetFlag))
@@ -346,6 +353,10 @@ func WriteAccessToken(token string) error {
 	if err != nil {
 		return err
 	}
+	// A new token is not the token of a pending account. Pending signup
+	// writes the record again after it writes the pending token.
+	pendingaccount.Clear()
+
 	kvs := []string{cliflags.AccessTokenFlag, token}
 	if baseURI := baseURIToSave(conf.BaseURI, viper.GetString(cliflags.BaseURIFlag)); baseURI != "" {
 		kvs = append(kvs, cliflags.BaseURIFlag, baseURI)

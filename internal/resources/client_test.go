@@ -301,3 +301,20 @@ func TestMakeRequestKeepsRetryAfterOnRateLimit(t *testing.T) {
 	assert.Equal(t, "7", body["retryAfter"])
 	assert.Equal(t, float64(429), body["statusCode"])
 }
+
+func TestMakeRequestForARestrictedPendingToken(t *testing.T) {
+	server := makeServer(t, http.StatusForbidden,
+		`{"code":"pending_account_restricted","message":"Claim this account to use this feature: run `+"`ldcli claim`"+`."}`)
+	defer server.Close()
+	c := resources.NewClient("test-version")
+
+	_, err := c.MakeRequest("api-pending", "GET", server.URL+"/api/v2/members", "application/json", nil, nil, false)
+
+	require.Error(t, err)
+	var out map[string]interface{}
+	require.NoError(t, json.Unmarshal([]byte(err.Error()), &out))
+	assert.Equal(t, "pending_account_restricted", out["code"])
+	assert.Equal(t, float64(403), out["statusCode"])
+	assert.Contains(t, out["suggestion"], "ldcli claim --email <address>")
+	assert.NotContains(t, out["suggestion"], "custom role")
+}

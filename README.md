@@ -109,9 +109,9 @@ LaunchDarkly CLI commands:
 
 ### Signup Commands
 
-The `signup` command creates a new LaunchDarkly account. With no flags, it opens the signup page in your browser.
+The `signup` command creates a new LaunchDarkly account. An agent can run it for you. You can sign up with your email address, or the agent can create a pending account with no email address.
 
-To sign up from the terminal, give your email address. An agent can run these steps for you:
+To sign up with your email address, run these steps:
 
 ```sh-session
 # Step 1: LaunchDarkly sends a six-digit code to the email address.
@@ -129,7 +129,49 @@ If stdin is a terminal, step 1 asks for the code and then does step 2.
 
 If your email domain matches an existing account, step 2 creates nothing. It shows a link to join that account. To create a new account, run step 2 again with `--new-account`.
 
-If an access token is already set, `signup --email` stops and tells you to run `ldcli login`. If LaunchDarkly rejects the token in the configuration file (HTTP 401), `ldcli login` replaces it. For example, this occurs after the token expires. If the server does not support signup from the terminal, step 1 opens the signup page in your browser.
+To create a pending account, run `signup` with no flags:
+
+```sh-session
+ldcli signup
+```
+
+A pending account has no email address and is on the Developer plan. The command writes its access token to the configuration file. It shows the account, the server-side SDK key of the `test` environment, a claim link, and an expiry date.
+
+If stdin and stdout are terminals and the output is not JSON, `signup` then asks `Claim this account now? Email:`. If you enter your email address, it asks for the code from the email and claims the account, as `ldcli claim` does. To keep the account pending, press Enter. If the claim fails, the account stays pending, and its token stays in the configuration file. An agent or a CI job gets no prompt.
+
+While the access token is the token of a pending account, other commands show `run ldcli claim to keep this account` on stderr. They show it only at a terminal and never for JSON output. The file `pending-account.yml` next to the configuration file records a SHA-256 fingerprint of the pending token, not the token.
+
+LaunchDarkly deletes a pending account at the expiry date unless somebody claims it. By default, the expiry date is 3 days after creation. The server sets the time, and the CLI shows the time that the server sends. Then the SDK key stops working, and your app gets the default values in your code.
+
+By default, the claim link expires after 1 hour, or at the expiry date of the account if that is sooner. A claim link gives the account to the person who opens it, so the CLI shows "(do not share this link)" next to each claim link. If the server sends the claim link expiry, `signup` shows it: "The claim link expires <time>. Run `ldcli claim --link` for a new one." To get a new claim link, run `ldcli claim --link`. The old claim link stops working. The reminder on stderr also shows the claim link expiry when the CLI knows it.
+
+The access token of a pending account works only for the flags, environments, segments and SDK keys of the default project. `ldcli setup` uses these. Other requests, for example new tokens, members, webhooks, integrations and account settings, get HTTP 403 with the code `pending_account_restricted`. The command then shows the message of the server and a suggestion to run `ldcli claim`, and exits with a non-zero status. To use these features, claim the account.
+
+A pending account also has volume limits, for example on the number of flags. If a request goes over a limit, the server sends HTTP 403 with the code `pending_account_quota_exceeded`. The command shows the message of the server and a suggestion to run `ldcli claim`. The JSON error also has the `limit` and `max` fields.
+
+To see the state of the pending account, run `ldcli claim --status`. It shows `pending` with the account expiry and the claim link expiry, `claimed`, or `expired`. It shows `none` if the access token works but is not the token of a pending account, for example after `ldcli signup --email`. It exits with 0 for `pending`, `claimed` and `none`, and with 1 for `expired`. After a claim from the terminal, the access token is the token of the claimed account, and `--status` shows `claimed` with no next step. The `--json` flag gives the same data as JSON.
+
+After somebody claims the account, LaunchDarkly rejects the pending token with HTTP 401 and the code `pending_account_claimed`. Each command then shows "This account was claimed. Run `ldcli login`." and exits with 1. The CLI removes `pending-account.yml` and does not show the reminder.
+
+If a command fails because no access token is set, and stdin or stdout is not a terminal, the error has one more line: "Not logged in. Run `ldcli signup` to create a pending account an agent can use, or `ldcli login`." For JSON output, this line is the `suggestion` field.
+
+To claim a pending account from the terminal, run these steps. The command uses the access token of the pending account.
+
+```sh-session
+# Step 1: LaunchDarkly sends a six-digit code to the email address.
+ldcli claim --email dev@example.com
+
+# Step 2: Give the code. You become the Owner, and the trial starts.
+ldcli claim --email dev@example.com --code 123456
+```
+
+Step 1 makes a new claim link, and the claim link that `signup` showed stops working. If the server sends the new claim link, the command shows it and its expiry.
+
+Step 2 replaces the access token in the configuration file with a new token. The SDK keys do not change. The command shows the keys of each environment, and tells which keys LaunchDarkly made while the account was pending. The agent that created the account can have these keys. If you did not run that agent, rotate them with `ldcli environments reset-sdk-key` and `ldcli environments reset-mobile-key`. The command shows these commands, and the number of access tokens, members and webhooks that the claim removed. The JSON output has the `credentials`, `rotateCommands` and `cleanup` fields. You can also claim the account in your browser with the claim link. Then run `ldcli login` to get a new access token. LaunchDarkly rejects the old token after the claim, so `ldcli login` replaces it.
+
+If your email address already has a LaunchDarkly account, step 1 sends a sign-in email with no code and no claim link. Then run `ldcli claim --link` to get a claim link, open it, and sign in to claim the account.
+
+If an access token is already set, `signup` stops and tells you to run `ldcli login`. If LaunchDarkly rejects the token in the configuration file (HTTP 401), `ldcli login` replaces it. For example, this occurs after the token expires. If the server does not support signup from the terminal, `signup` opens the signup page in your browser.
 
 ### Observability Commands
 

@@ -10,6 +10,7 @@ type Tracker interface {
 	SendSetupFlagToggledEvent(on bool, count int, duration_ms int64)
 	SendSignupStartedEvent(method string)
 	SendSignupCompletedEvent(newAccount bool)
+	SendClaimCompletedEvent()
 	SendDevServerUIEvent(name string, properties map[string]interface{})
 	Wait()
 }
