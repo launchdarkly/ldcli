@@ -38,6 +38,35 @@ func NewError(message string) error {
 	})
 }
 
+// StatusError is an error from an HTTP response that carries the status code.
+type StatusError struct {
+	StatusCode int
+	cause      error
+}
+
+func (e StatusError) Error() string {
+	return e.cause.Error()
+}
+
+func (e StatusError) Unwrap() error {
+	return e.cause
+}
+
+// NewStatusError returns an Error that also carries the HTTP status code of the response.
+func NewStatusError(statusCode int, message string) error {
+	return errors.WithStack(StatusError{
+		StatusCode: statusCode,
+		cause:      NewError(message),
+	})
+}
+
+// HasStatusCode is true if err comes from an HTTP response with the given status code.
+func HasStatusCode(err error, statusCode int) bool {
+	var statusErr StatusError
+
+	return errors.As(err, &statusErr) && statusErr.StatusCode == statusCode
+}
+
 func NewErrorWrapped(message string, underlying error) error {
 	return errors.WithStack(Error{
 		err:     underlying,
