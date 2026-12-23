@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.0.3](https://github.com/launchdarkly/ldcli/compare/v4.0.2...v4.0.3) (2026-12-23)
+
+
+### Bug Fixes
+
+* **login:** replace a saved token that the API rejects (REL-17854) ([#1123](https://github.com/launchdarkly/ldcli/issues/1123)) ([644c49b](https://github.com/launchdarkly/ldcli/commit/644c49b3eaa49e657ac3ed3927abdc9b9ffa23de))
+* update Go dependencies and minimatch ([#824](https://github.com/launchdarkly/ldcli/issues/824)) ([67223fb](https://github.com/launchdarkly/ldcli/commit/67223fb37fd32eff25b7c5f5637dfa9fdc83c9a6))
+
 ## [4.0.2](https://github.com/launchdarkly/ldcli/compare/v4.0.1...v4.0.2) (2026-12-17)
 
 
