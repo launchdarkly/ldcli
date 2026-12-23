@@ -52,6 +52,9 @@
     "@remix-run/router": "1.23.3",
     "@typescript-eslint/typescript-estree": {
       "minimatch": "11.0.8"
+    },
+    "@vanilla-extract/css": {
+      "css-what": "8.1.0"
     }
   }
 }
