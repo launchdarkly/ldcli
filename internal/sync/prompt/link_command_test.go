@@ -168,7 +168,7 @@ func TestCLILinkNamesTheRuntimeCallOnlyInPlainOutput(t *testing.T) {
 			}
 			assert.Contains(t, notes, "Note: Your app must call the AI SDK at runtime")
 			assert.Contains(t, notes, "\n  "+call+"\n")
-			assert.Contains(t, notes, "That API is a draft")
+			assert.NotContains(t, notes, "draft")
 			assert.NotContains(t, stdout, call)
 		})
 	}

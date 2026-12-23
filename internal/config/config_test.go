@@ -13,6 +13,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/launchdarkly/ldcli/internal/config"
+	errs "github.com/launchdarkly/ldcli/internal/errors"
 	"github.com/launchdarkly/ldcli/internal/output"
 	"github.com/launchdarkly/ldcli/internal/resources"
 )
@@ -50,6 +51,60 @@ func TestService_VerifyAccessToken(t *testing.T) {
 
 		assert.False(t, isValid)
 	})
+}
+
+func TestService_IsAccessTokenRejected(t *testing.T) {
+	tests := map[string]struct {
+		client   *resources.MockClient
+		expected bool
+	}{
+		"is false with a valid access token": {
+			client:   &resources.MockClient{},
+			expected: false,
+		},
+		"is true on a 401": {
+			client: &resources.MockClient{
+				StatusCode: http.StatusUnauthorized,
+				Err:        errs.NewStatusError(http.StatusUnauthorized, `{"statusCode":401}`),
+			},
+			expected: true,
+		},
+		"is false on a 403": {
+			client: &resources.MockClient{
+				StatusCode: http.StatusForbidden,
+				Err:        errs.NewStatusError(http.StatusForbidden, `{"statusCode":403}`),
+			},
+			expected: false,
+		},
+		"is false on a 429": {
+			client: &resources.MockClient{
+				StatusCode: http.StatusTooManyRequests,
+				Err:        errs.NewStatusError(http.StatusTooManyRequests, `{"statusCode":429}`),
+			},
+			expected: false,
+		},
+		"is false on a 500": {
+			client: &resources.MockClient{
+				StatusCode: http.StatusInternalServerError,
+				Err:        errs.NewStatusError(http.StatusInternalServerError, `{"statusCode":500}`),
+			},
+			expected: false,
+		},
+		"is false on a network error": {
+			client: &resources.MockClient{
+				StatusCode: http.StatusInternalServerError,
+				Err:        errors.New("dial tcp: connection refused"),
+			},
+			expected: false,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			service := config.NewService(tt.client)
+
+			assert.Equal(t, tt.expected, service.IsAccessTokenRejected("access-token", "http://test.com"))
+		})
+	}
 }
 
 func TestNew(t *testing.T) {
@@ -303,7 +358,7 @@ func TestDevServerConfigurationRejectsInvalidBooleans(t *testing.T) {
 	}
 }
 
-func TestCheckNoTokenExists(t *testing.T) {
+func TestCheckNoValidTokenExists(t *testing.T) {
 	writeConfig := func(t *testing.T, contents string) string {
 		t.Helper()
 
@@ -313,10 +368,12 @@ func TestCheckNoTokenExists(t *testing.T) {
 		return path
 	}
 
+	neverRejected := func(string) bool { return false }
+
 	t.Run("returns no error when the file has no access token", func(t *testing.T) {
 		path := writeConfig(t, "project: test-project\n")
 
-		err := config.CheckNoTokenExists(path)
+		err := config.CheckNoValidTokenExists(path, neverRejected)
 
 		assert.NoError(t, err)
 	})
@@ -324,7 +381,7 @@ func TestCheckNoTokenExists(t *testing.T) {
 	t.Run("returns no error when the access token is empty", func(t *testing.T) {
 		path := writeConfig(t, "access-token: \"\"\n")
 
-		err := config.CheckNoTokenExists(path)
+		err := config.CheckNoValidTokenExists(path, neverRejected)
 
 		assert.NoError(t, err)
 	})
@@ -332,7 +389,7 @@ func TestCheckNoTokenExists(t *testing.T) {
 	t.Run("returns no error when the file is empty", func(t *testing.T) {
 		path := writeConfig(t, "")
 
-		err := config.CheckNoTokenExists(path)
+		err := config.CheckNoValidTokenExists(path, neverRejected)
 
 		assert.NoError(t, err)
 	})
@@ -340,7 +397,7 @@ func TestCheckNoTokenExists(t *testing.T) {
 	t.Run("returns an error when the file has an access token", func(t *testing.T) {
 		path := writeConfig(t, "access-token: test-access-token\n")
 
-		err := config.CheckNoTokenExists(path)
+		err := config.CheckNoValidTokenExists(path, neverRejected)
 
 		assert.EqualError(
 			t,
@@ -349,10 +406,36 @@ func TestCheckNoTokenExists(t *testing.T) {
 		)
 	})
 
+	t.Run("returns no error when the access token is rejected", func(t *testing.T) {
+		path := writeConfig(t, "access-token: dead-token\n")
+		var checked string
+
+		err := config.CheckNoValidTokenExists(path, func(accessToken string) bool {
+			checked = accessToken
+
+			return true
+		})
+
+		assert.NoError(t, err)
+		assert.Equal(t, "dead-token", checked)
+	})
+
+	t.Run("does not check the token when the file has none", func(t *testing.T) {
+		path := writeConfig(t, "project: test-project\n")
+
+		err := config.CheckNoValidTokenExists(path, func(string) bool {
+			t.Fatal("isRejected must not run without a token")
+
+			return false
+		})
+
+		assert.NoError(t, err)
+	})
+
 	t.Run("does not echo the access token in the error", func(t *testing.T) {
 		path := writeConfig(t, "access-token: secret-token-value\n")
 
-		err := config.CheckNoTokenExists(path)
+		err := config.CheckNoValidTokenExists(path, neverRejected)
 
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "secret-token-value")
@@ -361,7 +444,7 @@ func TestCheckNoTokenExists(t *testing.T) {
 	t.Run("returns an error when the file does not exist", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "missing.yml")
 
-		err := config.CheckNoTokenExists(path)
+		err := config.CheckNoValidTokenExists(path, neverRejected)
 
 		assert.ErrorContains(t, err, "unable to open config file")
 	})
@@ -369,7 +452,7 @@ func TestCheckNoTokenExists(t *testing.T) {
 	t.Run("returns an error when the file is not valid yaml", func(t *testing.T) {
 		path := writeConfig(t, "access-token: [unclosed\n")
 
-		err := config.CheckNoTokenExists(path)
+		err := config.CheckNoValidTokenExists(path, neverRejected)
 
 		assert.EqualError(t, err, "config file is invalid yaml")
 	})

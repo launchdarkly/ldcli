@@ -19,11 +19,11 @@ import (
 
 const neverExpiresFlag = "never-expires"
 
-func NewLoginCmd(client resources.UnauthenticatedClient) *cobra.Command {
+func NewLoginCmd(client resources.Client) *cobra.Command {
 	return newLoginCmd(client, browser.OpenURL)
 }
 
-func newLoginCmd(client resources.UnauthenticatedClient, openURL func(string) error) *cobra.Command {
+func newLoginCmd(client resources.Client, openURL func(string) error) *cobra.Command {
 	cmd := cobra.Command{
 		Long: `Log in to your LaunchDarkly account to set up the CLI.
 
@@ -37,9 +37,18 @@ Without --never-expires, the token's expiration follows your organization's sett
 	return &cmd
 }
 
-func run(client resources.UnauthenticatedClient, openURL func(string) error) func(*cobra.Command, []string) error {
+func run(client resources.Client, openURL func(string) error) func(*cobra.Command, []string) error {
 	return func(cmd *cobra.Command, args []string) error {
-		if err := config.CheckNoTokenExists(viper.GetViper().ConfigFileUsed()); err != nil {
+		service := config.NewService(client)
+		isRejected := func(accessToken string) bool {
+			rejected := service.IsAccessTokenRejected(accessToken, viper.GetString(cliflags.BaseURIFlag))
+			if rejected {
+				fmt.Fprintln(cmd.OutOrStdout(), "Your saved access token no longer works. The new token will replace it.")
+			}
+
+			return rejected
+		}
+		if err := config.CheckNoValidTokenExists(viper.GetViper().ConfigFileUsed(), isRejected); err != nil {
 			return err
 		}
 
