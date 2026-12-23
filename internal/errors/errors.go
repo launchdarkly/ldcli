@@ -114,8 +114,9 @@ func NewLDAPIError(err error) error {
 	ok := errors.As(err, &apiErr)
 	if ok {
 		// the 401 response does not have a body, so we need to create one for a
-		// consistent response
-		if err.Error() == "401 Unauthorized" {
+		// consistent response. A 401 body with its own code keeps the code, for
+		// example pending_account_claimed for the old token of a claimed account.
+		if err.Error() == "401 Unauthorized" && !hasErrorCode(apiErr.Body()) {
 			errMsg, err := normalizeUnauthorizedJSON()
 			if err != nil {
 				return err
@@ -128,6 +129,15 @@ func NewLDAPIError(err error) error {
 	}
 
 	return err
+}
+
+// hasErrorCode tells if body is a JSON error with a code.
+func hasErrorCode(body []byte) bool {
+	var e struct {
+		Code string `json:"code"`
+	}
+
+	return json.Unmarshal(body, &e) == nil && e.Code != ""
 }
 
 func normalizeUnauthorizedJSON() ([]byte, error) {

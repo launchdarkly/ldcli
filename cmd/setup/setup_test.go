@@ -39,6 +39,7 @@ func TestInit(t *testing.T) {
 		"--sdk-id", "node-server",
 		"--file", filePath,
 		"--sdk-key", "test-sdk-key",
+		"--path", tmpDir,
 		"--flag-key", "test-flag",
 	}
 	output, err := cmd.CallCmd(
@@ -64,6 +65,7 @@ func TestInitJSON(t *testing.T) {
 		"--sdk-id", "node-server",
 		"--file", filePath,
 		"--sdk-key", "test-sdk-key",
+		"--path", tmpDir,
 		"--flag-key", "test-flag",
 		"--output", "json",
 	}
@@ -90,6 +92,7 @@ func TestInitUnsupportedSDKPlaintext(t *testing.T) {
 		"--sdk-id", "rust-server-sdk",
 		"--file", filePath,
 		"--sdk-key", "test-sdk-key",
+		"--path", tmpDir,
 	}
 	output, err := cmd.CallCmd(
 		t,
@@ -116,6 +119,7 @@ func TestInitUnsupportedSDKJSON(t *testing.T) {
 		"--sdk-id", "rust-server-sdk",
 		"--file", filePath,
 		"--sdk-key", "test-sdk-key",
+		"--path", tmpDir,
 		"--output", "json",
 	}
 	output, err := cmd.CallCmd(
@@ -130,6 +134,37 @@ func TestInitUnsupportedSDKJSON(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(output), `"success":false`)
 	assert.Contains(t, string(output), `"docs_url"`)
+}
+
+// setup init writes the SDK key to .env in --path, not into the code, and the
+// output shows only a masked key.
+func TestInit_WritesKeyToEnvFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	filePath := filepath.Join(tmpDir, "index.js")
+	const key = "sdk-init-flag-key-4242"
+
+	args := []string{
+		"setup", "init",
+		"--access-token", "test-token",
+		"--sdk-id", "node-server",
+		"--file", filePath,
+		"--sdk-key", key,
+		"--path", tmpDir,
+		"--output", "json",
+	}
+	output, err := cmd.CallCmd(t, cmd.APIClients{ResourcesClient: &resources.MockClient{}},
+		analytics.NoopClientFn{}.Tracker(), args)
+
+	require.NoError(t, err)
+	assert.NotContains(t, string(output), key)
+	assert.Contains(t, string(output), `"sdk_key":"sdk-****4242"`)
+	env, err := os.ReadFile(filepath.Join(tmpDir, ".env"))
+	require.NoError(t, err)
+	assert.Equal(t, "LAUNCHDARKLY_SDK_KEY="+key+"\n", string(env))
+	code, err := os.ReadFile(filePath)
+	require.NoError(t, err)
+	assert.NotContains(t, string(code), key)
+	assert.Contains(t, string(code), "process.env.LAUNCHDARKLY_SDK_KEY")
 }
 
 func TestDetect_UnknownProject_ReturnsError(t *testing.T) {

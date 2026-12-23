@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	sdkIDFlag  = "sdk-id"
-	dryRunFlag = "dry-run"
+	sdkIDFlag          = "sdk-id"
+	dryRunFlag         = "dry-run"
+	packageManagerFlag = "package-manager"
 )
 
 func newInstallCmd(svc setup.Service) *cobra.Command {
@@ -28,7 +29,7 @@ func newInstallCmd(svc setup.Service) *cobra.Command {
 	cmd.Flags().String(pathFlag, "", "Path to the project directory (defaults to current directory)")
 	cmd.Flags().String(sdkIDFlag, "", "SDK identifier to install (e.g. node-server, react-client-sdk)")
 	_ = cmd.MarkFlagRequired(sdkIDFlag)
-	cmd.Flags().String("package-manager", "", "Package manager to use (e.g. npm, pip, go)")
+	cmd.Flags().String(packageManagerFlag, "", "Package manager to use (e.g. npm, pip, go)")
 	cmd.Flags().Bool(dryRunFlag, false, "Print the install command that would run without executing it")
 
 	return cmd
@@ -48,6 +49,20 @@ func candidateList(candidates []setup.PMCandidate) string {
 	return strings.Join(names, ", ")
 }
 
+// chosenPackageManager reads the project to find the package manager for sdkID.
+// An ambiguous project is an error that lists the --package-manager choices,
+// because a command that cannot ask must not guess.
+func chosenPackageManager(dir, sdkID string) (string, error) {
+	choice := setup.PackageManagerChoiceFor(dir, sdkID)
+	if choice.Confidence == setup.PMAmbiguous {
+		return "", fmt.Errorf(
+			"cannot tell which package manager to use: %s\npass --package-manager with one of: %s",
+			choice.Reason, candidateList(choice.Candidates),
+		)
+	}
+	return choice.Name, nil
+}
+
 func runInstall(svc setup.Service) func(*cobra.Command, []string) error {
 	return func(cmd *cobra.Command, args []string) error {
 		dir, _ := cmd.Flags().GetString(pathFlag)
@@ -60,7 +75,7 @@ func runInstall(svc setup.Service) func(*cobra.Command, []string) error {
 		}
 
 		sdkID, _ := cmd.Flags().GetString(sdkIDFlag)
-		pkgMgr, _ := cmd.Flags().GetString("package-manager")
+		pkgMgr, _ := cmd.Flags().GetString(packageManagerFlag)
 		dryRun, _ := cmd.Flags().GetBool(dryRunFlag)
 
 		// Without an explicit choice, read the project rather than falling back to
@@ -68,14 +83,11 @@ func runInstall(svc setup.Service) func(*cobra.Command, []string) error {
 		// error: guessing here would install with the wrong manager, and this command
 		// cannot ask.
 		if pkgMgr == "" {
-			choice := setup.PackageManagerChoiceFor(dir, sdkID)
-			if choice.Confidence == setup.PMAmbiguous {
-				return fmt.Errorf(
-					"cannot tell which package manager to use: %s\npass --package-manager with one of: %s",
-					choice.Reason, candidateList(choice.Candidates),
-				)
+			var err error
+			pkgMgr, err = chosenPackageManager(dir, sdkID)
+			if err != nil {
+				return err
 			}
-			pkgMgr = choice.Name
 			// This used to fall through to npm or pip whatever the project used, so a
 			// caller that relied on that default now gets a different manager. Say so
 			// once, on stderr, where it cannot disturb output being parsed.
@@ -92,12 +104,13 @@ func runInstall(svc setup.Service) func(*cobra.Command, []string) error {
 
 		var result *setup.InstallResult
 		if dryRun {
-			args, pkg := setup.InstallArgs(dir, sdkID, pkgMgr)
+			_, pkg := setup.InstallArgs(dir, sdkID, pkgMgr)
 			result = &setup.InstallResult{
-				SDKID:   sdkID,
-				Package: pkg,
-				Command: strings.Join(args, " "),
-				DryRun:  true,
+				SDKID:            sdkID,
+				Package:          pkg,
+				Command:          setup.PlannedInstallCommand(dir, sdkID, pkgMgr),
+				EnvLoaderPackage: setup.EnvLoaderPackage(sdkID),
+				DryRun:           true,
 			}
 		} else {
 			var err error

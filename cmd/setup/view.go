@@ -92,6 +92,7 @@ func (m wizardModel) View() string {
 		return titleStyle.Render("Start your application") + "\n\n" +
 			m.wrap(lead) + "\n" +
 			m.wrap("  "+m.initResult.FilePath) + "\n\n" +
+			m.envFileNote() +
 			m.wrap("Please start your application now, then press Enter to verify the connection.") + "\n"
 
 	case stepVerify:
@@ -134,6 +135,7 @@ func (m wizardModel) View() string {
 				fmt.Sprintf("Follow the setup guide at: %s\n\n", m.initResult.DocsURL) +
 				fmt.Sprintf("Flag %q has been created in project %q.\n", m.flagKey, m.selectedProject) +
 				"Once you've initialized the SDK manually, your flag will be ready to use.\n\n" +
+				m.envFileNote() +
 				m.copyHint() +
 				m.installWarning() +
 				quitHint
@@ -241,6 +243,17 @@ func (m wizardModel) installWarning() string {
 		return ""
 	}
 	return "\n" + m.wrap("Note: "+m.installResult.Warning) + "\n"
+}
+
+// envFileNote says where the SDK key is and that the code reads it from
+// LAUNCHDARKLY_SDK_KEY, or returns an empty string when setup wrote no .env file.
+func (m wizardModel) envFileNote() string {
+	if m.envFile == nil {
+		return ""
+	}
+	return m.wrap(fmt.Sprintf("The SDK key is in %s as %s (%s). The code reads the key from that variable. "+
+		"%s lists %s, so git does not commit the key.",
+		m.envFile.Path, m.envFile.Variable, m.envFile.SDKKey, m.envFile.Gitignore, setup.EnvFileName)) + "\n\n"
 }
 
 // addCodeTo phrases an "add this code" instruction. SDKs that only show a snippet

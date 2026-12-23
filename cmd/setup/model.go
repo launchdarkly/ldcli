@@ -97,7 +97,9 @@ type wizardModel struct {
 	installResult  *setup.InstallResult
 	flagKey        string
 	initResult     *setup.InitResult
-	verifyResult   *setup.VerifyResult
+	// envFile is the .env file that holds the SDK key, or nil when setup had no key.
+	envFile      *setup.EnvFileResult
+	verifyResult *setup.VerifyResult
 
 	// nativeCopy puts content on the operating system's clipboard, and clipboard
 	// receives the OSC 52 sequence used when that is not available. Both are fields
@@ -185,7 +187,10 @@ type detectDoneMsg struct{ result *setup.DetectResult }
 type detectFailedMsg struct{}
 type installDoneMsg struct{ result *setup.InstallResult }
 type flagCreatedMsg struct{ key string }
-type initDoneMsg struct{ result *setup.InitResult }
+type initDoneMsg struct {
+	result  *setup.InitResult
+	envFile *setup.EnvFileResult
+}
 type copiedMsg struct{ viaTerminal bool }
 type verifyDoneMsg struct{ result *setup.VerifyResult }
 type wizardErrMsg struct{ err error }

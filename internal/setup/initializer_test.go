@@ -23,17 +23,17 @@ func TestRenderTemplate(t *testing.T) {
 		sdkID      string
 		wantSubstr string
 	}{
-		{"node-server", "node-server", "sdk-test-key-123"},
+		{"node-server", "node-server", "process.env.LAUNCHDARKLY_SDK_KEY"},
 		{"react-client-sdk", "react-client-sdk", "client-id-456"},
 		{"react-native", "react-native", "mob-key-789"},
 		{"js-client-sdk", "js-client-sdk", "my-test-flag"},
 		{"swift-client-sdk", "swift-client-sdk", "mob-key-789"},
 		{"android-client-sdk", "android-client-sdk", "mob-key-789"},
-		{"java-server-sdk", "java-server-sdk", "sdk-test-key-123"},
-		{"ruby-server-sdk", "ruby-server-sdk", "sdk-test-key-123"},
-		{"go-server-sdk", "go-server-sdk", "sdk-test-key-123"},
-		{"python-server-sdk", "python-server-sdk", "sdk-test-key-123"},
-		{"dotnet-server-sdk", "dotnet-server-sdk", "sdk-test-key-123"},
+		{"java-server-sdk", "java-server-sdk", `dotenv.get("LAUNCHDARKLY_SDK_KEY")`},
+		{"ruby-server-sdk", "ruby-server-sdk", `ENV["LAUNCHDARKLY_SDK_KEY"]`},
+		{"go-server-sdk", "go-server-sdk", `os.Getenv("LAUNCHDARKLY_SDK_KEY")`},
+		{"python-server-sdk", "python-server-sdk", `os.environ.get("LAUNCHDARKLY_SDK_KEY")`},
+		{"dotnet-server-sdk", "dotnet-server-sdk", `GetEnvironmentVariable("LAUNCHDARKLY_SDK_KEY")`},
 	}
 
 	for _, tt := range tests {
@@ -41,7 +41,53 @@ func TestRenderTemplate(t *testing.T) {
 			result, err := RenderTemplate(tt.sdkID, cfg)
 			require.NoError(t, err)
 			assert.Contains(t, result, tt.wantSubstr)
+			// No template writes the server-side SDK key into code.
+			assert.NotContains(t, result, cfg.SDKKey)
 		})
+	}
+}
+
+// TestServerTemplates_ReadKeyFromEnv checks each server template: it reads the
+// key from LAUNCHDARKLY_SDK_KEY, loads .env, and stops with a clear error when
+// the variable is not set.
+func TestServerTemplates_ReadKeyFromEnv(t *testing.T) {
+	tests := []struct {
+		sdkID    string
+		entry    string
+		loadsEnv string
+		stops    string
+	}{
+		{"node-server", "index.js", "process.loadEnvFile();", "throw new Error('LAUNCHDARKLY_SDK_KEY is not set."},
+		{"node-server", "index.mjs", "process.loadEnvFile();", "throw new Error('LAUNCHDARKLY_SDK_KEY is not set."},
+		{"python-server-sdk", "main.py", "load_dotenv()", `raise RuntimeError("LAUNCHDARKLY_SDK_KEY is not set.`},
+		{"ruby-server-sdk", "main.rb", "require 'dotenv/load'", `raise "LAUNCHDARKLY_SDK_KEY is not set.`},
+		{"go-server-sdk", "main.go", "godotenv.Load()", `log.Fatal("LAUNCHDARKLY_SDK_KEY is not set.`},
+		{"dotnet-server-sdk", "Program.cs", "DotNetEnv.Env.NoClobber().Load();", `throw new System.InvalidOperationException("LAUNCHDARKLY_SDK_KEY is not set.`},
+		{"java-server-sdk", "Main.java", "Dotenv.configure().ignoreIfMissing().load()", `throw new IllegalStateException("LAUNCHDARKLY_SDK_KEY is not set.`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.sdkID+"/"+tt.entry, func(t *testing.T) {
+			out, err := RenderTemplateForEntry(tt.sdkID, tt.entry, InitConfig{SDKKey: "sdk-must-not-appear", FlagKey: "f"})
+			require.NoError(t, err)
+			assert.Contains(t, out, "LAUNCHDARKLY_SDK_KEY")
+			assert.Contains(t, out, tt.loadsEnv)
+			assert.Contains(t, out, tt.stops)
+			assert.NotContains(t, out, "sdk-must-not-appear")
+		})
+	}
+}
+
+// The append-safe templates must not put a generic import, such as "import os",
+// in the import section: alreadyInitialized matches any import line, so a file
+// that only imports os would count as set up and get no init code.
+func TestAppendSafeTemplates_ImportsNameOnlyTheSDK(t *testing.T) {
+	for sdkID := range appendSafeSDKs {
+		out, err := RenderTemplate(sdkID, InitConfig{FlagKey: "f"})
+		require.NoError(t, err)
+		imports, _ := splitInitSections(out)
+		for _, line := range strings.Split(imports, "\n") {
+			assert.Regexp(t, `(?i)launchdarkly|ldclient`, line, "%s import line %q", sdkID, line)
+		}
 	}
 }
 
@@ -92,7 +138,8 @@ func TestInjectIntoFile_NewFile(t *testing.T) {
 
 	content, err := os.ReadFile(filePath)
 	require.NoError(t, err)
-	assert.Contains(t, string(content), "test-key")
+	assert.Contains(t, string(content), "process.env.LAUNCHDARKLY_SDK_KEY")
+	assert.NotContains(t, string(content), "test-key")
 	assert.Contains(t, string(content), "test-flag")
 }
 
@@ -115,7 +162,7 @@ func TestInjectIntoFile_ExistingFile(t *testing.T) {
 	content, err := os.ReadFile(filePath)
 	require.NoError(t, err)
 	assert.Contains(t, string(content), "existing code")
-	assert.Contains(t, string(content), "test-key")
+	assert.Contains(t, string(content), "process.env.LAUNCHDARKLY_SDK_KEY")
 }
 
 // A shebang only works as the very first bytes of a file, and Python and Ruby only
@@ -240,7 +287,7 @@ func TestInjectIntoFile_KeepsPrologueFirst(t *testing.T) {
 			require.NoError(t, err)
 			assert.True(t, strings.HasPrefix(string(content), tt.wantHead),
 				"file must still start with %q, got:\n%s", tt.wantHead, content)
-			assert.Contains(t, string(content), "test-key", "init code must still be injected")
+			assert.Contains(t, string(content), "LAUNCHDARKLY_SDK_KEY", "init code must still be injected")
 		})
 	}
 }
@@ -400,7 +447,9 @@ func TestInjectIntoFile_Go_ReturnsGuidanceDoesNotModifyFile(t *testing.T) {
 	// Go statements are illegal at file scope, so appending would not compile.
 	// We return the snippet as guidance and leave the file untouched.
 	assert.False(t, result.Success)
-	assert.Contains(t, result.Snippet, "sdk-test-key")
+	assert.NotContains(t, result.Snippet, "sdk-test-key")
+	assert.Contains(t, result.Snippet, `os.Getenv("LAUNCHDARKLY_SDK_KEY")`)
+	assert.Contains(t, result.Snippet, "github.com/joho/godotenv")
 	assert.Contains(t, result.Snippet, "github.com/launchdarkly/go-server-sdk/v7")
 
 	content, err := os.ReadFile(filePath)
@@ -553,4 +602,34 @@ func TestInjectIntoFile_SimilarPackageNameStillInjects(t *testing.T) {
 	out, err := os.ReadFile(entry)
 	require.NoError(t, err)
 	assert.Contains(t, string(out), "const LaunchDarkly = require('@launchdarkly/node-server-sdk');")
+}
+
+// An entry file that an earlier ldcli version set up has the SDK key in its code.
+// Setup leaves the file as it is and reports the key, so the user can change it.
+func TestInjectIntoFile_OldHardcodedKeyIsReported(t *testing.T) {
+	dir := t.TempDir()
+	entry := filepath.Join(dir, "index.js")
+	old := "const LaunchDarkly = require('@launchdarkly/node-server-sdk');\n" +
+		"const ldClient = LaunchDarkly.init('sdk-01234567-89ab-cdef-0123-456789abcdef');\n"
+	require.NoError(t, os.WriteFile(entry, []byte(old), 0644))
+
+	result, err := Initializer{}.InjectIntoFile("node-server", entry, InitConfig{FlagKey: "f"})
+	require.NoError(t, err)
+	assert.True(t, result.AlreadyInitialized)
+	assert.True(t, result.HardcodedSDKKey)
+	content, err := os.ReadFile(entry)
+	require.NoError(t, err)
+	assert.Equal(t, old, string(content), "setup must not change the file")
+}
+
+func TestInjectIntoFile_NewCodeIsNotReportedAsHardcoded(t *testing.T) {
+	dir := t.TempDir()
+	entry := filepath.Join(dir, "index.js")
+	_, err := Initializer{}.InjectIntoFile("node-server", entry, InitConfig{FlagKey: "f"})
+	require.NoError(t, err)
+
+	again, err := Initializer{}.InjectIntoFile("node-server", entry, InitConfig{FlagKey: "f"})
+	require.NoError(t, err)
+	assert.True(t, again.AlreadyInitialized)
+	assert.False(t, again.HardcodedSDKKey)
 }

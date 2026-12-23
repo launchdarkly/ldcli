@@ -39,6 +39,22 @@ Install with npm:
 npm install -g @launchdarkly/ldcli
 ```
 
+To run the CLI one time with no install, use npx:
+```shell
+npx @launchdarkly/ldcli --version
+```
+
+The npm package does not hold the binary. It downloads the binary for your platform from the GitHub release of the same version and makes sure that the SHA-256 checksum is correct. If npm runs with install scripts turned off, the first run of `ldcli` downloads the binary. Node.js 18 or later is necessary.
+
+##### Upgrade from 3.16.0 or earlier
+
+If you installed ldcli 3.16.0 or earlier with `npm install -g`, you must upgrade one time with `--force`:
+```shell
+npm install -g --force @launchdarkly/ldcli
+```
+
+Without `--force`, the upgrade fails with `EEXIST: file already exists`. The cause is the binary that the earlier version put in the npm bin folder. After this one upgrade, `npm install -g @launchdarkly/ldcli` works with no `--force`.
+
 #### Docker
 Pull from Docker:
 ```shell
@@ -106,6 +122,53 @@ LaunchDarkly CLI commands:
 
 - `setup` guides you through creating your first flag, connecting an SDK, and evaluating your flag in your Test environment
 - `dev-server` lets you start a local server and retrieve flag values from a LaunchDarkly source environment so you can test your code locally. For assistance starting with or running dev-server, refer to the [reference docs](https://launchdarkly.com/docs/guides/flags/ldcli-dev-server).
+
+### Setup with no prompts
+
+`ldcli setup --yes` runs the setup steps with no prompts and exits. Use it in a script, in CI, or from a coding agent. It does these steps in order:
+
+1. Detect the language, the SDK, and the package manager of the project.
+2. Choose the project and the environment.
+3. Write the SDK key to `.env`, and add `.env` to `.gitignore`.
+4. Install the SDK package and the library that reads `.env`.
+5. Create the flag `my-new-flag`. If the flag exists, setup uses it.
+6. Write the SDK initialization code into the entry file. The code reads the SDK key from `LAUNCHDARKLY_SDK_KEY`.
+
+```sh-session
+ldcli setup --yes
+ldcli setup --yes --project my-project --environment production --package-manager pnpm
+```
+
+These flags are optional. Each flag sets one value that setup otherwise chooses:
+
+| Flag | Default |
+| --- | --- |
+| `--project` | The only project in the account, or the project `default` |
+| `--environment` | The only environment in the project, or the environment `test` |
+| `--sdk-id` | The SDK that setup detects, for example `node-server` |
+| `--package-manager` | The package manager that the project uses, for example `npm` or `pnpm` |
+| `--path` | The current directory |
+
+If the project does not show which package manager it uses, setup stops before it changes anything. The error lists the values for `--package-manager`. If the account has more than one project and no project `default`, setup stops and lists the values for `--project`.
+
+Setup writes the SDK key to `.env` in the project directory as `LAUNCHDARKLY_SDK_KEY`. If `.env` exists, setup changes only that line, or adds it. If you set the environment variable `LAUNCHDARKLY_SDK_KEY`, setup uses its value. Else setup reads the key of the environment from LaunchDarkly. Setup adds `.env` to `.gitignore`. If `.gitignore` does not exist, setup creates it. The output never shows the key. It shows a masked form, for example `sdk-****1234`.
+
+The code that setup writes never holds the SDK key. It loads `.env` and reads `LAUNCHDARKLY_SDK_KEY`. If the variable is not set, the app stops with an error that names it. A variable that is set in the environment wins over `.env`. To use another key, change only `.env`. This table shows how each language loads `.env`:
+
+| SDK | How the code loads `.env` |
+| --- | --- |
+| Node.js | `process.loadEnvFile()`, in Node.js 20.12 and later. No new package. |
+| Python | `load_dotenv()` from `python-dotenv` |
+| Ruby | `require 'dotenv/load'` from the `dotenv` gem |
+| Go | `godotenv.Load()` from `github.com/joho/godotenv` |
+| .NET | `DotNetEnv.Env.NoClobber().Load()` from `DotNetEnv` |
+| Java | `Dotenv.configure().ignoreIfMissing().load()` from `io.github.cdimascio:dotenv-java` |
+
+Setup installs the library with the same command as the SDK. For Java, you add both packages by hand. Client-side and mobile SDKs do not use the SDK key. Their code holds the client-side ID or the mobile key, because a browser or a phone cannot read `.env`.
+
+If an entry file has an SDK key in its code from an earlier ldcli version, setup does not change the file. The `next_steps` field tells you to change the code to read `LAUNCHDARKLY_SDK_KEY`.
+
+When stdout is not a terminal, the output is JSON. The `next_steps` field lists the work that you must do by hand, for example a manual install for Java. If the SDK install fails, setup exits with status 1. You can run `setup --yes` again. It skips the steps that are complete.
 
 ### Observability Commands
 

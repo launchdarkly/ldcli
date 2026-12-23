@@ -1,7 +1,15 @@
 using LaunchDarkly.Sdk;
 using LaunchDarkly.Sdk.Server;
 // --- init ---
-var ldClient = new LdClient("{{.SDKKey}}");
+// Read LAUNCHDARKLY_SDK_KEY from .env. A variable that is already set in the
+// environment wins. A missing .env file is not an error.
+DotNetEnv.Env.NoClobber().Load();
+var ldSdkKey = System.Environment.GetEnvironmentVariable("LAUNCHDARKLY_SDK_KEY");
+if (string.IsNullOrEmpty(ldSdkKey))
+{
+    throw new System.InvalidOperationException("LAUNCHDARKLY_SDK_KEY is not set. Add it to .env or set it in the environment.");
+}
+var ldClient = new LdClient(ldSdkKey);
 
 var context = Context.Builder("example-user-key")
     .Name("Example User")

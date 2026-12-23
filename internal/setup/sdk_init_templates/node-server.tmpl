@@ -1,6 +1,15 @@
 const LaunchDarkly = require('@launchdarkly/node-server-sdk');
 // --- init ---
-const ldClient = LaunchDarkly.init('{{.SDKKey}}');
+// Read LAUNCHDARKLY_SDK_KEY from .env (Node.js 20.12 or later). A variable that
+// is already set in the environment wins. A missing .env file is not an error.
+try {
+  process.loadEnvFile();
+} catch {}
+const ldSdkKey = process.env.LAUNCHDARKLY_SDK_KEY;
+if (!ldSdkKey) {
+  throw new Error('LAUNCHDARKLY_SDK_KEY is not set. Add it to .env or set it in the environment.');
+}
+const ldClient = LaunchDarkly.init(ldSdkKey);
 
 const context = {
   kind: 'user',
