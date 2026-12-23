@@ -198,3 +198,17 @@ func CheckNoTokenExists(filename string) error {
 
 	return nil
 }
+
+// CheckNoValidTokenExists checks if the config file already contains an access token that still works.
+// It returns an error if the token is set and isRejected is false for it.
+func CheckNoValidTokenExists(filename string, isRejected func(accessToken string) bool) error {
+	config, err := New(filename, os.ReadFile)
+	if err != nil {
+		return err
+	}
+	if config.AccessToken != "" && !isRejected(config.AccessToken) {
+		return errors.NewError("Your access token is already set. Remove it from the config if you wish to reset it.")
+	}
+
+	return nil
+}

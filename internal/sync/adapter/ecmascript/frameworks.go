@@ -265,7 +265,9 @@ func typeScriptFrameworkCall(
 	if id == "" {
 		id = typeScriptQualifiedID(call, callable, source)
 	}
-	return rule.collection, adapter.ResourceAt(id, fields, int(call.StartByte()), int(call.EndByte())), true
+	resource = adapter.ResourceAt(id, fields, int(call.StartByte()), int(call.EndByte()))
+	resource.Call = kind
+	return rule.collection, resource, true
 }
 
 // typeScriptMCPRegisteredTool reads `server.registerTool(name, config,

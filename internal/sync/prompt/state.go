@@ -93,7 +93,7 @@ func (workspace syncWorkspace) loadStateWithSource(
 	if err != nil {
 		return workspaceState{}, err
 	}
-	plan, localFiles, err := loadWorkspacePlan(workspace.root, baseline, client, scope, filter, link)
+	plan, localFiles, err := loadWorkspacePlan(workspace.root, baseline, client, scope, filter, link, workspace.force)
 	if err != nil {
 		return workspaceState{}, err
 	}
@@ -103,6 +103,8 @@ func (workspace syncWorkspace) loadStateWithSource(
 // loadWorkspacePlan plans the variations, tools, and skills of the scope. It
 // drops each resource that the filter does not keep before it reads
 // LaunchDarkly. It also returns the local variations as their files store them.
+// With force, a resource that the repository owns pushes even when
+// LaunchDarkly changed after the last sync of this working copy.
 func loadWorkspacePlan(
 	repositoryRoot string,
 	baseline syncmanifest.Baseline,
@@ -110,6 +112,7 @@ func loadWorkspacePlan(
 	scope syncdomain.Scope,
 	filter syncdomain.Filter,
 	link *sourceLink,
+	force bool,
 ) (Plan, map[ResourceID]syncdomain.SyncedResource, error) {
 	var proposal *synclocal.SourceDefinition
 	if link != nil {
@@ -165,13 +168,16 @@ func loadWorkspacePlan(
 	if link != nil {
 		allowRelink(plan.Resources, link.id)
 	}
-	if err := applySourceDirections(client, plan.Resources); err != nil {
+	if err := applySourceDirections(client, plan.Resources, force); err != nil {
 		return Plan{}, nil, err
 	}
 	if err := checkAttachmentBaselines(repositoryRoot, plan.Resources, baseline.Lock); err != nil {
 		return Plan{}, nil, err
 	}
-	referenced, err := planReferencedAttachments(repositoryRoot, client, baseline, attachments, plan.Resources, proposal)
+	// The hold runs after the attachment check, so that a conflict over a
+	// shared tool or skill stays a choice of sides.
+	holdNewerPushes(plan.Resources, force)
+	referenced, err := planReferencedAttachments(repositoryRoot, client, baseline, attachments, plan.Resources, proposal, force)
 	if err != nil {
 		return Plan{}, nil, err
 	}
@@ -349,8 +355,20 @@ func allowRelink(resources []PlannedResource, id ResourceID) {
 // A variation that an explicit LaunchDarkly rule owns pulls, and any other
 // variation may push: LaunchDarkly records code as its owner once the
 // variation is in a synced manifest. A linked tool or skill follows its
-// direction.
-func applySourceDirections(client syncapi.Client, resources []PlannedResource) error {
+// direction. With force, a resource that the repository owns and that
+// another working copy synced pushes instead of pulling.
+func applySourceDirections(client syncapi.Client, resources []PlannedResource, force bool) error {
+	if err := applySettings(client, resources); err != nil {
+		return err
+	}
+	if force {
+		forcePushes(resources)
+	}
+	return nil
+}
+
+// applySettings applies the LaunchDarkly sync setting of each row.
+func applySettings(client syncapi.Client, resources []PlannedResource) error {
 	if err := applyVariationOwnership(client, resources); err != nil {
 		return err
 	}
@@ -490,9 +508,18 @@ func enforceDirection(resource *PlannedResource, direction syncdomain.SyncDirect
 				// and this copy's file is the older one. Code owns the
 				// resource, but the newest code is in LaunchDarkly, so the
 				// row pulls, or asks, instead of pushing the old file over it.
+				// --force still pushes it.
+				resource.staleUnderCode = true
 				return
 			}
 			switch {
+			case resource.hasLocal() && resource.hasServer() && launchDarklyChangedSinceSync(*resource):
+				// LaunchDarkly has a newer version than the last sync of this
+				// working copy, and no other working copy recorded it, for
+				// example an edit in LaunchDarkly. The row pushes for now, so
+				// that the attachment check sees the push, and then
+				// holdNewerPushes keeps it a conflict until --force.
+				resource.Action, resource.directionOverride, resource.pushOverNewer = ActionUpdateServer, true, true
 			case resource.hasLocal() && resource.hasServer():
 				resource.Action, resource.directionOverride = ActionUpdateServer, true
 			case resource.Source != nil && !resource.hasServer():
@@ -524,6 +551,57 @@ func enforceDirection(resource *PlannedResource, direction syncdomain.SyncDirect
 			resource.Action = ActionError
 			resource.Error = "server-canonical resource does not exist in LaunchDarkly"
 		}
+	}
+}
+
+// launchDarklyChangedSinceSync reports whether LaunchDarkly changed after the
+// last sync of this working copy. Without a baseline, sync cannot tell, so
+// the resource keeps the behavior of a first sync.
+func launchDarklyChangedSinceSync(resource PlannedResource) bool {
+	return resource.BaselineFingerprint != "" && resource.ServerFingerprint != resource.BaselineFingerprint
+}
+
+// launchDarklyNewer returns the problem of a resource that this repository
+// owns and that LaunchDarkly changed after the last sync of this working copy.
+func launchDarklyNewer(id ResourceID) *syncdomain.Problem {
+	return syncdomain.NewProblem(
+		syncdomain.ErrorLaunchDarklyNewer,
+		"LaunchDarkly has a newer version of "+id.Label()+" than this working copy's last sync",
+		"Pull the latest changes from Git and run sync again, or pass --force to overwrite it.",
+	).WithResource(id)
+}
+
+// forcePushes turns the pull or the conflict of each row that the
+// repository owns and that another working copy synced into a push, as
+// --force asks. The push replaces the LaunchDarkly version.
+func forcePushes(resources []PlannedResource) {
+	for index := range resources {
+		resource := &resources[index]
+		if !resource.staleUnderCode ||
+			(resource.Action != ActionUpdateLocal && resource.Action != ActionConflict) {
+			continue
+		}
+		resource.Action, resource.directionOverride, resource.staleUnderCode = ActionUpdateServer, true, false
+	}
+}
+
+// holdNewerPushes keeps each push over a newer LaunchDarkly version that
+// enforceDirection found as a conflict that launchDarklyNewer reports. A row
+// that the attachment check made a conflict keeps that conflict. With
+// force, the push stays.
+func holdNewerPushes(resources []PlannedResource, force bool) {
+	for index := range resources {
+		resource := &resources[index]
+		if !resource.pushOverNewer {
+			continue
+		}
+		resource.pushOverNewer = false
+		if force || resource.Action != ActionUpdateServer {
+			continue
+		}
+		resource.Action, resource.serverNewer, resource.directionOverride = ActionConflict, true, false
+		resource.Problem = launchDarklyNewer(resource.ID)
+		resource.Error = resource.Problem.Message
 	}
 }
 
@@ -747,6 +825,7 @@ func planReferencedAttachments(
 	attachments *attachmentCache,
 	resources []PlannedResource,
 	proposal *synclocal.SourceDefinition,
+	force bool,
 ) ([]PlannedResource, error) {
 	linked, err := linkedAttachments(repositoryRoot, resources)
 	if err != nil {
@@ -805,9 +884,10 @@ func planReferencedAttachments(
 	// The sync settings decide the side of each row before the unchanged
 	// rows go, so that a row that a setting blocks stays.
 	markSyncedElsewhere(rows, baseline)
-	if err := applySourceDirections(client, rows); err != nil {
+	if err := applySourceDirections(client, rows, force); err != nil {
 		return nil, err
 	}
+	holdNewerPushes(rows, force)
 	rows = slices.DeleteFunc(rows, func(row PlannedResource) bool {
 		// A problem of a check, or an error that the sync setting of a linked
 		// row gives, blocks the plan, so the row stays.

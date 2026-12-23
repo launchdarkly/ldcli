@@ -31,7 +31,7 @@ var pythonFrameworkAllowlist = []pythonImportRule{
 	{module: "strands", symbols: map[string]string{"Agent": "strands-agent"}},
 	{module: "strands.tools", symbols: map[string]string{"tool": "tool-decorator"}},
 	{module: "autogen_agentchat.agents", symbols: map[string]string{"AssistantAgent": "autogen-agent"}},
-	{module: "llama_index.core", symbols: map[string]string{"PromptTemplate": "prompt-template"}},
+	{module: "llama_index.core", symbols: map[string]string{"PromptTemplate": "llama-prompt-template"}},
 	{module: "llama_index.core.tools", symbols: map[string]string{"FunctionTool": "function-tool"}},
 	{module: "llama_index.core.agent", symbols: map[string]string{"ReActAgent": "llama-react-agent"}},
 	{module: "semantic_kernel.agents", symbols: map[string]string{"ChatCompletionAgent": "semantic-agent"}},
@@ -285,7 +285,9 @@ func pythonFrameworkCall(
 	if id == "" {
 		id = pythonQualifiedCallID(call, callable, source)
 	}
-	return rule.collection, adapter.ResourceAt(id, fields, int(call.StartByte()), int(call.EndByte())), true
+	resource = adapter.ResourceAt(id, fields, int(call.StartByte()), int(call.EndByte()))
+	resource.Call = kind
+	return rule.collection, resource, true
 }
 
 // pythonQualifiedCallID names an unassigned call after its callable and every

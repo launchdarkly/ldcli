@@ -26,7 +26,11 @@ type Node struct {
 	// fills from the calls of the supported frameworks, such as agents,
 	// prompts, and tools. A selector that misses in an empty one gets
 	// advice about frameworks instead of a list of paths.
-	Framework  bool
+	Framework bool
+	// Call is the framework call that defines a resource, such as
+	// openai-agent or langchain-prompt. It is empty for a resource that no
+	// framework call defines, such as a constant.
+	Call       string
 	Start      int
 	End        int
 	File       string
