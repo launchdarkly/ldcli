@@ -12,7 +12,7 @@ func TestSuggestionForStatus(t *testing.T) {
 	t.Run("401 returns access token suggestion with baseURI", func(t *testing.T) {
 		result := errors.SuggestionForStatus(401, "https://app.launchdarkly.com")
 
-		assert.Contains(t, result, "ldcli login")
+		assert.Contains(t, result, "Run `ldcli login` to replace the token in the configuration file")
 		assert.Contains(t, result, "LD_ACCESS_TOKEN")
 		assert.Contains(t, result, "https://app.launchdarkly.com/settings/authorization")
 		assert.NotContains(t, result, "{baseURI}")

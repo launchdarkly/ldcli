@@ -25,6 +25,12 @@ func (c *LogClient) SendSetupSDKSelectedEvent(sdk string) {
 func (c *LogClient) SendSetupFlagToggledEvent(on bool, count int, duration_ms int64) {
 	log.Printf("SendSetupFlagToggledEvent, count: %v", count)
 }
+func (c *LogClient) SendSignupStartedEvent(method string) {
+	log.Printf("SendSignupStartedEvent, method: %v", method)
+}
+func (c *LogClient) SendSignupCompletedEvent(newAccount bool) {
+	log.Printf("SendSignupCompletedEvent, newAccount: %v", newAccount)
+}
 func (c *LogClient) SendDevServerUIEvent(name string, properties map[string]interface{}) {
 	log.Printf("SendDevServerUIEvent, name: %s, properties: %v", name, properties)
 }

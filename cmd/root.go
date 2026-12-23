@@ -44,6 +44,7 @@ import (
 	"github.com/launchdarkly/ldcli/internal/projects"
 	"github.com/launchdarkly/ldcli/internal/resources"
 	"github.com/launchdarkly/ldcli/internal/setup"
+	"github.com/launchdarkly/ldcli/internal/signup"
 	"github.com/launchdarkly/ldcli/internal/update"
 )
 
@@ -59,6 +60,8 @@ type APIClients struct {
 	ResourcesClient     resources.Client
 	Detector            setup.Detector
 	Installer           setup.Installer
+	// SignupClient is optional. If it is nil, the signup command uses ResourcesClient.
+	SignupClient signup.Client
 }
 
 type Command interface {
@@ -304,7 +307,11 @@ func NewRootCommand(
 	quickStartCmd.Deprecated = "use 'ldcli setup' for the new guided setup experience"
 	cmd.AddCommand(quickStartCmd)
 	cmd.AddCommand(logincmd.NewLoginCmd(clients.ResourcesClient))
-	cmd.AddCommand(signupcmd.NewSignupCmd(analyticsTrackerFn))
+	signupClient := clients.SignupClient
+	if signupClient == nil {
+		signupClient = signup.NewClient(clients.ResourcesClient)
+	}
+	cmd.AddCommand(signupcmd.NewSignupCmd(analyticsTrackerFn, signupClient))
 	cmd.AddCommand(resourcecmd.NewResourcesCmd())
 	cmd.AddCommand(devcmd.NewDevServerCmd(clients.ResourcesClient, analyticsTrackerFn, clients.DevClient))
 	cmd.AddCommand(awsdevopsagentcmd.NewAWSDevOpsAgentCmd(analyticsTrackerFn))

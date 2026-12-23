@@ -1,9 +1,10 @@
 package login
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
-	"os"
 	"strings"
 
 	"github.com/pkg/browser"
@@ -13,11 +14,16 @@ import (
 	"github.com/launchdarkly/ldcli/cmd/cliflags"
 	configcmd "github.com/launchdarkly/ldcli/cmd/config"
 	"github.com/launchdarkly/ldcli/internal/config"
+	"github.com/launchdarkly/ldcli/internal/errors"
 	"github.com/launchdarkly/ldcli/internal/login"
 	"github.com/launchdarkly/ldcli/internal/resources"
 )
 
 const neverExpiresFlag = "never-expires"
+
+// tokenCheckPath is the endpoint that login uses to find if LaunchDarkly
+// still accepts the access token in the configuration file.
+const tokenCheckPath = "api/v2/caller-identity"
 
 func NewLoginCmd(client resources.Client) *cobra.Command {
 	return newLoginCmd(client, browser.OpenURL)
@@ -27,7 +33,9 @@ func newLoginCmd(client resources.Client, openURL func(string) error) *cobra.Com
 	cmd := cobra.Command{
 		Long: `Log in to your LaunchDarkly account to set up the CLI.
 
-Without --never-expires, the token's expiration follows your organization's settings. If your organization has no expiration settings, the token does not expire.`,
+Without --never-expires, the token's expiration follows your organization's settings. If your organization has no expiration settings, the token does not expire.
+
+If the configuration file has an access token, login asks LaunchDarkly if the token is valid. If LaunchDarkly rejects the token (HTTP 401), login replaces it. If the token is valid, login does not change it.`,
 		RunE:  run(client, openURL),
 		Short: "Log in to your LaunchDarkly account to set up the CLI",
 		Use:   "login",
@@ -39,16 +47,7 @@ Without --never-expires, the token's expiration follows your organization's sett
 
 func run(client resources.Client, openURL func(string) error) func(*cobra.Command, []string) error {
 	return func(cmd *cobra.Command, args []string) error {
-		service := config.NewService(client)
-		isRejected := func(accessToken string) bool {
-			rejected := service.IsAccessTokenRejected(accessToken, viper.GetString(cliflags.BaseURIFlag))
-			if rejected {
-				fmt.Fprintln(cmd.OutOrStdout(), "Your saved access token no longer works. The new token will replace it.")
-			}
-
-			return rejected
-		}
-		if err := config.CheckNoValidTokenExists(viper.GetViper().ConfigFileUsed(), isRejected); err != nil {
+		if err := checkStoredToken(cmd, client); err != nil {
 			return err
 		}
 
@@ -92,17 +91,7 @@ func run(client resources.Client, openURL func(string) error) func(*cobra.Comman
 			return err
 		}
 
-		conf, err := config.New(viper.ConfigFileUsed(), os.ReadFile)
-		if err != nil {
-			return err
-		}
-		conf, _, err = conf.Update([]string{cliflags.AccessTokenFlag, deviceAuthorizationToken})
-		if err != nil {
-			return err
-		}
-
-		err = configcmd.Write(conf, configcmd.SetKey)
-		if err != nil {
+		if err := configcmd.WriteAccessToken(deviceAuthorizationToken); err != nil {
 			return err
 		}
 
@@ -110,4 +99,62 @@ func run(client resources.Client, openURL func(string) error) func(*cobra.Comman
 
 		return nil
 	}
+}
+
+// checkStoredToken returns an error if the configuration file has an access
+// token that LaunchDarkly accepts. A token that LaunchDarkly rejects with HTTP
+// 401, for example after a revoke, an expiry or a claim in the browser, does
+// not stop the login. Then login replaces the token.
+func checkStoredToken(cmd *cobra.Command, client resources.Client) error {
+	filename := viper.GetViper().ConfigFileUsed()
+	if filename == "" {
+		return nil
+	}
+	token, err := config.StoredAccessToken(filename)
+	if err != nil || token == "" {
+		// The earlier check returned no error for a missing file. Keep that.
+		return config.CheckNoTokenExists(filename)
+	}
+
+	path, _ := url.JoinPath(viper.GetString(cliflags.BaseURIFlag), tokenCheckPath)
+	_, err = client.MakeRequest(token, "GET", path, "application/json", nil, nil, false)
+	if err == nil {
+		return tokenSetError(cmd, "Your access token is already set, and LaunchDarkly accepts it. "+
+			"To replace it, run `ldcli config --unset access-token`, then run `ldcli login`.")
+	}
+	if statusCode(err) != http.StatusUnauthorized {
+		return tokenSetError(cmd, "Your access token is already set, and login cannot find if LaunchDarkly accepts it. "+
+			"To replace it, run `ldcli config --unset access-token`, then run `ldcli login`.")
+	}
+
+	fmt.Fprintln(cmd.ErrOrStderr(), "LaunchDarkly rejected the access token in the configuration file. Login will replace it.")
+
+	return nil
+}
+
+// tokenSetError is the error when login does not replace the stored token.
+// For JSON output the error is a JSON object, as for other commands.
+func tokenSetError(cmd *cobra.Command, message string) error {
+	if cliflags.GetOutputKind(cmd) != "json" {
+		return errors.NewError(message)
+	}
+	out, _ := json.Marshal(map[string]string{
+		"code":        "access_token_set",
+		"message":     message,
+		"nextCommand": "ldcli config --unset access-token",
+	})
+
+	return errors.NewError(string(out))
+}
+
+// statusCode returns the HTTP status of an error from resources.Client, or 0.
+func statusCode(err error) int {
+	var body struct {
+		StatusCode int `json:"statusCode"`
+	}
+	if json.Unmarshal([]byte(err.Error()), &body) != nil {
+		return 0
+	}
+
+	return body.StatusCode
 }
