@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	errs "github.com/launchdarkly/ldcli/internal/errors"
 	"github.com/launchdarkly/ldcli/internal/resources"
 )
 
@@ -183,6 +184,44 @@ func TestMakeUnauthenticatedRequest(t *testing.T) {
 		assert.Equal(t, "page not found", errMap["message"])
 		assert.Equal(t, float64(404), errMap["statusCode"])
 		assert.Contains(t, errMap["suggestion"], "ldcli projects list")
+	})
+}
+
+func TestMakeRequestStatusError(t *testing.T) {
+	tests := map[string]struct {
+		status int
+		body   string
+	}{
+		"with a response body":    {status: http.StatusUnauthorized, body: `{"code":"unauthorized","message":"invalid token"}`},
+		"with no response body":   {status: http.StatusUnauthorized, body: ""},
+		"with a non-JSON body":    {status: http.StatusUnauthorized, body: "not json"},
+		"with a different status": {status: http.StatusTooManyRequests, body: ""},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			server := makeServer(t, tt.status, tt.body)
+			defer server.Close()
+			c := resources.NewClient("test-version")
+
+			_, err := c.MakeRequest("token", "GET", server.URL, "application/json", nil, nil, false)
+
+			require.Error(t, err)
+			assert.True(t, errs.HasStatusCode(err, tt.status))
+			assert.False(t, errs.HasStatusCode(err, http.StatusOK))
+			assert.ErrorAs(t, err, &errs.Error{})
+		})
+	}
+
+	t.Run("a network error has no status code", func(t *testing.T) {
+		server := makeServer(t, http.StatusOK, "")
+		url := server.URL
+		server.Close()
+		c := resources.NewClient("test-version")
+
+		_, err := c.MakeRequest("token", "GET", url, "application/json", nil, nil, false)
+
+		require.Error(t, err)
+		assert.False(t, errs.HasStatusCode(err, http.StatusUnauthorized))
 	})
 }
 
